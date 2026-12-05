@@ -226,3 +226,16 @@ test "device support: the assumed release kernel set is the one the release buil
     try line.writer.writeAll("\";");
     try t.expect(std.mem.indexOf(u8, text, line.written()) != null);
 }
+
+test "device support: an sm_103 build admits GB300 without refusal" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const host: Machine = .{ .os = .linux, .arch = "aarch64", .ram = 496 << 30 };
+    const gb300 = try driver(host, a, 103, 252 << 30, false, "NVIDIA GB300");
+    var gb300_offer = release;
+    gb300_offer.kernel_sms = &.{103};
+    const s = try support.derive(a, gb300, gb300_offer);
+    try t.expectEqualStrings("cuda", s.backend.?);
+    try t.expectEqual(@as(?[]const u8, null), try support.refusal(a, s, "glm5_next"));
+}

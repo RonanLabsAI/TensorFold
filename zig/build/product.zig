@@ -6,7 +6,7 @@ const gpu_builds = @import("../src/cuda/gpu_builds.zig");
 
 /// The `-Dgpu` name, or null for the development build.
 pub fn requested(b: *std.Build) ?[]const u8 {
-    return b.option([]const u8, "gpu", "Build one server for one GPU: sm_80, sm_86, sm_89, sm_110, sm_120, sm_121, spark, or a HIP arch (gfx1201 ...)");
+    return b.option([]const u8, "gpu", "Build one server for one GPU: sm_80, sm_86, sm_89, sm_103, sm_110, sm_120, sm_121, gb300, spark, or a HIP arch (gfx1201 ...)");
 }
 
 /// A CUDA SM as `-Dsm` spells it, or an exact HIP architecture.
@@ -15,6 +15,7 @@ const Gpu = union(enum) { cuda: []const u8, hip: []const u8 };
 /// The backend and architecture `name` means, or null.
 fn parseGpu(name: []const u8) ?Gpu {
     if (std.mem.eql(u8, name, "spark")) return .{ .cuda = "121" };
+    if (std.mem.eql(u8, name, "gb300")) return .{ .cuda = "103" };
     if (std.mem.startsWith(u8, name, "sm_")) {
         inline for (gpu_builds.sms) |sm| if (std.mem.eql(u8, name[3..], std.fmt.comptimePrint("{d}", .{sm}))) return .{ .cuda = name[3..] };
         return null;
@@ -34,6 +35,7 @@ const Options = struct {
     version: ?[]const u8,
     nvcc: ?[]const u8,
     prebuilt: ?[]const u8,
+    native_fp_decode: bool,
     /// the first option given that the product does not read (a development build option, or none at all)
     other: ?[]const u8,
 
@@ -48,6 +50,7 @@ const Options = struct {
             .version = b.option([]const u8, "version", "Release version, exactly MAJOR.MINOR.PATCH"),
             .nvcc = b.option([]const u8, "nvcc", "nvcc (or a wrapper) that builds the kernel images"),
             .prebuilt = b.option([]const u8, "fatbins", "absolute directory of prebuilt <name>.fatbin files, each checked for its one SASS profile"),
+            .native_fp_decode = b.option(bool, "native-fp-decode", "prompt16/qmmf FP4 and fp8_experts tiles decode natively (PTX ISA 9.2: nvcc 13.2+, sm_103a/sm_120a+)") orelse false,
             .other = null,
         };
         o.other = undeclared(b); // last: it declares only what the lines above did not
@@ -73,7 +76,7 @@ fn undeclared(b: *std.Build) ?[]const u8 {
 
 /// Why `-Dgpu=name` with these options builds nothing, or null when it builds.
 fn refusal(b: *std.Build, name: []const u8, gpu: ?Gpu, o: Options) ?[]const u8 {
-    const g = gpu orelse return b.fmt("-Dgpu={s}: not a GPU this build knows; use sm_80, sm_86, sm_89, sm_110, sm_120, sm_121, spark, or an exact HIP arch from zig/src/hip/caps.zig", .{name});
+    const g = gpu orelse return b.fmt("-Dgpu={s}: not a GPU this build knows; use sm_80, sm_86, sm_89, sm_103, sm_110, sm_120, sm_121, gb300, spark, or an exact HIP arch from zig/src/hip/caps.zig", .{name});
     if (o.sm) return "-Dsm: -Dgpu sets the architecture";
     if (o.hip) return b.fmt("-Dhip: -Dgpu={s} chooses the backend", .{name});
     if (o.hip_options.hip_arch != null) return "-Dhip-arch: -Dgpu sets the architecture";
@@ -127,11 +130,11 @@ pub fn build(b: *std.Build, name: []const u8) void {
 
 /// The development `native` server for one SM, with every image built for it (nvcc) or checked (prebuilt).
 fn cudaServer(b: *std.Build, o: Options, build_options: *std.Build.Step.Options, sm: []const u8) *std.Build.Step.Compile {
-    return cudaProduct(b, o.target, o.optimize, o.nvcc, o.prebuilt, build_options, sm);
+    return cudaProduct(b, o.target, o.optimize, o.nvcc, o.prebuilt, o.native_fp_decode, build_options, sm);
 }
 
 /// The CUDA server; with neither nvcc nor prebuilt images, every image is an empty file, for a compile-only check.
-fn cudaProduct(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, nvcc: ?[]const u8, prebuilt: ?[]const u8, build_options: *std.Build.Step.Options, sm: []const u8) *std.Build.Step.Compile {
+fn cudaProduct(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, nvcc: ?[]const u8, prebuilt: ?[]const u8, native_fp_decode: bool, build_options: *std.Build.Step.Options, sm: []const u8) *std.Build.Step.Compile {
     const cuda_build = @import("cuda.zig");
     const version: ?std.Build.LazyPath = if (nvcc) |tool| blk: {
         const run = b.addSystemCommand(&.{ tool, "--version" });
@@ -142,7 +145,8 @@ fn cudaProduct(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     var images: [catalog.kernels.len]?std.Build.LazyPath = @splat(null);
     const check = b.addRunArtifact(b.addExecutable(.{ .name = "check-product-fatbins", .root_module = b.createModule(.{ .root_source_file = b.path("zig/build/check_product_fatbins.zig"), .target = b.graph.host }) }));
     const empty = b.addWriteFiles();
-    for (catalog.kernels, &images) |k, *image| {
+    for (catalog.kernels, &images) |k_raw, *image| {
+        const k = catalog.nativeFp(b.allocator, k_raw, native_fp_decode);
         if (nvcc) |tool| {
             image.* = @import("cuda_fatbin.zig").fatbin(b, tool, version.?, k, sm);
         } else if (prebuilt == null) {
@@ -174,7 +178,7 @@ pub fn windowsCompile(b: *std.Build) *std.Build.Step {
     options.addOption([]const u8, "version", @import("../../build.zig.zon").version);
     options.addOption(bool, "is_release", false);
     options.addOption(bool, "slide_test_hooks", false);
-    const exe = cudaProduct(b, target, .ReleaseSafe, null, null, options, "120");
+    const exe = cudaProduct(b, target, .ReleaseSafe, null, null, false, options, "120");
     const step = b.step("compile-native-cuda-windows", "Type-check the sm_120 Windows CUDA product (x86_64-windows-gnu), with empty kernel images");
     step.dependOn(&exe.step); // nothing asks for the binary, so the compiler checks without emitting or linking
     return step;

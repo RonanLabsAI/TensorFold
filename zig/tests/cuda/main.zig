@@ -123,6 +123,10 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("{s}", .{usage});
         return 2;
     }
+    if (std.mem.eql(u8, args[1], "kernel-contract-limits")) {
+        try @import("contract_limits.zig").fatbins(init.gpa, init.io, try arg(args[2..], 0));
+        return 0;
+    }
     var driver = try cuda.Driver.open();
     defer driver.close();
     if (try @import("contract_jobs.zig").parent(init, &driver, args)) |code| return code;
@@ -413,7 +417,6 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (try ripple.run(gpu, cmd)) return;
     if (std.mem.eql(u8, cmd, "qwen-pdl-stress")) return @import("contract_qwen_pdl.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "rope-yarn")) return @import("contract_qwen_rope_yarn.zig").run(gpu);
-    if (std.mem.eql(u8, cmd, "kernel-contract-limits")) return @import("contract_limits.zig").fatbins(gpu, try arg(rest, 0));
     if (std.mem.eql(u8, cmd, "pocket-contract")) return @import("contract_pocket.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "flashnext-modelopt-contract")) return @import("contract_flashnext_modelopt.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "moss-contract")) return @import("contract_moss_image.zig").run(gpu, rest);
