@@ -518,7 +518,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NotModelOpt, error.UnsupportedQuant => "GLM-5.3-Flash on CUDA reads ModelOpt NVFP4, MIXED_PRECISION and EXL3 mcg checkpoints (the log names what config.json has)",
         error.UnreadableExl3 => "an EXL3 routed expert is not an mcg trellis of 1 to 8 bits with its marker and fp16 scales (the log names the tensor)",
         error.UnreadableFormat => "a projection is stored in a format GLM-5.3-Flash on CUDA does not read (the log names its module, recipe and tensors)",
-        error.SharesNotOnRanks => "full GLM-5.3 sums in three shares: serve it at TF_GLM_WORLD 1 (all three on one GPU) or 3",
+        error.SharesNotOnRanks => "full GLM-5.3 sums in three shares by default: serve it at --tp 1 or --tp 3, or set TF_GLM_TP_DIRECT=1 to shard directly across --tp ranks (e.g. --tp 2 on 2x GB300)",
         error.SharesOneRankEach => "full GLM-5.3 at TF_GLM_WORLD 1 runs its three shares in one process: serve without --drafter, --vision, --mtp-confidence, KV pages, packed linears, prompt logprobs or structured output",
         error.SharesKeepNoStates => "full GLM-5.3 at TF_GLM_WORLD 1 keeps no prompt states yet: serve with --prompt-cache-gib 0",
         error.ExpertHostNeedsExl3 => "TF_GLM_EXPERT_HOST_LAYERS spills EXL3 routed expert trellises only; this checkpoint is not EXL3",

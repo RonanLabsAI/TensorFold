@@ -29,6 +29,7 @@ pub const Settings = struct {
     expert_host_layers: u32 = 0, // TF_GLM_EXPERT_HOST_LAYERS: tail MoE layers whose EXL3 trellises spill to mapped host memory (0: none)
     tail_device: ?u32 = null, // TF_GLM_TAIL_DEVICE: secondary CUDA device ordinal for 2-stage layer pipeline
     tail_from: ?u32 = null, // TF_GLM_TAIL_FROM: first backbone layer index placed on the tail GPU
+    tp_direct: bool = false, // TF_GLM_TP_DIRECT=1: shard full GLM-5.3 directly across --tp ranks (e.g. TP=2 on 2x GB300)
     dense_bits: u8 = 16, // TF_GLM_DENSE_BITS: the dense linears packed at load to 4, 6 or 8 bits (16: bf16)
     head_bits: u8 = 16, // TF_GLM_HEAD_BITS: the head, likewise
     roce_multi: bool = false, // TF_GLM_ROCE_MULTI: 1 (three ranks or more: small all-gathers on fabric/tp's multirank RoCE beside NCCL) or 0
@@ -164,6 +165,10 @@ pub const Settings = struct {
             problem.* = "TF_GLM_TAIL_FROM: a backbone layer index from 0";
             return error.BadSetting;
         };
+        s.tp_direct = @import("sys").environment.value(bool, "TF_GLM_TP_DIRECT", get("TF_GLM_TP_DIRECT"), false) catch {
+            problem.* = "TF_GLM_TP_DIRECT: 0 or 1";
+            return error.BadSetting;
+        };
         inline for (.{ .{ "TF_GLM_DENSE_BITS", "dense_bits" }, .{ "TF_GLM_HEAD_BITS", "head_bits" } }) |e| if (get(e[0])) |v| {
             const b = std.fmt.parseInt(u8, v, 10) catch {
                 problem.* = e[0] ++ ": 4, 6, 8 or 16";
@@ -261,7 +266,7 @@ pub fn toolPieces(s: *Settings, comptime get: *const fn ([:0]const u8) ?[]const 
 
 /// What every rank must agree on, as bytes the communicator carries.
 pub const Fingerprint = extern struct {
-    layout: u32 = 24, // this struct's version (23, plus keep_seqs)
+    layout: u32 = 25, // this struct's version (24, plus tp_direct)
     world: u32,
     rank: u32,
     kv8: u32 = 0,
@@ -288,6 +293,7 @@ pub const Fingerprint = extern struct {
     kv_host: u32 = 0, // TF_GLM_KV_HOST(_SHARED): every rank sizes the pool alike and maps the shared file, or none does
     solo: u32 = 0, // TF_GLM_CHUNK_SOLO: rank 0's solo passes need the wider prompt buffers on every rank
     keep_seqs: u32 = 0, // TF_GLM_KEEP_SEQS: every rank keeps a released slot's sequence alike
+    tp_direct: u32 = 0, // TF_GLM_TP_DIRECT: every rank shards full GLM-5.3 directly across world ranks or uses fixed shares alike
     l2pf: [4]u32 = @splat(0), // TF_GLM_L2PF's words: every rank prefetches alike, so none waits on a slower one's windows
     shared_expert: u32 = 1,
     gather_post: u32 = 1,
@@ -305,6 +311,7 @@ pub const Fingerprint = extern struct {
         rank,
         world,
         keep_seqs,
+        tp_direct,
         kv8,
         pages,
         prompt_fixed_k,
@@ -374,6 +381,7 @@ pub const Fingerprint = extern struct {
             .kv_host_gib = s.kv_host_gib,
             .solo = @intFromBool(s.solo),
             .keep_seqs = @intFromBool(s.keep_seqs),
+            .tp_direct = @intFromBool(s.tp_direct),
             .l2pf = s.l2pf.words(),
             .shared_expert = @intFromBool(s.shared_expert),
             .gather_post = @intFromBool(s.gather_post),
@@ -422,6 +430,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
             "kv_host",
             "solo",
             "keep_seqs",
+            "tp_direct",
             "l2pf",
             "shared_expert",
             "gather_post",
@@ -528,6 +537,7 @@ fn explain(f: Fingerprint.Field) []const u8 {
         .rank => "a rank number given twice or out of order",
         .world => "the ranks were started with different world sizes",
         .keep_seqs => "TF_GLM_KEEP_SEQS",
+        .tp_direct => "TF_GLM_TP_DIRECT",
         .kv8 => "--kv-cache fp8",
         .pages => "TF_KV_PAGES (unset or auto pages from two ranks)",
         .prompt_fixed_k => "TF_GLM_PROMPT_K",

@@ -184,3 +184,31 @@ test "full GLM-5.3's three shares: all on one rank, one each on three; two ranks
     try std.testing.expectError(error.SharesNotOnRanks, held(&dsa, 0, 2));
     try std.testing.expectEqual(Held{ .first = 1, .count = 1, .total = 2 }, try held(&config.Config{}, 1, 2));
 }
+
+test "TF_GLM_TP_DIRECT: full GLM-5.3 with shares=0 splits every axis cleanly 50/50 across TP=2" {
+    const a = std.testing.allocator;
+    const dsa_mod = @import("config_dsa.zig");
+    const json = try dsa_mod.dsaConfig(a, 78, 3, 256, 154880);
+    defer a.free(json);
+    var c = try dsa_mod.parse(a, json);
+    c.shares = 0; // TF_GLM_TP_DIRECT=1 at world=2
+    try std.testing.expectEqual(Held{ .first = 0, .count = 1, .total = 2 }, try held(&c, 0, 2));
+    try std.testing.expectEqual(Held{ .first = 1, .count = 1, .total = 2 }, try held(&c, 1, 2));
+    const s0 = try shard.Share.of(&c, 0, 2);
+    const s1 = try shard.Share.of(&c, 1, 2);
+    try std.testing.expectEqual(@as(usize, 32), s0.mla.len());
+    try std.testing.expectEqual(@as(usize, 32), s1.mla.len());
+    try std.testing.expectEqual(@as(usize, 6144), s0.dense.len());
+    try std.testing.expectEqual(@as(usize, 6144), s1.dense.len());
+    try std.testing.expectEqual(@as(usize, 1024), s0.moe.len());
+    try std.testing.expectEqual(@as(usize, 1024), s1.moe.len());
+    try std.testing.expectEqual(@as(usize, 1024), s0.shared.len());
+    try std.testing.expectEqual(@as(usize, 1024), s1.shared.len());
+    try std.testing.expectEqual(@as(usize, 77440), s0.vocab.len());
+    try std.testing.expectEqual(@as(usize, 77440), s1.vocab.len());
+    // Every MoE layer gets the exact same 1024-wide split (no uneven rotation).
+    for (3..79) |i| {
+        try std.testing.expectEqual(@as(usize, 1024), (try s0.moeAt(&c, i)).len());
+        try std.testing.expectEqual(@as(usize, 1024), (try s1.moeAt(&c, i)).len());
+    }
+}

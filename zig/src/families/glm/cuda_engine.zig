@@ -158,6 +158,7 @@ pub const Engine = struct {
         try ranks.probeStart(d, lib, comm, stream, o.settings, rank, world);
         const place = mesh_mod.Mesh.init(.{ .tensor = std.math.cast(u32, world) orelse 0 }, std.math.cast(u32, rank) orelse std.math.maxInt(u32)) catch return error.BadRank;
         const tg = place.group(.tensor);
+        if (o.settings.tp_direct and world > 1) c.shares = 0; // Stage 4: shard full GLM-5.3 directly across --tp ranks (e.g. TP=2 on 2x GB300)
         const held = try held_shares.held(&c, tg.rank, tg.world);
         const share = try shard.Share.of(&c, held.first, held.total);
         const backend = try gpa.create(tp.group.Backend);
