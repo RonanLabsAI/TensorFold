@@ -302,10 +302,12 @@ const Loader = struct {
         const c = &L.w.config;
         const s = L.w.share.dense;
         const d = c.hidden;
-        const mx = !c.exl3 and (try L.get("layers.{d}.mlp.gate_proj.weight", .{i})).dtype == .f8_e4m3; // FP4-Local's
-        const want: formats.Format = if (c.exl3) .bf16 else if (mx) .mxfp8 else .nvfp4;
+        const gp = try L.get("layers.{d}.mlp.gate_proj.weight", .{i});
+        const bf16 = c.exl3 or gp.dtype == .bf16;
+        const mx = !bf16 and gp.dtype == .f8_e4m3; // FP4-Local's
+        const want: formats.Format = if (bf16) .bf16 else if (mx) .mxfp8 else .nvfp4;
         inline for (.{ "gate_proj", "up_proj", "down_proj" }) |x| try L.format("layers.{d}.mlp." ++ x, .{i}, want);
-        const w: mlp.Weights = if (c.exl3) bf16: { // an EXL3 checkpoint keeps its dense layers bf16
+        const w: mlp.Weights = if (bf16) bf16: { // EXL3 and ModelOpt NVFP4 checkpoints with ignored dense layers keep dense MLPs in bf16
             inline for (.{ "gate_proj", "up_proj" }) |x| try L.rows(try L.get("layers.{d}.mlp." ++ x ++ ".weight", .{i}), s.lo, s.hi, c.dense_inter, .bf16);
             const gu = try L.put("layers.{d}.mlp.gu", .{i});
             try L.cols(try L.get("layers.{d}.mlp.down_proj.weight", .{i}), s.lo, s.hi, .bf16);
