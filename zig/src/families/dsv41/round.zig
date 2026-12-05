@@ -587,18 +587,31 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const nb: usize = if (ratio != 0) rd.bucket / ratio else 0;
     const idx_all = has_idx and li != c.candidate_source and nb <= c.index_topk;
     const need_iq = has_idx and !idx_all;
+    const split_h = c.quant == .fp8_mxfp4 and hl == 64;
+    const hh: usize = if (split_h) 32 else hl;
+    const q0 = rd.q;
+    const q1 = rd.q + R * hh * hd * 2;
+    const o0 = rd.o;
+    const o1 = rd.o + R * hh * hd * 2;
     // q_proj with kv: FP8 skips Hadamard rotations (rmsnorm + kvNormRope + grouped wq_b[+RoPE], idx_wq_b)
     if (c.quant == .fp8_mxfp4) {
         try tri_basic.rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
         try fp8_linear.kvNormRope(e.fp8.?, e.s, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), c.eps, true, rd_dim, rd.kout, R, hd);
-        var calls: [2]exl3_linear.Call = undefined;
+        var calls: [3]exl3_linear.Call = undefined;
         var n: usize = 0;
-        const qls = [_]?weights.Linear{ lay.wq_b, if (need_iq) lay.idx_wq_b else null };
-        const outs = [_]u64{ rd.q, rd.iq };
-        for (qls) |ol| {
-            const l = ol orelse continue;
-            calls[n] = .{ .layer = l, .x = rd.qr, .ldx = @intCast(lay.wq_a.n), .x_dtype = .bf16, .xh = 0, .y = outs[n], .ldy = @intCast(l.n), .y_dtype = .bf16, .counters = 0 };
-            if (n == 0) calls[n].rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd_dim) };
+        const q_rope: exl3_linear.RopeOut = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd_dim) };
+        if (split_h) {
+            const wb = Engine.splitLinearHalf(lay.wq_b);
+            calls[0] = .{ .layer = wb[0], .x = rd.qr, .ldx = @intCast(lay.wq_a.n), .x_dtype = .bf16, .xh = 0, .y = q0, .ldy = @intCast(hh * hd), .y_dtype = .bf16, .counters = 0, .rope = q_rope };
+            calls[1] = .{ .layer = wb[1], .x = rd.qr, .ldx = @intCast(lay.wq_a.n), .x_dtype = .bf16, .xh = 0, .y = q1, .ldy = @intCast(hh * hd), .y_dtype = .bf16, .counters = 0, .rope = q_rope };
+            n = 2;
+        } else {
+            calls[0] = .{ .layer = lay.wq_b, .x = rd.qr, .ldx = @intCast(lay.wq_a.n), .x_dtype = .bf16, .xh = 0, .y = rd.q, .ldy = @intCast(lay.wq_b.n), .y_dtype = .bf16, .counters = 0, .rope = q_rope };
+            n = 1;
+        }
+        if (need_iq) {
+            const l = lay.idx_wq_b.?;
+            calls[n] = .{ .layer = l, .x = rd.qr, .ldx = @intCast(lay.wq_a.n), .x_dtype = .bf16, .xh = 0, .y = rd.iq, .ldy = @intCast(l.n), .y_dtype = .bf16, .counters = 0 };
             n += 1;
         }
         try prompt.groupedRotated(e, ch, R, calls[0..n]);
@@ -621,10 +634,10 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     // the prefetch: this layer's wo_a and wo_b behind q's linears
     {
-        var r: [5][2]u64 = @splat(.{ 0, 0 });
+        var r: [9][2]u64 = @splat(.{ 0, 0 });
         for (lay.wo_a[0..lay.groups], 0..) |wo, j| r[j] = linearBytes(wo);
-        r[4] = linearBytes(lay.wo_b);
-        if (l2_skip & 1 == 0) try rd.prefetch(e, &r, l2_mb[0] << 20);
+        r[lay.groups] = linearBytes(lay.wo_b);
+        if (l2_skip & 1 == 0) try rd.prefetch(e, r[0 .. lay.groups + 1], l2_mb[0] << 20);
     }
     try rd.mark(e, .a_q);
     // _kv_idx: the compressor's caches (a kv source) and the indexer's selection
@@ -735,11 +748,11 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     try rd.mark(e, .a_idx);
     // rot_attn: the merge applies the inverse RoPE and writes wo_a's rotated input rows; wo_ab with its fold
     const gk = lay.wo_a[0].k;
-    try tri_attn.sparseAttn(t, .{
-        .q = rd.q,
-        .out = rd.o,
+    const attn_base: tri_attn.Attn = .{
+        .q = q0,
+        .out = o0,
         .rows = R,
-        .h = hl,
+        .h = hh,
         .hd = hd,
         .sink = lay.sink,
         .wsrc = ring,
@@ -757,22 +770,37 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         .ring_rows = ring_rows,
         .rot = if (c.quant == .fp8_mxfp4) null else .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
         .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
-    });
-    if (c.quant == .fp8_mxfp4) try fp8_linear.ropeHeads(e.fp8.?, e.s, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
+    };
+    try tri_attn.sparseAttn(t, attn_base);
+    if (split_h) {
+        var attn_hi = attn_base;
+        attn_hi.q = q1;
+        attn_hi.out = o1;
+        attn_hi.sink = lay.sink + hh * 4;
+        try tri_attn.sparseAttn(t, attn_hi);
+        try fp8_linear.ropeHeads(e.fp8.?, e.s, o0, rope.cos, rope.sin, pos, rd_dim, true, R, hh, hd);
+        try fp8_linear.ropeHeads(e.fp8.?, e.s, o1, rope.cos, rope.sin, pos, rd_dim, true, R, hh, hd);
+    } else if (c.quant == .fp8_mxfp4) {
+        try fp8_linear.ropeHeads(e.fp8.?, e.s, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
+    }
     try rd.mark(e, .a_core);
     const uw = lay.groups * lay.wo_a[0].n;
     if (c.quant == .fp8_mxfp4) {
-        var xs: [4]u64 = undefined;
-        var outs: [4]u64 = undefined;
+        var xs: [8]u64 = undefined;
+        var outs: [8]u64 = undefined;
+        var lds: [8]usize = undefined;
+        var oss: [8]usize = undefined;
+        const half_g = lay.groups / 2;
+        const o_ld = hh * hd;
         var col: usize = 0;
         for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-            xs[gi] = rd.o + gi * gk * 2;
+            xs[gi] = if (split_h) (if (gi < half_g) o0 else o1) + (gi % half_g) * gk * 2 else rd.o + gi * gk * 2;
             outs[gi] = rd.u + col * 2;
+            lds[gi] = o_ld;
+            oss[gi] = uw;
             col += wo.n;
         }
-        const lds = [_]usize{ hl * hd, hl * hd, hl * hd, hl * hd };
-        const oss = [_]usize{ uw, uw, uw, uw };
-        const dts = [_]exl3_linear.DType{ .bf16, .bf16, .bf16, .bf16 };
+        const dts: [8]exl3_linear.DType = @splat(.bf16);
         try prompt.grouped(e, ch, R, lay.wo_a[0..lay.groups], xs[0..lay.groups], lds[0..lay.groups], outs[0..lay.groups], oss[0..lay.groups], dts[0..lay.groups]);
         try rd.mark(e, .a_woa);
         try rd.mark(e, .a_x);
@@ -1095,17 +1123,26 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         if (lay.engram_wkv) |ew| {
             if (pending) |gp| {
                 try rd.joinSide(e);
-                try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
+                if (e.world == 1) {
+                    try e.ops.hcPostW1(e.s, gp, h, rd.post, rd.comb, h, R, d);
+                } else {
+                    try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
+                }
                 pending = null;
             }
             const ej = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(l)) orelse return error.NotAnEngramLayer;
             try prompt.grouped(e, ch, R, &.{ew}, &.{rd.e_in[ej]}, &.{ew.k}, &.{rd.ek}, &.{ew.n}, &.{.f32});
             try Probe.check(probe, .engram_proj, l, rd.ek);
             const en = if (e.two) |tw| tw.engramWidth() else ew.n;
-            if (e.two) |tw| try tw.quarters(e, rd.ek, rd.ekg, R, tw.ew, 4) else try e.gatherF32(rd.ek, rd.ekg, R * ew.n);
-            try Probe.check(probe, .engram_gather, l, rd.ekg);
-            if (e.world != 2) return notPorted(@src());
-            try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
+            if (e.world == 1) {
+                try Probe.check(probe, .engram_gather, l, rd.ek);
+                try e.ops.toBf16(e.s, rd.ek, rd.ekv, R * en);
+            } else {
+                if (e.two) |tw| try tw.quarters(e, rd.ek, rd.ekg, R, tw.ew, 4) else try e.gatherF32(rd.ek, rd.ekg, R * ew.n);
+                try Probe.check(probe, .engram_gather, l, rd.ekg);
+                if (e.world != 2) return notPorted(@src());
+                try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
+            }
             try tri_basic.engramGate(t, h, rd.ekv, lay.engram_qk, spare, c.eps, R, d);
             std.mem.swap(u64, &h, &spare);
             try rd.mark(e, .engram);
@@ -1141,7 +1178,13 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     }
     try rd.joinSide(e); // (a stretch ends joined: the post reads the side work's post and comb)
     try rd.joinPrefetch(e);
-    if (pending) |gp| try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
+    if (pending) |gp| {
+        if (e.world == 1) {
+            try e.ops.hcPostW1(e.s, gp, h, rd.post, rd.comb, h, R, d);
+        } else {
+            try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
+        }
+    }
     try rd.mark(e, .post);
     cy.* = .{ .h = h, .spare = spare, .pre = pre, .pre_f = pre_f, .ntap = ntap, .sh = sh, .kk = rd.kk, .has_cand = rd.has_cand, .has_cblk = rd.has_cblk };
     if (end < w.layers.len) return;
@@ -1168,6 +1211,13 @@ fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params
         rd.side_out = true;
     } else |_| {};
     if (pending.*) |gp| {
+        if (e.world == 1) {
+            try e.ops.hcPostW1(e.s, gp, h, rd.post, rd.comb, spare.*, R, c.hidden);
+            const out = try tri_hc.hcPre2(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, null, rd.sink, R, c.hidden);
+            pending.* = null;
+            spare.* = h;
+            return out;
+        }
         const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, rd.sink, R, c.hidden);
         pending.* = null;
         spare.* = h;

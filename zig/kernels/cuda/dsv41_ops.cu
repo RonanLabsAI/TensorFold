@@ -576,3 +576,48 @@ extern "C" __global__ void tf_ds_keys_rebase_kernel(long long* keys, long long l
     if (0xFFFFFFFFull - (key & 0xFFFFFFFFull) >= (unsigned long long)n) return;
     *p = (long long)(key - (unsigned long long)c0);
 }
+
+// Single-rank (WORLD=1) mHC post: branch = bf16(g), xout[r, s, c] = bf16(post[r, s] * branch + sum_t comb[r, t, s] * x[r, t, c]).
+// Safe when xout aliases x (all 4 input streams are loaded into registers before writing).
+// g [rows, D] fp32, x/xout [rows, 4, D] bf16, post [rows, 4] fp32, comb [rows, 4, 4] fp32; D divisible by 4.
+extern "C" __global__ void tf_dsv41_hc_post_w1(const float* __restrict__ g, const __nv_bfloat16* x,
+                                               const float* __restrict__ post, const float* __restrict__ comb,
+                                               __nv_bfloat16* xout, int D) {
+    const int r = blockIdx.y;
+    const int c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (c >= D) return;
+    const float4 gv = *reinterpret_cast<const float4*>(g + (size_t)r * D + c);
+    const float b[4] = {
+        __bfloat162float(__float2bfloat16_rn(gv.x)),
+        __bfloat162float(__float2bfloat16_rn(gv.y)),
+        __bfloat162float(__float2bfloat16_rn(gv.z)),
+        __bfloat162float(__float2bfloat16_rn(gv.w)),
+    };
+    const __nv_bfloat16* xr = x + (size_t)r * 4 * D;
+    float xv[4][4];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const uint2 u = *reinterpret_cast<const uint2*>(xr + (size_t)t * D + c);
+        const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(&u);
+        xv[t][0] = __bfloat162float(h[0]);
+        xv[t][1] = __bfloat162float(h[1]);
+        xv[t][2] = __bfloat162float(h[2]);
+        xv[t][3] = __bfloat162float(h[3]);
+    }
+    __nv_bfloat16* orow = xout + (size_t)r * 4 * D;
+    const float* pr = post + (size_t)r * 4;
+    const float* cr = comb + (size_t)r * 16;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const float p = pr[s];
+        const float c0 = cr[s], c1 = cr[4 + s], c2 = cr[8 + s], c3 = cr[12 + s];
+        uint2 ou;
+        __nv_bfloat16* oh = reinterpret_cast<__nv_bfloat16*>(&ou);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float m = ((c0 * xv[0][j] + c1 * xv[1][j]) + c2 * xv[2][j]) + c3 * xv[3][j];
+            oh[j] = __float2bfloat16_rn(p * b[j] + m);
+        }
+        *reinterpret_cast<uint2*>(orow + (size_t)s * D + c) = ou;
+    }
+}

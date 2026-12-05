@@ -12,9 +12,16 @@ pub const Comm = struct {
     comm: nccl.Comm,
     rank: u32,
     world: u32,
+    has_lib: bool = true,
+
+    /// Local single-rank communicator (`world == 1`): skips libnccl.so entirely, deinit is a no-op.
+    pub fn local() Comm {
+        return .{ .lib = undefined, .comm = null, .rank = 0, .world = 1, .has_lib = false };
+    }
 
     /// Rank 0 makes the id and sends it; the others take it from the link. Needs the CUDA context current.
     pub fn init(link: Link, rank: u32, world: u32) !Comm {
+        if (world == 1) return local();
         var lib = try nccl.Library.open();
         errdefer lib.close();
         var id: nccl.UniqueId = undefined;
@@ -33,18 +40,22 @@ pub const Comm = struct {
     }
 
     pub fn deinit(c: *Comm) void {
-        _ = c.lib.api.ncclCommDestroy(c.comm);
-        c.lib.close();
+        if (c.has_lib) {
+            if (c.comm != null) _ = c.lib.api.ncclCommDestroy(c.comm);
+            c.lib.close();
+        }
         c.* = undefined;
     }
 
     /// `count` elements of `dtype` from every rank into `recv`, rank after rank.
     pub fn allGather(c: Comm, send: u64, recv: u64, count: usize, dtype: nccl.DataType, stream: cuda.Stream) !void {
+        if (!c.has_lib) return error.NoNcclAtWorld1;
         try c.lib.check(c.lib.api.ncclAllGather(send, recv, count, dtype, c.comm, stream.handle), "ncclAllGather");
     }
 
     /// `count` elements of `dtype` to rank `peer` and `rcount` from it, in one NCCL group (point to point).
     pub fn exchange(c: Comm, send: u64, count: usize, recv: u64, rcount: usize, dtype: nccl.DataType, peer: u32, stream: cuda.Stream) !void {
+        if (!c.has_lib) return error.NoNcclAtWorld1;
         try c.lib.check(c.lib.api.ncclGroupStart(), "ncclGroupStart");
         const s = c.lib.api.ncclSend(send, count, dtype, @intCast(peer), c.comm, stream.handle);
         const r = c.lib.api.ncclRecv(recv, rcount, dtype, @intCast(peer), c.comm, stream.handle);

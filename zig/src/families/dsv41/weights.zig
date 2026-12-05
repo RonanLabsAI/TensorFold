@@ -10,9 +10,23 @@ const checkpoint = @import("checkpoint.zig");
 const dio = @import("core").direct_io;
 
 /// The largest stretch of the rank cache read whole for one layer's experts.
-const max_span = 5 << 30;
+const max_span = 10 << 30;
 /// The size of one direct read within such a stretch.
 const span_piece = 64 << 20;
+
+/// Per-layer routed MXFP4 expert buffer size at world == 1 (384 experts * 3 * (2304*2560 + 2304*160)).
+pub const mxfp4_layer_bytes_w1: u64 = 7_219_445_760;
+
+/// Number of trailing target layers whose MXFP4 routed experts are placed in Grace pinned zero-copy host memory.
+/// Controlled by TF_DS_HOST_EXPERT_LAYERS=N; defaults to 9 (~60.5 GiB) when world == 1 and quant == .fp8_mxfp4.
+pub fn hostExpertLayers(world: u32, quant: @import("config.zig").QuantFormat) usize {
+    if (quant != .fp8_mxfp4) return 0;
+    if (std.c.getenv("TF_DS_HOST_EXPERT_LAYERS")) |v| {
+        const s = std.mem.span(v);
+        if (s.len > 0) return std.fmt.parseInt(usize, s, 10) catch 0;
+    }
+    return if (world == 1) 9 else 0;
+}
 
 /// An EXL3 linear (is_fp8 == false: trellis words, suh, svh), or an official FP8/BF16 linear (is_fp8 == true:
 /// words = [N, K] E4M3 or BF16 row-major, suh = [N/32, K/32] UE8M0 scale or 0 for BF16).
@@ -93,7 +107,7 @@ pub const Layer = struct {
     wkv: Linear = undefined,
     kv_norm: u64 = 0,
     sink: u64 = 0, // this rank's heads, f32
-    wo_a: [4]Linear = undefined, // this rank's groups
+    wo_a: [8]Linear = undefined, // this rank's groups (4 at TP2, 8 at TP1)
     groups: u32 = 4, // wo_a's entries loaded: the rank's groups, its pair's half of them on a 2D node
     wo_b: Linear = undefined, // this rank's groups' input rows (a 2D node: its pair's output columns of them)
     comp_wkv: ?Linear = null,
@@ -129,6 +143,7 @@ pub const Weights = struct {
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
     named: std.ArrayList(Named) = .empty,
     bytes: u64 = 0,
+    host_bytes: u64 = 0,
 
     pub fn deinit(w: *Weights) void {
         for (w.buffers.items) |*b| b.free();
@@ -349,8 +364,8 @@ const Loader = struct {
         };
     }
 
-    /// Official MXFP4 routed experts + FP8 shared expert packed into one contiguous GPU buffer per layer.
-    fn expertsMxfp4(L: *Loader, p: []const u8, n: usize, half: [2]usize, gu: [2]usize, dcols: ?[2]usize, d: usize) !Experts {
+    /// Official MXFP4 routed experts + FP8 shared expert packed into one contiguous GPU (or Grace host-mapped) buffer per layer.
+    fn expertsMxfp4(L: *Loader, p: []const u8, n: usize, half: [2]usize, gu: [2]usize, dcols: ?[2]usize, d: usize, on_host: bool) !Experts {
         const width = gu[1] - gu[0];
         const down_k = half[1] - half[0];
         const down_n = if (dcols) |dc| dc[1] - dc[0] else d;
@@ -394,7 +409,7 @@ const Loader = struct {
         const off_w2s = std.mem.alignForward(usize, off_w2c + n * w2c_one, 256);
         const total = std.mem.alignForward(usize, off_w2s + n * w2s_one, 256);
 
-        var buf = try cuda.DeviceBuffer.alloc(L.d, total);
+        var buf = if (on_host) try cuda.DeviceBuffer.allocHostMapped(L.d, total) else try cuda.DeviceBuffer.alloc(L.d, total);
         errdefer buf.free();
         for (0..n) |e| {
             const p1 = try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{d}.w1", .{ p, e });
@@ -409,7 +424,7 @@ const Loader = struct {
         }
         try L.w.buffers.append(L.gpa, buf);
         try L.w.named.append(L.gpa, .{ .name = try std.fmt.allocPrint(L.gpa, "{s}.ffn.experts.mxfp4", .{p}), .ptr = buf.ptr, .len = total });
-        L.w.bytes += total;
+        if (on_host) L.w.host_bytes += total else L.w.bytes += total;
 
         const sh_w1 = try L.linearFp8(try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts.w1", .{p}), gu, null, true);
         const sh_w3 = try L.linearFp8(try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts.w3", .{p}), gu, null, true);
@@ -680,7 +695,7 @@ const Loader = struct {
         return r;
     }
 
-    fn block(L: *Loader, c: Config, s: plan.Split, p: []const u8, i: usize, n_experts: usize) !Layer {
+    fn block(L: *Loader, c: Config, s: plan.Split, p: []const u8, i: usize, n_experts: usize, host_experts: bool) !Layer {
         var nb: [256]u8 = undefined;
         const gl = s.groups(c);
         const is_fp8 = c.quant == .fp8_mxfp4;
@@ -743,7 +758,7 @@ const Loader = struct {
         lay.gate_w = try L.plain(try std.fmt.bufPrint(&nb, "{s}.ffn.gate.weight", .{p}), .f16);
         lay.gate_b = try L.plain(try std.fmt.bufPrint(&nb, "{s}.ffn.gate.bias", .{p}), .f32);
         const xp = s.expertParts(c);
-        lay.experts = if (is_fp8) try L.expertsMxfp4(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden) else try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, xp.rest, s.pair);
+        lay.experts = if (is_fp8) try L.expertsMxfp4(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, host_experts) else try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, xp.rest, s.pair);
         if (c.engram_layers.has(i)) {
             lay.engram_wkv = if (is_fp8) try L.linearFp8(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), true) else try L.linear(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
             if (s.pair != null) lay.engram_wkv.?.plan_n = @intCast((c.hc + 1) * c.hidden);
@@ -777,15 +792,17 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
     if (s.pair != null) w.head.plan_n = @intCast(s.vocab(c)); // the vocabulary half's plan
     w.vocab_lo = vr[0];
     w.vocab_hi = vr[1];
+    const host_layers = @min(hostExpertLayers(s.world, c.quant), c.layers);
+    const host_from = c.layers - host_layers;
     w.layers = try gpa.alloc(Layer, c.layers);
     var nb: [64]u8 = undefined;
-    for (0..c.layers) |i| w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts);
+    for (0..c.layers) |i| w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts, i >= host_from);
     if (dspark and c.dspark_block > 0) {
         const blocks = try gpa.alloc(Layer, c.draft_layers);
         errdefer gpa.free(blocks);
         // DSpark stays TP2 inside the pair on a 2D node (weights.py _load_2d)
         const tp2: plan.Split = .{ .rank = s.rank, .world = s.world };
-        for (0..c.draft_layers) |j| blocks[j] = try L.block(c, tp2, try std.fmt.bufPrint(&nb, "mtp.{d}", .{j}), c.layers + j, c.draft_experts);
+        for (0..c.draft_layers) |j| blocks[j] = try L.block(c, tp2, try std.fmt.bufPrint(&nb, "mtp.{d}", .{j}), c.layers + j, c.draft_experts, false);
         var lb: [64]u8 = undefined;
         const last = try std.fmt.bufPrint(&lb, "mtp.{d}", .{c.draft_layers - 1});
         var tb: [128]u8 = undefined;
@@ -799,6 +816,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
             .conf = try L.plainAsF16(try std.fmt.bufPrint(&tb, "{s}.confidence_head.proj.weight", .{last})),
         };
     }
+    if (w.host_bytes > 0) std.log.info("dsv41: placed {d} trailing MXFP4 expert layers ({d:.1} GiB) in Grace pinned zero-copy host memory; {d:.1} GiB in GPU HBM", .{ host_layers, @as(f64, @floatFromInt(w.host_bytes)) / (1 << 30), @as(f64, @floatFromInt(w.bytes)) / (1 << 30) });
     if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
     return w;
 }
