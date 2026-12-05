@@ -68,7 +68,8 @@ pub const Options = struct {
     arena_bytes: usize = 0, // the device arena's first block (0: it grows from 256 MiB blocks as the buffers ask)
     round_rows: usize = round.default_rows, // a round's rows at most (TF_DS_ROUND_ROWS; the four-node lane's 48)
     streams: usize = draft.default_streams, // the pool's streams (--parallel; the four-node lane's 16)
-    round_ms: ?[]const f64 = null, // the lane core's round costs by rows (TF_DS_ROUND_MS; null: the served ROUND_MS)
+    round_ms: ?[]const f64 = null, // the lane core's round costs by rows (TF_DS_ROUND_MS; null: quant-specific default)
+    draft_ms: ?f64 = null, // per-step draft cost ms (TF_DS_DRAFT_MS; null: quant-specific default)
     vision_bias: ?[]const u8 = null, // gate_bias_vl.safetensors (null: the kit's vision/): the image-span routing bias
 };
 
@@ -96,7 +97,8 @@ pub const Model = struct {
     rank: u32,
     world: u32,
     streams: usize, // the pool's streams (Options.streams)
-    round_ms: []const f64, // the lane core's round costs by rows (Options.round_ms, else draft.round_ms)
+    round_ms: []const f64, // the lane core's round costs by rows (Options.round_ms, else quant-specific default)
+    draft_ms: f64, // per-step draft cost ms (Options.draft_ms, else quant-specific default)
     pool_cap: usize,
     ctx_cap: usize, // a stream's extent at most (Options.context, else the pool)
     cache_dir: std.Io.Dir,
@@ -137,7 +139,8 @@ pub const Model = struct {
     host_pos: []i64,
     ids64: []i64,
     vocab: usize,
-    logits: []f32, // round.max_rows rows of logits on the host
+    logits: []f32, // round.max_rows rows of logits on the host (CUDA pinned when available)
+    logits_pinned: bool = false,
     amax: u64, // u32 [round.max_rows]: a round's greedy tokens on the device (roundArgmax)
     amax_host: [round.max_rows]u32 = undefined,
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
@@ -199,8 +202,6 @@ pub const Model = struct {
         }
         if (std.c.getenv("TF_EXL3_L2_DELAY_NS")) |v| ops_mod.l2_delay_ns = std.fmt.parseInt(c_longlong, std.mem.span(v), 10) catch ops_mod.l2_delay_ns;
         if (std.c.getenv("TF_EXL3_L2_RATE_GBPS")) |v| ops_mod.l2_rate_gbps = std.fmt.parseFloat(f64, std.mem.span(v)) catch ops_mod.l2_rate_gbps;
-        m.round_ms = o.round_ms orelse &draft.round_ms;
-        if (m.round_ms.len == 0) return error.BadRoundMs;
         m.pool_cap = o.pool;
         m.ctx_cap = if (o.context != 0) @min(o.context, o.pool) else o.pool;
         m.fill_slot = 0;
@@ -233,6 +234,9 @@ pub const Model = struct {
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
+        m.round_ms = o.round_ms orelse if (c.quant == .fp8_mxfp4) &draft.gb300_fp8_round_ms else &draft.round_ms;
+        if (m.round_ms.len == 0) return error.BadRoundMs;
+        m.draft_ms = o.draft_ms orelse if (c.quant == .fp8_mxfp4) draft.gb300_fp8_draft_ms else draft.draft_ms;
         m.stream = try cuda.Stream.init(d, true);
         errdefer m.stream.deinit();
 
@@ -298,6 +302,30 @@ pub const Model = struct {
         errdefer if (m.fp8k) |*x| x.unload();
         m.mxk = if (c.quant == .fp8_mxfp4) try mxfp4_experts.Kernels.load(d, cuda.kernels.dsv41_mxfp4_experts) else null;
         errdefer if (m.mxk) |*x| x.unload();
+        if (std.c.getenv("TF_DS_BF16_MIN_M")) |v| {
+            fp8_linear.bf16_min_m = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fp8_linear.bf16_min_m;
+        }
+        // Load-time FP8 -> BF16 dense/shared/Engram/DSpark + router gate weight cache for Blackwell tcgen05 Tensor Cores.
+        // Auto-enabled on fp8_mxfp4 when GPU free VRAM >= 32 GiB (e.g. GB300 TP=2), or explicitly via TF_DS_DENSE_BF16=0|1.
+        if (m.fp8k) |*fk| {
+            const want_bf16 = if (std.c.getenv("TF_DS_DENSE_BF16")) |v|
+                !std.mem.eql(u8, std.mem.span(v), "0")
+            else blk: {
+                var free_bytes: usize = 0;
+                var total_bytes: usize = 0;
+                break :blk if (d.api.cuMemGetInfo_v2(&free_bytes, &total_bytes) == cuda.abi.success)
+                    free_bytes >= (32 << 30)
+                else
+                    false;
+            };
+            if (want_bf16) {
+                const cached_bytes = try fp8_linear.buildDenseBf16(fk, d, m.stream, &m.w, c.*);
+                std.log.info("dsv41: cached {d:.2} GiB dense/shared BF16 weights for tcgen05 Tensor Cores (M >= {d})", .{
+                    @as(f64, @floatFromInt(cached_bytes)) / (1 << 30),
+                    fp8_linear.bf16_min_m,
+                });
+            }
+        }
         m.ops = try ops_mod.Ops.load(d, cuda.kernels.torch_pointwise, cuda.kernels.torch_movement, cuda.kernels.dsv41_ops);
         errdefer m.ops.unload();
         m.ex = try exact.Exact.load(d, cuda.kernels.dsv41_torch);
@@ -368,8 +396,8 @@ pub const Model = struct {
         if (o.graphs) m.graphs = round.Graphs.init(gpa);
         if (o.side) try m.rd.useSide(&m.eng);
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
-        if (m.two) |t| if (t.ir != 0 and o.side and m.par == null) try m.rd.usePar(&m.eng); // parity in two launches: the rest beside the main gate / up
-        if (c.quant == .fp8_mxfp4 and o.side) try m.rd.usePar(&m.eng); // overlap shared FP8 expert with routed MXFP4 experts
+        if (m.two) |t| if (t.ir != 0 and o.side and m.par == null) try m.rd.usePar(&m.eng, &m.arena); // parity in two launches: the rest beside the main gate / up
+        if (c.quant == .fp8_mxfp4 and o.side) try m.rd.usePar(&m.eng, &m.arena); // overlap shared FP8/BF16 expert with routed MXFP4 experts
         if (o.drafts) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
@@ -415,7 +443,17 @@ pub const Model = struct {
         m.host_pos = try a.alloc(i64, chunk_rows);
         m.ids64 = try a.alloc(i64, chunk_rows);
         m.vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
-        m.logits = try a.alloc(f32, round.max_rows * m.vocab);
+        m.logits_pinned = false;
+        const logit_elems = round.max_rows * m.vocab;
+        var pinned_ptr: ?*anyopaque = null;
+        if (d.api.cuMemHostAlloc(&pinned_ptr, logit_elems * 4, cuda.abi.host_alloc_portable) == cuda.abi.success) {
+            if (pinned_ptr) |p| {
+                const f32p: [*]f32 = @ptrCast(@alignCast(p));
+                m.logits = f32p[0..logit_elems];
+                m.logits_pinned = true;
+            }
+        }
+        if (!m.logits_pinned) m.logits = try a.alloc(f32, logit_elems);
         return m;
     }
 
@@ -438,6 +476,10 @@ pub const Model = struct {
         m.rd.dropPrefetch();
         m.rd.dropPar();
         if (m.eh) |*eh| eh.deinitPinned(m.eng.d);
+        if (m.logits_pinned) {
+            _ = m.ctx.d.api.cuMemFreeHost(@ptrCast(m.logits.ptr));
+            m.logits_pinned = false;
+        }
         if (m.aio) |x| x.deinit();
         if (m.paio) |x| x.deinit();
         if (m.epool) |p| p.deinit(m.gpa);
@@ -835,7 +877,9 @@ pub const Model = struct {
             }
             if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
         }
-        try m.synchronize();
+        // On rank 0 (non-profiled), skip synchronizing here because lanes.verifyFn immediately queues
+        // roundArgmax or roundLogits on m.stream and synchronizes once after both complete.
+        if (m.prof or m.rank != 0) try m.synchronize();
         if (m.prof) m.t_absorb = m.now() - t1;
     }
 
@@ -880,16 +924,26 @@ pub const Model = struct {
 
     pub fn roundLogits(m: *Model, R: usize) ![]const f32 {
         const d = m.ctx.d;
-        try m.synchronize();
-        try d.check(d.api.cuMemcpyDtoH_v2(m.logits.ptr, m.rd.logits, R * m.vocab * 4), "cuMemcpyDtoH");
+        if (m.logits_pinned) {
+            try d.check(d.api.cuMemcpyDtoHAsync_v2(m.logits.ptr, m.rd.logits, R * m.vocab * 4, m.stream.handle), "cuMemcpyDtoHAsync");
+            try m.synchronize();
+        } else {
+            try m.synchronize();
+            try d.check(d.api.cuMemcpyDtoH_v2(m.logits.ptr, m.rd.logits, R * m.vocab * 4), "cuMemcpyDtoH");
+        }
         return m.logits[0 .. R * m.vocab];
     }
 
     /// The prompt's logits on the host (after a fill's last chunk).
     pub fn promptLogitsHost(m: *Model) ![]const f32 {
         const d = m.ctx.d;
-        try m.synchronize();
-        try d.check(d.api.cuMemcpyDtoH_v2(m.logits.ptr, m.ch.head_g, m.vocab * 4), "cuMemcpyDtoH");
+        if (m.logits_pinned) {
+            try d.check(d.api.cuMemcpyDtoHAsync_v2(m.logits.ptr, m.ch.head_g, m.vocab * 4, m.stream.handle), "cuMemcpyDtoHAsync");
+            try m.synchronize();
+        } else {
+            try m.synchronize();
+            try d.check(d.api.cuMemcpyDtoH_v2(m.logits.ptr, m.ch.head_g, m.vocab * 4), "cuMemcpyDtoH");
+        }
         return m.logits[0..m.vocab];
     }
 

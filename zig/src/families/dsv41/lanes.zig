@@ -576,8 +576,8 @@ pub const Lanes = struct {
             .speculate_early = false,
             .drafts = if (self.m.dr) |dr| @intCast(dr.n) else 1,
             .window_costs = self.wc[0..],
-            .mtp_step_ms = draft.draft_ms,
-            .solo_head_overhead_ms = if (drafting and self.solo_overhead) draft.draft_ms else null, // opt-in: the Python engine's fixed draft allowance
+            .mtp_step_ms = self.m.draft_ms,
+            .solo_head_overhead_ms = if (drafting and self.solo_overhead) self.m.draft_ms else null, // opt-in: the Python engine's fixed draft allowance
             .copy_proposals = !(drafting and self.no_copies), // opt-in: the draft head proposes; the Python engine makes no copies either
             .streams_exact = true,
             .hidden_rows = true,
@@ -1041,7 +1041,7 @@ pub const Lanes = struct {
         if (self.served_k == .all or (self.served_k == .solo and live == 1)) {
             const drafts: usize = if (self.m.dr) |dr| dr.n else 1;
             const kmax = @min(out.len, draft.depth(live, drafts, self.m.eng.round_rows));
-            const k = draft.chooseK(l.confs[0..out.len], kmax, live, drafts, self.m.eng.round_rows);
+            const k = draft.chooseKWith(l.confs[0..out.len], kmax, live, drafts, self.m.eng.round_rows, self.m.round_ms, self.m.draft_ms);
             for (out[k..]) |*o| o.* = 0.0;
         }
         return true;

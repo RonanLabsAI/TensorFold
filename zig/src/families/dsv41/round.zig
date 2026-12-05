@@ -26,9 +26,9 @@ const fp8_linear = @import("fp8_linear.zig");
 const mxfp4_experts = @import("mxfp4_experts.zig");
 const round2d = @import("round2d.zig");
 const exl3_experts2d = @import("exl3_experts2d.zig");
-const engram = @import("engram.zig");
 const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
+const cublas = @import("cublas.zig");
 
 const Engine = prompt.Engine;
 const Chunk = prompt.Chunk;
@@ -188,10 +188,11 @@ pub const Round = struct {
     pf: ?cuda.Stream = null,
     pf_fork: ?cuda.Event = null,
     pf_join: ?cuda.Event = null,
-    // a parity split's rest gate / up beside the main one (usePar): its stream and the fork / join events
+    // a parity split's rest gate / up (or FP8/BF16 shared expert) beside the main one (usePar): its stream, cuBLAS handle, and fork / join events
     par: ?cuda.Stream = null,
     par_fork: ?cuda.Event = null,
     par_join: ?cuda.Event = null,
+    par_blas: ?cublas.Blas = null,
     pf_out: bool = false,
     timer: ?*PhaseTimer = null, // eager rounds' GPU time by phase (a profile)
     // a profile's GPU clocks a round (Model.useClock): at the forward's start, then before and after each stretch
@@ -343,6 +344,7 @@ pub const Round = struct {
         rd.par = null;
         rd.par_fork = null;
         rd.par_join = null;
+        rd.par_blas = null;
         rd.pf_out = false;
         rd.timer = null;
         return rd;
@@ -373,19 +375,33 @@ pub const Round = struct {
     /// after wo_b: the router; after the experts: the next layer's input linears). It writes nothing.
     /// A parity split's rest gate / up on a stream of its own, beside the main gate / up (exl3_experts2d
     /// decodeGateUpParity): the same launches, the rest's blocks running alongside instead of after.
-    pub fn usePar(rd: *Round, e: *const Engine) !void {
+    pub fn usePar(rd: *Round, e: *const Engine, a: *prompt.Arena) !void {
         if (rd.par != null) return;
         var s = try cuda.Stream.init(e.d, true);
         errdefer s.deinit();
         rd.par_fork = try cuda.Event.init(e.d, false);
+        errdefer {
+            rd.par_fork.?.deinit();
+            rd.par_fork = null;
+        }
         rd.par_join = try cuda.Event.init(e.d, false);
+        errdefer {
+            rd.par_join.?.deinit();
+            rd.par_join = null;
+        }
+        if (e.c.quant == .fp8_mxfp4) {
+            const ws = try a.take(cublas.Blas.side_workspace_bytes);
+            rd.par_blas = cublas.Blas.openSized(s, ws, cublas.Blas.side_workspace_bytes) catch null;
+        }
         rd.par = s;
     }
 
     pub fn dropPar(rd: *Round) void {
+        if (rd.par_blas) |*b| b.close();
         if (rd.par_fork) |*x| x.deinit();
         if (rd.par_join) |*x| x.deinit();
         if (rd.par) |*s| s.deinit();
+        rd.par_blas = null;
         rd.par_fork = null;
         rd.par_join = null;
         rd.par = null;
@@ -621,9 +637,10 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     // the prefetch: this layer's wo_a and wo_b behind q's linears
     {
+        const use_bf16 = R >= fp8_linear.bf16_min_m;
         var r: [5][2]u64 = @splat(.{ 0, 0 });
-        for (lay.wo_a[0..lay.groups], 0..) |wo, j| r[j] = linearBytes(wo);
-        r[4] = linearBytes(lay.wo_b);
+        for (lay.wo_a[0..lay.groups], 0..) |wo, j| r[j] = linearBytes(wo, use_bf16);
+        r[4] = linearBytes(lay.wo_b, use_bf16);
         if (l2_skip & 1 == 0) try rd.prefetch(e, &r, l2_mb[0] << 20);
     }
     try rd.mark(e, .a_q);
@@ -806,13 +823,18 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     const R = rd.r;
     const sl = e.slots();
     const kc: usize = if (R > 32 and e.fp8 != null) blk: {
-        try fp8_linear.routerGate(e.fp8.?, e.s, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
+        if (lay.gate_w_bf16 != 0) {
+            try e.blas.linearBf16Strided(rd.x, c.hidden, lay.gate_w_bf16, rd.gl, c.experts, true, R, c.hidden, c.experts);
+        } else {
+            try fp8_linear.routerGate(e.fp8.?, e.s, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
+        }
         break :blk 0;
     } else try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
     try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - 1, rd.pick, rd.mw, R, c.experts, sl);
     try rd.mark(e, .m_rt);
     if (lay.experts.mxfp4 != null) {
-        try mxfp4_experts.decode(e.mx.?, e.fp8.?, e.s, rd.par, rd.par_fork, rd.par_join, lay.experts, ch.mxs, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, sl, c.swiglu_limit);
+        const pb: ?*const cublas.Blas = if (rd.par_blas) |*b| b else null;
+        try mxfp4_experts.decode(e.mx.?, e.fp8.?, e.blas, pb, e.s, rd.par, rd.par_fork, rd.par_join, lay.experts, ch.mxs, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, sl, c.swiglu_limit);
     } else if (e.two) |tw| if (tw.ir != 0) {
         // 2D with the parity split: the rest's gate / up in the main launch (else beside it), the packs exchanged and
         // assembled, down
@@ -835,18 +857,22 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
     if (li + 1 < e.w.layers.len) {
+        const use_bf16 = R >= fp8_linear.bf16_min_m;
         const nx = e.w.layers[li + 1];
         if (nx.engram_wkv) |ew| {
-            if (l2_skip & 4 == 0) try rd.prefetch(e, &.{linearBytes(ew)}, l2_mb[3] << 20);
+            if (l2_skip & 4 == 0) try rd.prefetch(e, &.{linearBytes(ew, use_bf16)}, l2_mb[3] << 20);
         } else {
-            if (l2_skip & 4 == 0) try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, l2_mb[2] << 20);
+            if (l2_skip & 4 == 0) try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a, use_bf16), linearBytes(nx.wkv, use_bf16), if (nx.comp_wkv) |x| linearBytes(x, use_bf16) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x, use_bf16) else .{ 0, 0 }, linearBytes(nx.wq_b, use_bf16) }, l2_mb[2] << 20);
         }
-    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, l2_mb[2] << 20);
+    } else try rd.prefetch(e, &.{linearBytes(e.w.head, R >= fp8_linear.bf16_min_m)}, l2_mb[2] << 20);
 }
 
-/// A linear's weight bytes (for L2 prefetch): EXL3 trellis, or FP8 (1 B/elem) / BF16 (2 B/elem).
-fn linearBytes(l: weights.Linear) [2]u64 {
-    if (l.is_fp8) return .{ l.words, @as(u64, l.k) * l.n * (if (l.suh != 0) @as(u64, 1) else 2) };
+/// A linear's weight bytes (for L2 prefetch): EXL3 trellis, cached BF16, or FP8 (1 B/elem) / BF16 (2 B/elem).
+fn linearBytes(l: weights.Linear, use_bf16: bool) [2]u64 {
+    if (l.is_fp8) {
+        if (use_bf16 and l.bf16 != 0) return .{ l.bf16, @as(u64, l.k) * l.n * 2 };
+        return .{ l.words, @as(u64, l.k) * l.n * (if (l.suh != 0) @as(u64, 1) else 2) };
+    }
     return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
 }
 
@@ -1241,7 +1267,7 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const A
     const w0 = f0 * tbl.row_w;
     const s0 = f0 * tbl.row_s;
     const dst_rows = eh.pinned_rows orelse eh.rows;
-    for (0..m) |i| engram.decodeRow(eh.w[w0 + i * tbl.row_w ..][0..tbl.row_w], eh.s[s0 + i * tbl.row_s ..][0..tbl.row_s], dst_rows[w0 + i * tbl.row_w ..][0..tbl.row_w]);
+    try eh.pool.decodeBuf(eh.w[w0..][0 .. m * tbl.row_w], eh.s[s0..][0 .. m * tbl.row_s], dst_rows[w0..][0 .. m * tbl.row_w], m, tbl.row_w, tbl.row_s);
     const t3 = stamp(eh);
     try prompt.upload(e, rd.e_in[j], dst_rows[w0..].ptr, m * tbl.row_w * 2);
     if (eh.io != null) {
@@ -1253,7 +1279,7 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const A
 }
 
 /// Zero-IO RAM-mapped Engram prep: hashes all windows once, decodes directly from mmap into pinned host memory
-/// (zero intermediate copies, zero syscalls), and queues non-blocking async H2D into rd.e_in[0..elayers.len].
+/// (parallelized across eh.pool when m >= 64, zero syscalls), and queues non-blocking async H2D into rd.e_in[0..elayers.len].
 fn engramPrepAllMapped(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, seq: []const i32, rows: Rows) !void {
     const c = e.c;
     const R = rows.ids.len;
@@ -1276,26 +1302,13 @@ fn engramPrepAllMapped(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, seq
     for (elayers, 0..) |li, j| {
         const td = if (j == 0) t1 else stamp(eh);
         const tbl = eh.tables.layers.get(li) orelse return error.MissingEngramTable;
-        const mw = tbl.map_w orelse return error.NotMapped;
-        const ms = tbl.map_s orelse return error.NotMapped;
         const f0 = aheadRow(j) * k;
         const w0 = f0 * tbl.row_w;
-        var idx: usize = 0;
         for (0..R) |r| {
             const hbase = (r * eh.hasher.layers + j) * cols + eh.lo;
-            for (0..k) |q| {
-                const raw = eh.hashes[hbase + q];
-                if (raw < 0) return error.ReadFailed;
-                const id: u64 = @intCast(raw);
-                if (id >= tbl.rows) return error.ReadFailed;
-                engram.decodeRow(
-                    mw[id * tbl.row_w ..][0..tbl.row_w],
-                    ms[id * tbl.row_s ..][0..tbl.row_s],
-                    dst_rows[w0 + idx * tbl.row_w ..][0..tbl.row_w],
-                );
-                idx += 1;
-            }
+            for (0..k) |q| eh.flat[f0 + r * k + q] = eh.hashes[hbase + q];
         }
+        try eh.pool.decodeMmap(tbl, eh.flat[f0..][0..m], dst_rows[w0..][0 .. m * tbl.row_w]);
         const t2 = stamp(eh);
         try prompt.upload(e, rd.e_in[j], dst_rows[w0..].ptr, m * tbl.row_w * 2);
         if (eh.io != null) {

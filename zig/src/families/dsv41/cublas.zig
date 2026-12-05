@@ -23,6 +23,7 @@ pub const Api = struct {
     cublasSetMathMode: *const fn (Handle, c_int) callconv(.c) S,
     cublasSgemm_v2: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const f32, D, c_int, D, c_int, *const f32, D, c_int) callconv(.c) S,
     cublasGemmEx: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const anyopaque, D, c_int, c_int, D, c_int, c_int, *const anyopaque, D, c_int, c_int, c_int, c_int) callconv(.c) S,
+    cublasGemmStridedBatchedEx: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const anyopaque, D, c_int, c_int, i64, D, c_int, c_int, i64, *const anyopaque, D, c_int, c_int, i64, c_int, c_int, c_int) callconv(.c) S,
 };
 
 /// One handle bound to a stream, with torch's workspace size and math mode.
@@ -33,8 +34,14 @@ pub const Blas = struct {
 
     /// torch's default cuBLAS workspace on this GPU (the recorded cublasSetWorkspace_v2 size).
     pub const workspace_bytes: usize = 32 << 20;
+    /// Compact workspace for side-stream cuBLAS handles (e.g., shared expert on rd.par).
+    pub const side_workspace_bytes: usize = 4 << 20;
 
     pub fn open(stream: cuda.Stream, workspace: u64) Error!Blas {
+        return openSized(stream, workspace, workspace_bytes);
+    }
+
+    pub fn openSized(stream: cuda.Stream, workspace: u64, ws_bytes: usize) Error!Blas {
         var lib = std.DynLib.open("libcublas.so.13") catch std.DynLib.open("libcublas.so") catch return error.LibraryUnavailable;
         errdefer lib.close();
         var api: Api = undefined;
@@ -45,7 +52,7 @@ pub const Blas = struct {
         var b: Blas = .{ .lib = lib, .api = api };
         try b.check(api.cublasCreate_v2(&b.handle));
         try b.check(api.cublasSetStream_v2(b.handle, stream.handle));
-        try b.check(api.cublasSetWorkspace_v2(b.handle, workspace, workspace_bytes));
+        try b.check(api.cublasSetWorkspace_v2(b.handle, workspace, ws_bytes));
         try b.check(api.cublasSetMathMode(b.handle, default_math));
         return b;
     }
@@ -81,6 +88,17 @@ pub const Blas = struct {
         const f32_type: c_int = 0; // CUDA_R_32F
         const c_type: c_int = if (out_f32) f32_type else bf16_type;
         try b.check(b.api.cublasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, bf16_type, @intCast(k), x, bf16_type, @intCast(ldx), &zero, out, c_type, @intCast(ldo), 68, 99));
+    }
+
+    /// Strided-batched BF16 x BF16^T -> BF16 or FP32 (e.g., wo_a's 4 groups in one tcgen05 launch).
+    /// Strides are in elements (not bytes).
+    pub fn linearBf16StridedBatched(b: *const Blas, x: u64, ldx: usize, stride_x: i64, w: u64, stride_w: i64, out: u64, ldo: usize, stride_out: i64, out_f32: bool, rows: usize, k: usize, n: usize, batch: usize) Error!void {
+        const one: f32 = 1;
+        const zero: f32 = 0;
+        const bf16_type: c_int = 14; // CUDA_R_16BF
+        const f32_type: c_int = 0; // CUDA_R_32F
+        const c_type: c_int = if (out_f32) f32_type else bf16_type;
+        try b.check(b.api.cublasGemmStridedBatchedEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, bf16_type, @intCast(k), stride_w, x, bf16_type, @intCast(ldx), stride_x, &zero, out, c_type, @intCast(ldo), stride_out, @intCast(batch), 68, 99));
     }
 
     /// torch.matmul of x [rows, k] fp32 (row-major) and w [n, k] fp32 transposed: out [rows, n] fp32, as torch issues

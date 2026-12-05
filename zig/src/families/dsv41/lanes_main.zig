@@ -66,6 +66,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.c.getenv("TF_DS_STREAMS")) |v| o.streams = try std.fmt.parseInt(usize, std.mem.span(v), 10);
         if (std.c.getenv("TF_DS_ROUND_ROWS")) |v| o.round_rows = try std.fmt.parseInt(usize, std.mem.span(v), 10);
     }
+    if (std.c.getenv("TF_DS_DRAFT_MS")) |v| o.draft_ms = try std.fmt.parseFloat(f64, std.mem.trim(u8, std.mem.span(v), " "));
     var requests_file: ?[]const u8 = null;
     var parallel: ?usize = null; // default: every stream of the pool
     var arena_gib: ?usize = null;
@@ -88,6 +89,8 @@ pub fn main(init: std.process.Init) !u8 {
             o.round_rows = try std.fmt.parseInt(usize, val, 10);
         } else if (std.mem.eql(u8, key, "--round-ms")) {
             o.round_ms = try dsv41.lanes.parseMs(a, val);
+        } else if (std.mem.eql(u8, key, "--draft-ms")) {
+            o.draft_ms = try std.fmt.parseFloat(f64, val);
         } else if (std.mem.eql(u8, key, "--streams")) {
             o.streams = try std.fmt.parseInt(usize, val, 10);
         } else if (std.mem.eql(u8, key, "--pool")) {

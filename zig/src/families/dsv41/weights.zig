@@ -15,8 +15,8 @@ const max_span = 5 << 30;
 const span_piece = 64 << 20;
 
 /// An EXL3 linear (is_fp8 == false: trellis words, suh, svh), or an official FP8/BF16 linear (is_fp8 == true:
-/// words = [N, K] E4M3 or BF16 row-major, suh = [N/32, K/32] UE8M0 scale or 0 for BF16).
-pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, is_fp8: bool = false };
+/// words = [N, K] E4M3 or BF16 row-major, suh = [N/32, K/32] UE8M0 scale or 0 for BF16, optional cached bf16 [N, K]).
+pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, is_fp8: bool = false, bf16: u64 = 0 };
 
 /// Official DeepSeek-V4.1 MXFP4 routed experts + FP8 shared expert, packed into one contiguous device buffer per layer.
 pub const Mxfp4Experts = struct {
@@ -105,6 +105,7 @@ pub const Layer = struct {
     idx_wk: ?Linear = null,
     idx_k_norm: u64 = 0,
     gate_w: u64 = 0, // [E, d] f16
+    gate_w_bf16: u64 = 0, // optional load-time [E, d] bf16 cache for tcgen05 router gate (R > 32)
     gate_b: u64 = 0, // [E] f32
     gate_b_vl: u64 = 0, // [E] f32: the routing bias of image-span tokens (the checkpoint's extra gate_bias_vl)
     experts: Experts = undefined,

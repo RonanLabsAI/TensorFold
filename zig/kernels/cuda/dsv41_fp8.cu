@@ -478,7 +478,16 @@ tf_dsv41_router_gate(const __nv_bfloat16* __restrict__ X, int ldx, const __half*
     dsv41_fp8::pdl_launch();
 }
 
-// Fast FP8 (E4M3 + 32x32 UE8M0) -> BF16 dequant for prefill (M > 128) into cuBLAS BF16 GEMM.
+// Fast FP16 -> BF16 conversion for load-time router gate BF16 cache.
+extern "C" __global__ void __launch_bounds__(256)
+tf_dsv41_f16_to_bf16(const __half* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t count) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += (size_t)gridDim.x * blockDim.x) {
+        out[i] = __float2bfloat16_rn(__half2float(in[i]));
+    }
+}
+
+// Fast FP8 (E4M3 + 32x32 UE8M0) -> BF16 dequant for prefill (M > 128) and load-time dense BF16 cache.
 extern "C" __global__ void __launch_bounds__(256)
 tf_dsv41_fp8_dequant_bf16(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
                           __nv_bfloat16* __restrict__ out, int N, int K) {

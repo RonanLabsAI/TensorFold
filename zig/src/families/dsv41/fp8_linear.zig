@@ -3,12 +3,22 @@
 //! and prefill (>128 rows, fast FP8->BF16 dequant + cuBLAS BF16 GEMM).
 const std = @import("std");
 const cuda = @import("cuda");
+const Config = @import("config.zig").Config;
 const weights = @import("weights.zig");
 const cublas = @import("cublas.zig");
 const exl3_linear = @import("exl3_linear.zig");
 
 pub const gmax = 8;
 pub const bn = 32; // output columns per CTA (4 warps x 8 cols = 1 FP8 scale block, 128 threads/CTA)
+
+/// Minimum batch rows M to dispatch cached BF16 dense/shared projections to cuBLAS tcgen05 Tensor Cores.
+/// Keeps C1 (M=1..6) on row-invariant dsv41_fp8 m8 for 100% bit-exact D1==D0 parity; overridable via TF_DS_BF16_MIN_M.
+pub var bf16_min_m: usize = 12;
+
+/// Device pointer to BF16 [N, K] weight if native BF16 (suh == 0) or load-time dequantized (bf16 != 0), else 0.
+pub fn bf16Ptr(l: weights.Linear) u64 {
+    return if (l.suh == 0) l.words else l.bf16;
+}
 
 /// Optimal Split-K for zero-SMEM BN=32 FP8 MMA targeting >= 960 CTAs (capped at 8) to saturate 8 TB/s HBM3e.
 pub fn planSk(k: usize, n: usize) u32 {
@@ -60,6 +70,7 @@ pub const Kernels = struct {
     r2: cuda.Function,
     r4: cuda.Function,
     dequant: cuda.Function,
+    f16_to_bf16: cuda.Function,
     kv_norm_rope: cuda.Function,
     rope_heads: cuda.Function,
     router_gate: cuda.Function,
@@ -74,6 +85,7 @@ pub const Kernels = struct {
             .r2 = try mod.function("tf_dsv41_fp8_glinear_r2"),
             .r4 = try mod.function("tf_dsv41_fp8_glinear_r4"),
             .dequant = try mod.function("tf_dsv41_fp8_dequant_bf16"),
+            .f16_to_bf16 = try mod.function("tf_dsv41_f16_to_bf16"),
             .kv_norm_rope = try mod.function("tf_dsv41_kv_norm_rope"),
             .rope_heads = try mod.function("tf_dsv41_rope_heads"),
             .router_gate = try mod.function("tf_dsv41_router_gate"),
@@ -150,13 +162,118 @@ pub fn dequantBf16(k: *const Kernels, stream: cuda.Stream, l: weights.Linear, ou
     try cuda.launch.launch(k.dequant, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 256 } }, stream, &args);
 }
 
-/// Prefill linear (M > 128, or wide BF16 head at M >= 24): optional FP8->BF16 dequant into `ws_w` + cuBLAS BF16 GEMM.
+/// Fast FP16 -> BF16 conversion on device.
+pub fn f16ToBf16(k: *const Kernels, stream: cuda.Stream, in: u64, out: u64, count: usize) !void {
+    if (count == 0) return;
+    const grid = @min((count + 255) / 256, 65535);
+    var args: cuda.Args = .{};
+    args.add(in);
+    args.add(out);
+    args.add(@as(u64, count));
+    try cuda.launch.launch(k.f16_to_bf16, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 256 } }, stream, &args);
+}
+
+/// Prefill linear (M > 128, or cached BF16 / wide BF16 head at M >= bf16_min_m): uses cached BF16 weight directly
+/// when available (zero dequant), else FP8->BF16 dequant into `ws_w` + cuBLAS BF16 tcgen05 GEMM.
 pub fn prefill(k: *const Kernels, blas: *const cublas.Blas, stream: cuda.Stream, ws_w: u64, l: weights.Linear, x: u64, ldx: usize, out: u64, out_f32: bool, os: usize, m: usize) !void {
-    const w_ptr = if (l.suh != 0) blk: {
+    const cached = bf16Ptr(l);
+    const w_ptr = if (cached != 0) cached else blk: {
         try dequantBf16(k, stream, l, ws_w);
         break :blk ws_w;
-    } else l.words;
+    };
     try blas.linearBf16Strided(x, ldx, w_ptr, out, os, out_f32, m, l.k, l.n);
+}
+
+/// Load-time FP8 -> BF16 dense/shared/Engram/DSpark + router gate weight cache in one contiguous device buffer.
+/// Eliminates on-the-fly dequant and enables 5-7 us cuBLAS tcgen05 BF16 Tensor Core GEMMs for M >= bf16_min_m.
+/// Packs each layer's wo_a[0..groups] contiguously so cublasGemmStridedBatchedEx runs all groups in one launch.
+pub fn buildDenseBf16(k: *const Kernels, d: *const cuda.Driver, stream: cuda.Stream, w: *weights.Weights, c: Config) !usize {
+    const align256 = struct {
+        fn f(x: usize) usize {
+            return std.mem.alignForward(usize, x, 256);
+        }
+    }.f;
+    const linBytes = struct {
+        fn f(l: weights.Linear) usize {
+            return if (l.is_fp8 and l.suh != 0) @as(usize, l.n) * l.k * 2 else 0;
+        }
+    }.f;
+    const blockBytes = struct {
+        fn f(lay: weights.Layer, gate_elems: usize) usize {
+            var tot: usize = 0;
+            for ([_]weights.Linear{ lay.wq_a, lay.wkv, lay.wq_b, lay.wo_b }) |l| tot = align256(tot + linBytes(l));
+            // Pack wo_a[0..groups] contiguously with no inter-group padding for strided batched GEMM.
+            var woa: usize = 0;
+            for (lay.wo_a[0..lay.groups]) |l| woa += linBytes(l);
+            tot = align256(tot + woa);
+            if (lay.idx_wq_b) |l| tot = align256(tot + linBytes(l));
+            if (lay.engram_wkv) |l| tot = align256(tot + linBytes(l));
+            if (lay.experts.mxfp4) |mx| {
+                for ([_]weights.Linear{ mx.sh_w1, mx.sh_w3, mx.sh_w2 }) |l| tot = align256(tot + linBytes(l));
+            }
+            if (gate_elems > 0 and lay.gate_w != 0) tot = align256(tot + gate_elems * 2);
+            return tot;
+        }
+    }.f;
+
+    var total: usize = 0;
+    const gate_elems = c.experts * c.hidden;
+    for (w.layers) |lay| total += blockBytes(lay, gate_elems);
+    if (w.dspark) |ds| {
+        total = align256(total + linBytes(ds.main_proj));
+        for (ds.blocks) |lay| total += blockBytes(lay, 0);
+    }
+    if (total == 0) return 0;
+
+    var buf = try cuda.DeviceBuffer.alloc(d, total);
+    errdefer buf.free();
+    var off: usize = 0;
+
+    const fillLin = struct {
+        fn f(kern: *const Kernels, st: cuda.Stream, base: u64, cursor: *usize, l: *weights.Linear, pad_after: bool) !void {
+            if (!l.is_fp8 or l.suh == 0) return;
+            const sz = @as(usize, l.n) * l.k * 2;
+            const dst = base + cursor.*;
+            try dequantBf16(kern, st, l.*, dst);
+            l.bf16 = dst;
+            cursor.* = if (pad_after) std.mem.alignForward(usize, cursor.* + sz, 256) else cursor.* + sz;
+        }
+    }.f;
+
+    const fillBlock = struct {
+        fn f(kern: *const Kernels, st: cuda.Stream, base: u64, cursor: *usize, lay: *weights.Layer, g_elems: usize) !void {
+            try fillLin(kern, st, base, cursor, &lay.wq_a, true);
+            try fillLin(kern, st, base, cursor, &lay.wkv, true);
+            try fillLin(kern, st, base, cursor, &lay.wq_b, true);
+            try fillLin(kern, st, base, cursor, &lay.wo_b, true);
+            for (lay.wo_a[0..lay.groups]) |*wo| try fillLin(kern, st, base, cursor, wo, false);
+            cursor.* = std.mem.alignForward(usize, cursor.*, 256);
+            if (lay.idx_wq_b) |*l| try fillLin(kern, st, base, cursor, l, true);
+            if (lay.engram_wkv) |*l| try fillLin(kern, st, base, cursor, l, true);
+            if (lay.experts.mxfp4) |*mx| {
+                try fillLin(kern, st, base, cursor, &mx.sh_w1, true);
+                try fillLin(kern, st, base, cursor, &mx.sh_w3, true);
+                try fillLin(kern, st, base, cursor, &mx.sh_w2, true);
+            }
+            if (g_elems > 0 and lay.gate_w != 0) {
+                const dst = base + cursor.*;
+                try f16ToBf16(kern, st, lay.gate_w, dst, g_elems);
+                lay.gate_w_bf16 = dst;
+                cursor.* = std.mem.alignForward(usize, cursor.* + g_elems * 2, 256);
+            }
+        }
+    }.f;
+
+    for (w.layers) |*lay| try fillBlock(k, stream, buf.ptr, &off, lay, gate_elems);
+    if (w.dspark) |*ds| {
+        try fillLin(k, stream, buf.ptr, &off, &ds.main_proj, true);
+        for (ds.blocks) |*lay| try fillBlock(k, stream, buf.ptr, &off, lay, 0);
+    }
+    std.debug.assert(off == total);
+
+    try w.buffers.append(w.gpa, buf);
+    w.bytes += total;
+    return total;
 }
 
 /// Alignment-agnostic window KV RMSNorm + RoPE + FP8 quant-dequant + ring write (works for any odd/even R).

@@ -664,6 +664,63 @@ pub fn counterOf(ch: *const Chunk, l: weights.Linear) !u64 {
 pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType) !void {
     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
     if (ls[0].is_fp8) {
+        // Blackwell tcgen05 BF16 fast path for M >= bf16_min_m when BF16 weights are native or load-time cached.
+        if (m >= fp8_linear.bf16_min_m) {
+            var all_bf16 = true;
+            for (ls) |l| {
+                if (fp8_linear.bf16Ptr(l) == 0) {
+                    all_bf16 = false;
+                    break;
+                }
+            }
+            if (all_bf16) {
+                if (ls.len > 1) {
+                    const w0 = fp8_linear.bf16Ptr(ls[0]);
+                    const k0 = ls[0].k;
+                    const n0 = ls[0].n;
+                    const ldx0 = ldxs[0];
+                    const ldo0 = ldos[0];
+                    const t0 = types[0];
+                    const w_step: u64 = @as(u64, k0) * n0 * 2;
+                    const out_eb: u64 = if (t0 == .f32) 4 else 2;
+                    const x_step: u64 = if (xs[1] >= xs[0]) xs[1] - xs[0] else 0;
+                    const o_step: u64 = if (outs[1] >= outs[0]) outs[1] - outs[0] else 0;
+                    var batched = (xs[1] >= xs[0]) and (outs[1] >= outs[0]) and (x_step % 2 == 0) and (o_step % out_eb == 0);
+                    if (batched) {
+                        for (1..ls.len) |i| {
+                            if (ls[i].k != k0 or ls[i].n != n0 or ldxs[i] != ldx0 or ldos[i] != ldo0 or types[i] != t0 or
+                                fp8_linear.bf16Ptr(ls[i]) != w0 + i * w_step or
+                                xs[i] != xs[0] + i * x_step or outs[i] != outs[0] + i * o_step)
+                            {
+                                batched = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (batched) {
+                        return e.blas.linearBf16StridedBatched(
+                            xs[0],
+                            ldx0,
+                            @intCast(x_step / 2),
+                            w0,
+                            @intCast(@as(u64, k0) * n0),
+                            outs[0],
+                            ldo0,
+                            @intCast(o_step / out_eb),
+                            t0 == .f32,
+                            m,
+                            k0,
+                            n0,
+                            ls.len,
+                        );
+                    }
+                }
+                for (ls, 0..) |l, i| {
+                    try e.blas.linearBf16Strided(xs[i], ldxs[i], fp8_linear.bf16Ptr(l), outs[i], ldos[i], types[i] == .f32, m, l.k, l.n);
+                }
+                return;
+            }
+        }
         // Wide BF16 head at M > 16 runs fastest directly through cuBLAS BF16 Tensor Core GEMM
         if (ls.len == 1 and ls[0].suh == 0 and m > 16) {
             return e.blas.linearBf16Strided(xs[0], ldxs[0], ls[0].words, outs[0], ldos[0], types[0] == .f32, m, ls[0].k, ls[0].n);
@@ -688,8 +745,31 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
 /// the glinear launches alone, each call's counters and folds as given.
 pub fn groupedRotated(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl3_linear.Call) !void {
     if (m == 0 or m > 128 or calls.len > exl3_linear.gmax) return error.NotADecodeWindow;
+    if (calls[0].layer.is_fp8) {
+        if (m >= fp8_linear.bf16_min_m) {
+            var all_bf16 = true;
+            for (calls) |c| {
+                if (fp8_linear.bf16Ptr(c.layer) == 0) {
+                    all_bf16 = false;
+                    break;
+                }
+            }
+            if (all_bf16) {
+                for (calls) |c| {
+                    try e.blas.linearBf16Strided(c.x, @intCast(c.ldx), fp8_linear.bf16Ptr(c.layer), c.y, @intCast(c.ldy), c.y_dtype == .f32, m, c.layer.k, c.layer.n);
+                    if (c.rope) |rp| {
+                        const hd: usize = @intCast(rp.hd);
+                        const rd: usize = @intCast(rp.rd);
+                        try fp8_linear.ropeHeads(e.fp8.?, e.s, c.y, rp.cos, rp.sin, rp.pos, rd, false, m, c.layer.n / hd, hd);
+                    }
+                }
+                return;
+            }
+        }
+        for (calls) |*c| c.counters = try counterOf(ch, c.layer);
+        return fp8_linear.glinear(e.fp8.?, e.s, calls, m, ch.gz, true);
+    }
     for (calls) |*c| c.counters = try counterOf(ch, c.layer);
-    if (calls[0].layer.is_fp8) return fp8_linear.glinear(e.fp8.?, e.s, calls, m, ch.gz, true);
     try exl3_linear.glinear(e.lin, e.s, calls, m, ch.gz, true, true);
 }
 
@@ -833,7 +913,7 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 /// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond 128 rows, the layer's own group (GROUPED) up to 128.
 fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
     if (l.is_fp8) {
-        if (m > 128 or (l.suh == 0 and m > 16)) {
+        if (m > 128 or (fp8_linear.bf16Ptr(l) != 0 and m >= fp8_linear.bf16_min_m)) {
             return fp8_linear.prefill(e.fp8.?, e.blas, e.s, ch.ws.w, l, x, ldx, out, out_type == .fp32, os, m);
         }
         const dt: exl3_linear.DType = switch (out_type) {

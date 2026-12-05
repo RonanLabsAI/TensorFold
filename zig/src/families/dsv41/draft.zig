@@ -707,12 +707,30 @@ pub fn passSteps(n_streams: usize, slots: usize, drafts: usize, round_rows: usiz
 pub const round_ms = [_]f64{ 30.0, 35.2, 39.9, 44.9, 48.6, 52.1, 55.6, 59.1, 62.7, 66.3, 69.6, 72.9, 75.5, 78.2, 81.3, 84.4, 87.5, 90.6, 93.7, 96.8, 99.9, 103.0, 106.1, 109.2 };
 pub const draft_ms: f64 = 3.5;
 
+/// Calibrated 64-row GB300 fp8-mxfp4 forward curve (with tcgen05 BF16 dense/shared + dn_m8_n4 routed experts)
+/// and per-step DSpark draft cost (used when quant == .fp8_mxfp4 and TF_DS_ROUND_MS / TF_DS_DRAFT_MS are unset).
+pub const gb300_fp8_round_ms = [_]f64{
+    6.8,  7.0,  7.3,  7.6,  8.0,  8.4,  8.8,  9.2,
+    9.6,  10.0, 10.4, 10.7, 11.0, 11.3, 11.6, 11.9,
+    12.3, 12.7, 13.1, 13.5, 13.9, 14.3, 14.7, 15.1,
+    15.5, 15.9, 16.2, 16.5, 16.8, 17.1, 17.4, 17.7,
+    18.0, 18.3, 18.6, 18.9, 19.2, 19.5, 19.8, 20.1,
+    20.4, 20.7, 21.0, 21.2, 21.4, 21.6, 21.8, 22.0,
+    22.2, 22.4, 22.6, 22.8, 23.0, 23.2, 23.4, 23.6,
+    23.8, 24.0, 24.2, 24.4, 24.6, 24.8, 25.0, 25.2,
+};
+pub const gb300_fp8_draft_ms: f64 = 0.6;
+
 extern "c" fn exp(x: f64) f64;
 
 /// MultiDecoder._choose_k: the k in 0 .. kmax with the most expected tokens a millisecond (1 + the prefix survivals'
 /// sum, survival the sigmoid of each confidence, over the round's table cost with the other streams at their table
 /// depth), in Python's float64 arithmetic (libm's exp, as Python's math.exp calls it); the first best wins.
 pub fn chooseK(conf: []const f32, kmax: usize, live: usize, drafts: usize, round_rows: usize) usize {
+    return chooseKWith(conf, kmax, live, drafts, round_rows, &round_ms, draft_ms);
+}
+
+pub fn chooseKWith(conf: []const f32, kmax: usize, live: usize, drafts: usize, round_rows: usize, table: []const f64, d_ms: f64) usize {
     const others = (live - 1) * (depth(live, drafts, round_rows) + 1);
     var best: usize = 0;
     var best_v: f64 = -1.0;
@@ -723,8 +741,8 @@ pub fn chooseK(conf: []const f32, kmax: usize, live: usize, drafts: usize, round
             surv *= 1.0 / (1.0 + exp(-@as(f64, conf[kk - 1])));
             exp_tokens += surv;
         }
-        const rows = @min(round_ms.len, others + kk + 1);
-        const v = exp_tokens * @as(f64, @floatFromInt(live)) / (round_ms[rows - 1] + draft_ms);
+        const rows = @min(table.len, others + kk + 1);
+        const v = exp_tokens * @as(f64, @floatFromInt(live)) / (table[rows - 1] + d_ms);
         if (v > best_v) {
             best = kk;
             best_v = v;
@@ -743,6 +761,11 @@ test "draft depths and pass steps as multi.py takes them" {
     try std.testing.expectEqual(@as(usize, 5), passSteps(2, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(3, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(4, 4, 5, 16, 5));
+    // GB300 64-row fp8 table covers full 64-row rounds monotonically and supports high-concurrency chooseKWith
+    try std.testing.expectEqual(@as(usize, 64), gb300_fp8_round_ms.len);
+    for (1..gb300_fp8_round_ms.len) |i| try std.testing.expect(gb300_fp8_round_ms[i] > gb300_fp8_round_ms[i - 1]);
+    const high_conf = [_]f32{ 3.0, 2.5, 2.0 };
+    try std.testing.expectEqual(@as(usize, 3), chooseKWith(&high_conf, 3, 16, 5, 64, &gb300_fp8_round_ms, gb300_fp8_draft_ms));
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).

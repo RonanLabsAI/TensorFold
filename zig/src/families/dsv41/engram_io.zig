@@ -5,6 +5,7 @@
 //! a decode round's rows as kernel AIO on the same descriptors.
 const std = @import("std");
 const dio = @import("core").direct_io;
+const engram = @import("engram.zig");
 
 /// One layer's table: [rows, row_w] FP8 weights and [rows, row_s] E8M0 scales, by file and offset; fd_wd / fd_sd the same
 /// files through O_DIRECT (-1 where the file system refuses it: the buffered ones serve). When the host has enough RAM
@@ -207,10 +208,18 @@ pub const Pool = struct {
     active: usize = 0,
 
     const Job = struct {
-        t: Table,
-        ids: []const i64,
-        out_w: []u8,
-        out_s: []u8,
+        kind: enum { read, decode_mmap, decode_buf } = .read,
+        t: Table = undefined,
+        ids: []const i64 = &.{},
+        out_w: []u8 = &.{},
+        out_s: []u8 = &.{},
+        in_w: []const u8 = &.{},
+        in_s: []const u8 = &.{},
+        dst_bf16: []u16 = &.{},
+        count: usize = 0,
+        row_w: usize = 0,
+        row_s: usize = 0,
+        chunk: usize = 1,
         next: std.atomic.Value(usize) = .init(0),
         finished: std.atomic.Value(usize) = .init(0),
         failed: std.atomic.Value(bool) = .init(false),
@@ -271,27 +280,78 @@ pub const Pool = struct {
     }
 
     fn work(p: *Pool, j: *Job) void {
-        var bounce: [3 * dio.alignment]u8 align(dio.alignment) = undefined;
-        while (true) {
-            const i = j.next.fetchAdd(1, .monotonic);
-            if (i >= j.ids.len) return;
-            const id: u64 = @intCast(j.ids[i]);
-            const ok = id < j.t.rows;
-            if (ok) {
-                const w = j.out_w[i * j.t.row_w ..][0..j.t.row_w];
-                const s = j.out_s[i * j.t.row_s ..][0..j.t.row_s];
-                if (j.direct and j.t.fd_wd >= 0) {
-                    readDirect(j.t.fd_wd, &bounce, w, j.t.base_w + id * j.t.row_w) catch j.failed.store(true, .monotonic);
-                } else preadAll(j.t.fd_w, w, j.t.base_w + id * j.t.row_w) catch j.failed.store(true, .monotonic);
-                if (j.direct and j.t.fd_sd >= 0) {
-                    readDirect(j.t.fd_sd, &bounce, s, j.t.base_s + id * j.t.row_s) catch j.failed.store(true, .monotonic);
-                } else preadAll(j.t.fd_s, s, j.t.base_s + id * j.t.row_s) catch j.failed.store(true, .monotonic);
-            } else j.failed.store(true, .monotonic);
-            if (j.finished.fetchAdd(1, .acq_rel) + 1 == j.ids.len) {
-                p.mutex.lockUncancelable(p.io);
-                p.done_cond.broadcast(p.io);
-                p.mutex.unlock(p.io);
-            }
+        switch (j.kind) {
+            .read => {
+                var bounce: [3 * dio.alignment]u8 align(dio.alignment) = undefined;
+                while (true) {
+                    const i = j.next.fetchAdd(1, .monotonic);
+                    if (i >= j.count) return;
+                    const raw = j.ids[i];
+                    const ok = raw >= 0 and @as(u64, @intCast(raw)) < j.t.rows;
+                    if (ok) {
+                        const id: u64 = @intCast(raw);
+                        const w = j.out_w[i * j.t.row_w ..][0..j.t.row_w];
+                        const s = j.out_s[i * j.t.row_s ..][0..j.t.row_s];
+                        if (j.direct and j.t.fd_wd >= 0) {
+                            readDirect(j.t.fd_wd, &bounce, w, j.t.base_w + id * j.t.row_w) catch j.failed.store(true, .monotonic);
+                        } else preadAll(j.t.fd_w, w, j.t.base_w + id * j.t.row_w) catch j.failed.store(true, .monotonic);
+                        if (j.direct and j.t.fd_sd >= 0) {
+                            readDirect(j.t.fd_sd, &bounce, s, j.t.base_s + id * j.t.row_s) catch j.failed.store(true, .monotonic);
+                        } else preadAll(j.t.fd_s, s, j.t.base_s + id * j.t.row_s) catch j.failed.store(true, .monotonic);
+                    } else j.failed.store(true, .monotonic);
+                    if (j.finished.fetchAdd(1, .acq_rel) + 1 == j.count) {
+                        p.mutex.lockUncancelable(p.io);
+                        p.done_cond.broadcast(p.io);
+                        p.mutex.unlock(p.io);
+                    }
+                }
+            },
+            .decode_mmap => {
+                const mw = j.t.map_w.?;
+                const ms = j.t.map_s.?;
+                const rw = j.t.row_w;
+                const rs = j.t.row_s;
+                while (true) {
+                    const lo = j.next.fetchAdd(j.chunk, .monotonic);
+                    if (lo >= j.count) return;
+                    const hi = @min(j.count, lo + j.chunk);
+                    for (lo..hi) |i| {
+                        const raw = j.ids[i];
+                        if (raw < 0) {
+                            j.failed.store(true, .monotonic);
+                            continue;
+                        }
+                        const id: u64 = @intCast(raw);
+                        if (id >= j.t.rows) {
+                            j.failed.store(true, .monotonic);
+                            continue;
+                        }
+                        engram.decodeRow(mw[id * rw ..][0..rw], ms[id * rs ..][0..rs], j.dst_bf16[i * rw ..][0..rw]);
+                    }
+                    if (j.finished.fetchAdd(hi - lo, .acq_rel) + (hi - lo) == j.count) {
+                        p.mutex.lockUncancelable(p.io);
+                        p.done_cond.broadcast(p.io);
+                        p.mutex.unlock(p.io);
+                    }
+                }
+            },
+            .decode_buf => {
+                const rw = j.row_w;
+                const rs = j.row_s;
+                while (true) {
+                    const lo = j.next.fetchAdd(j.chunk, .monotonic);
+                    if (lo >= j.count) return;
+                    const hi = @min(j.count, lo + j.chunk);
+                    for (lo..hi) |i| {
+                        engram.decodeRow(j.in_w[i * rw ..][0..rw], j.in_s[i * rs ..][0..rs], j.dst_bf16[i * rw ..][0..rw]);
+                    }
+                    if (j.finished.fetchAdd(hi - lo, .acq_rel) + (hi - lo) == j.count) {
+                        p.mutex.lockUncancelable(p.io);
+                        p.done_cond.broadcast(p.io);
+                        p.mutex.unlock(p.io);
+                    }
+                }
+            },
         }
     }
 
@@ -308,18 +368,74 @@ pub const Pool = struct {
         return p.run(t, ids, out_w, out_s, true);
     }
 
+    /// Parallel FP8->BF16 decode directly from an mmap'd Engram table into `dst` ([ids.len * t.row_w] u16).
+    /// Runs inline on the calling thread for small batches (ids.len < 64) to avoid wakeup overhead at C1.
+    pub fn decodeMmap(p: *Pool, t: Table, ids: []const i64, dst: []u16) !void {
+        const mw = t.map_w orelse return error.NotMapped;
+        const ms = t.map_s orelse return error.NotMapped;
+        if (dst.len != ids.len * t.row_w) return error.BadSize;
+        if (ids.len == 0) return;
+        if (ids.len < 64 or p.threads.len == 0) {
+            for (ids, 0..) |raw, i| {
+                if (raw < 0) return error.ReadFailed;
+                const id: u64 = @intCast(raw);
+                if (id >= t.rows) return error.ReadFailed;
+                engram.decodeRow(mw[id * t.row_w ..][0..t.row_w], ms[id * t.row_s ..][0..t.row_s], dst[i * t.row_w ..][0..t.row_w]);
+            }
+            return;
+        }
+        var job: Job = .{
+            .kind = .decode_mmap,
+            .t = t,
+            .ids = ids,
+            .dst_bf16 = dst,
+            .count = ids.len,
+            .chunk = @max(8, ids.len / 32),
+        };
+        try p.dispatch(&job, @min(7, p.threads.len));
+    }
+
+    /// Parallel FP8->BF16 decode from host buffers `w` and `s` into `dst` ([m * row_w] u16).
+    pub fn decodeBuf(p: *Pool, w: []const u8, s: []const u8, dst: []u16, m: usize, row_w: usize, row_s: usize) !void {
+        if (w.len != m * row_w or s.len != m * row_s or dst.len != m * row_w) return error.BadSize;
+        if (m == 0) return;
+        if (m < 64 or p.threads.len == 0) {
+            for (0..m) |i| engram.decodeRow(w[i * row_w ..][0..row_w], s[i * row_s ..][0..row_s], dst[i * row_w ..][0..row_w]);
+            return;
+        }
+        var job: Job = .{
+            .kind = .decode_buf,
+            .in_w = w,
+            .in_s = s,
+            .dst_bf16 = dst,
+            .count = m,
+            .row_w = row_w,
+            .row_s = row_s,
+            .chunk = @max(8, m / 32),
+        };
+        try p.dispatch(&job, @min(7, p.threads.len));
+    }
+
     fn run(p: *Pool, t: Table, ids: []const i64, out_w: []u8, out_s: []u8, direct: bool) !void {
         if (out_w.len != ids.len * t.row_w or out_s.len != ids.len * t.row_s) return error.BadSize;
         if (ids.len == 0) return;
-        var job: Job = .{ .t = t, .ids = ids, .out_w = out_w, .out_s = out_s, .direct = direct };
+        var job: Job = .{ .kind = .read, .t = t, .ids = ids, .out_w = out_w, .out_s = out_s, .count = ids.len, .direct = direct };
+        try p.dispatch(&job, p.threads.len);
+    }
+
+    fn dispatch(p: *Pool, job: *Job, wake: usize) !void {
         p.mutex.lockUncancelable(p.io);
-        p.job = &job;
+        p.job = job;
         p.gen += 1;
-        p.cond.broadcast(p.io);
+        if (wake >= p.threads.len) {
+            p.cond.broadcast(p.io);
+        } else {
+            for (0..wake) |_| p.cond.signal(p.io);
+        }
         p.mutex.unlock(p.io);
-        p.work(&job);
+        p.work(job);
         p.mutex.lockUncancelable(p.io);
-        while (job.finished.load(.acquire) < ids.len or p.active > 0) p.done_cond.waitUncancelable(p.io, &p.mutex);
+        while (job.finished.load(.acquire) < job.count or p.active > 0) p.done_cond.waitUncancelable(p.io, &p.mutex);
         p.job = null;
         p.mutex.unlock(p.io);
         if (job.failed.load(.monotonic)) return error.ReadFailed;
@@ -374,4 +490,58 @@ test "rows of a toy table by id, on the pool" {
     try std.testing.expectEqualSlices(u8, &.{ 29, 24, 26 }, &s);
     try std.testing.expectError(error.ReadFailed, gatherMmap(map_tab, &.{6}, w[0..4], s[0..1]));
     try std.testing.expectError(error.ReadFailed, pool.gather(tab, &.{6}, w[0..4], s[0..1]));
+}
+
+test "parallel pool decodeMmap and decodeBuf match serial decodeRow bit-for-bit" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const rows: usize = 32;
+    const row_w: usize = 64;
+    const row_s: usize = 2;
+    const w_tbl = try a.alloc(u8, rows * row_w);
+    defer a.free(w_tbl);
+    const s_tbl = try a.alloc(u8, rows * row_s);
+    defer a.free(s_tbl);
+    for (w_tbl, 0..) |*b, i| b.* = @intCast((i * 53 + 17) & 0xff);
+    for (s_tbl, 0..) |*b, i| b.* = @intCast(110 + (i % 30));
+    const tab: Table = .{
+        .fd_w = -1,
+        .base_w = 0,
+        .row_w = row_w,
+        .fd_s = -1,
+        .base_s = 0,
+        .row_s = row_s,
+        .rows = rows,
+        .map_w = w_tbl.ptr,
+        .map_s = s_tbl.ptr,
+    };
+    const pool = try Pool.init(a, io, 8);
+    defer pool.deinit(a);
+
+    // Test both below (16) and above (200) the 64-row parallel threshold
+    for ([_]usize{ 16, 200 }) |m| {
+        const ids = try a.alloc(i64, m);
+        defer a.free(ids);
+        for (ids, 0..) |*id, i| id.* = @intCast((i * 7 + 3) % rows);
+        const ref = try a.alloc(u16, m * row_w);
+        defer a.free(ref);
+        const got_mmap = try a.alloc(u16, m * row_w);
+        defer a.free(got_mmap);
+        const got_buf = try a.alloc(u16, m * row_w);
+        defer a.free(got_buf);
+        const raw_w = try a.alloc(u8, m * row_w);
+        defer a.free(raw_w);
+        const raw_s = try a.alloc(u8, m * row_s);
+        defer a.free(raw_s);
+        try gatherMmap(tab, ids, raw_w, raw_s);
+        for (0..m) |i| engram.decodeRow(raw_w[i * row_w ..][0..row_w], raw_s[i * row_s ..][0..row_s], ref[i * row_w ..][0..row_w]);
+        try pool.decodeMmap(tab, ids, got_mmap);
+        try pool.decodeBuf(raw_w, raw_s, got_buf, m, row_w, row_s);
+        try std.testing.expectEqualSlices(u16, ref, got_mmap);
+        try std.testing.expectEqualSlices(u16, ref, got_buf);
+    }
+    var bad_out: [64 * row_w]u16 = undefined;
+    var bad_ids: [64]i64 = @splat(0);
+    bad_ids[63] = @intCast(rows);
+    try std.testing.expectError(error.ReadFailed, pool.decodeMmap(tab, &bad_ids, &bad_out));
 }

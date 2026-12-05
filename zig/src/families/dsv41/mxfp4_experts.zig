@@ -18,6 +18,7 @@ pub const Kernels = struct {
     group_place: cuda.Function,
     gu_m8: cuda.Function,
     dn_m8: cuda.Function,
+    dn_m8_n4: cuda.Function,
     gu_m16: cuda.Function,
     dn_m16: cuda.Function,
     gu_r1: cuda.Function,
@@ -42,6 +43,7 @@ pub const Kernels = struct {
             .group_place = try mod.function("tf_dsv41_mxfp4_group_place"),
             .gu_m8 = try mod.function("tf_dsv41_mxfp4_gu_m8"),
             .dn_m8 = try mod.function("tf_dsv41_mxfp4_dn_m8"),
+            .dn_m8_n4 = try mod.function("tf_dsv41_mxfp4_dn_m8_n4"),
             .gu_m16 = try mod.function("tf_dsv41_mxfp4_gu_m16"),
             .dn_m16 = try mod.function("tf_dsv41_mxfp4_dn_m16"),
             .gu_r1 = try mod.function("tf_dsv41_mxfp4_gu_r1"),
@@ -114,61 +116,81 @@ fn i32a(a: *cuda.Args, v: usize) void {
     a.add(@as(c_int, @intCast(v)));
 }
 
-/// Decode MoE (R <= 64): routed MXFP4 + shared FP8 (overlapped on optional `par_s` stream) + deterministic combine into `out [R, D]` fp32.
-pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, s: cuda.Stream, par_s: ?cuda.Stream, par_fork: ?cuda.Event, par_join: ?cuda.Event, ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, slots: usize, limit: f32) !void {
+fn runSharedBf16(k: *const Kernels, blas: *const cublas.Blas, st: cuda.Stream, mx: weights.Mxfp4Experts, sc: Scratch, x: u64, x_stride: usize, r: usize, d: usize, i: usize, limit: f32) !void {
+    try blas.linearBf16Strided(x, x_stride, mx.sh_w1.bf16, sc.g_sh, i, false, r, d, i);
+    try blas.linearBf16Strided(x, x_stride, mx.sh_w3.bf16, sc.u_sh, i, false, r, d, i);
+    var a: cuda.Args = .{};
+    for ([_]u64{ sc.g_sh, sc.u_sh, sc.xd_sh }) |v| a.add(v);
+    a.add(@as(u64, r * i));
+    a.add(limit);
+    const sblocks = @min((r * i + 255) / 256, 65535);
+    try cuda.launch.launch(k.swiglu_bf16, .{ .grid = .{ .x = @intCast(sblocks) }, .block = .{ .x = 256 }, .pdl = true }, st, &a);
+    try blas.linearBf16Strided(sc.xd_sh, i, mx.sh_w2.bf16, sc.y_sh, d, true, r, i, d);
+}
+
+/// Decode MoE (P = R * top_k <= 512): routed MXFP4 + shared FP8/BF16 (overlapped on optional `par_s` stream) + deterministic combine into `out [R, D]` fp32.
+pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const cublas.Blas, par_blas: ?*const cublas.Blas, s: cuda.Stream, par_s: ?cuda.Stream, par_fork: ?cuda.Event, par_join: ?cuda.Event, ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, slots: usize, limit: f32) !void {
     const mx = ex.mxfp4 orelse return error.NotMxfp4;
-    if (r == 0 or r > 64 or r > sc.max_rows) return error.NotADecodeWindow;
     const d: usize = ex.dims;
     const i: usize = ex.width;
     const e: usize = mx.e_routed;
     const top_k = slots - 1;
     const p = r * top_k;
+    if (r == 0 or r > sc.max_rows or p > 512) return error.NotADecodeWindow;
     const maxu = @min(p, e);
     const sk_s: usize = 10;
 
-    // Fork shared FP8 expert onto parallel stream (overlaps completely with group_decode + routed MXFP4!)
+    const sh_blas = if (par_s != null) par_blas else blas;
+    const use_bf16_sh = r >= fp8_linear.bf16_min_m and sh_blas != null and mx.sh_w1.bf16 != 0 and mx.sh_w3.bf16 != 0 and mx.sh_w2.bf16 != 0;
+    if (r > 64 and !use_bf16_sh) return error.NotADecodeWindow;
+
+    // Fork shared expert onto parallel stream (overlaps completely with group_decode + routed MXFP4!)
     const sh_stream = if (par_s) |ps| blk: {
         try par_fork.?.record(s);
         try ps.wait(par_fork.?);
         break :blk ps;
     } else s;
 
-    // Shared FP8 gate+up+SwiGLU + Shared FP8 down (launched early so it overlaps with routed experts!)
+    // Shared gate+up+SwiGLU + Shared down (launched early so it overlaps with routed experts!)
     var a: cuda.Args = .{};
     if (par_s != null) {
-        a.add(x);
-        i32a(&a, x_stride);
-        i32a(&a, r);
-        for ([_]u64{ mx.sh_w1.words, mx.sh_w1.suh, mx.sh_w3.words, mx.sh_w3.suh }) |v| a.add(v);
-        for ([_]usize{ d, i, sk_s }) |v| i32a(&a, v);
-        a.add(limit);
-        for ([_]u64{ sc.z_sh, sc.cnt_sh, sc.xd_sh }) |v| a.add(v);
-        const sh_fn = if (r <= 8) k.sh_gu_m8 else if (r <= 16) k.sh_gu_r1 else if (r <= 32) k.sh_gu_r2 else k.sh_gu_r4;
-        try cuda.launch.launch(sh_fn, .{ .grid = .{ .x = @intCast(i / bn_dec), .y = @intCast(sk_s) }, .block = .{ .x = 128 }, .pdl = true }, sh_stream, &a);
+        if (use_bf16_sh) {
+            try runSharedBf16(k, sh_blas.?, sh_stream, mx, sc, x, x_stride, r, d, i, limit);
+        } else {
+            a.add(x);
+            i32a(&a, x_stride);
+            i32a(&a, r);
+            for ([_]u64{ mx.sh_w1.words, mx.sh_w1.suh, mx.sh_w3.words, mx.sh_w3.suh }) |v| a.add(v);
+            for ([_]usize{ d, i, sk_s }) |v| i32a(&a, v);
+            a.add(limit);
+            for ([_]u64{ sc.z_sh, sc.cnt_sh, sc.xd_sh }) |v| a.add(v);
+            const sh_fn = if (r <= 8) k.sh_gu_m8 else if (r <= 16) k.sh_gu_r1 else if (r <= 32) k.sh_gu_r2 else k.sh_gu_r4;
+            try cuda.launch.launch(sh_fn, .{ .grid = .{ .x = @intCast(i / bn_dec), .y = @intCast(sk_s) }, .block = .{ .x = 128 }, .pdl = true }, sh_stream, &a);
 
-        var sh_call = [_]exl3_linear.Call{.{
-            .layer = mx.sh_w2,
-            .x = sc.xd_sh,
-            .ldx = @intCast(i),
-            .x_dtype = .bf16,
-            .xh = 0,
-            .y = sc.y_sh,
-            .ldy = @intCast(d),
-            .y_dtype = .f32,
-            .counters = sc.cnt_sh,
-        }};
-        try fp8_linear.glinear(fp8k, sh_stream, &sh_call, r, sc.z_sh, false);
+            var sh_call = [_]exl3_linear.Call{.{
+                .layer = mx.sh_w2,
+                .x = sc.xd_sh,
+                .ldx = @intCast(i),
+                .x_dtype = .bf16,
+                .xh = 0,
+                .y = sc.y_sh,
+                .ldy = @intCast(d),
+                .y_dtype = .f32,
+                .counters = sc.cnt_sh,
+            }};
+            try fp8_linear.glinear(fp8k, sh_stream, &sh_call, r, sc.z_sh, false);
+        }
         try par_join.?.record(sh_stream);
     }
 
-    // 1. Parallel single-CTA deterministic grouping
+    // 1. Parallel single-CTA deterministic grouping (supports P <= 512)
     a = .{};
     a.add(pick);
     for ([_]usize{ r, slots, top_k, e }) |v| i32a(&a, v);
     for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members }) |v| a.add(v);
     try cuda.launch.launch(k.group_decode, .{ .grid = .{ .x = 1 }, .block = .{ .x = 512 }, .pdl = true }, s, &a);
 
-    // 2. Routed MXFP4 gate+up+SwiGLU: BN=32 FP32 MMA (m8 for R<=8, m16 for R>8 to avoid re-reading hot experts!)
+    // 2. Routed MXFP4 gate+up+SwiGLU: lean 72-reg BN=32 HALF_M FP32 MMA (12-15% faster than gu_m16 across R=8..80!)
     a = .{};
     a.add(x);
     i32a(&a, x_stride);
@@ -177,44 +199,50 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, s: cuda.Stream
     for ([_]usize{ d, i }) |v| i32a(&a, v);
     a.add(limit);
     for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.xd }) |v| a.add(v);
-    const gu_fn = if (r <= 8) k.gu_m8 else k.gu_m16;
-    try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+    try cuda.launch.launch(k.gu_m8, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
 
-    // 3. Routed MXFP4 down: BN=32 FP32 MMA (42-reg m8 for R<=8, single-pass m16 for R>8!)
+    // 3. Routed MXFP4 down: 42-reg dn_m8 for R < 8 (C1), 4x32=128 cols/CTA dn_m8_n4 for R >= 8 (33% faster than dn_m16, bit-exact!)
     a = .{};
     a.add(sc.xd);
     a.add(mx.w2_codes);
     a.add(mx.w2_scales);
     for ([_]usize{ i, d }) |v| i32a(&a, v);
     for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
-    const dn_fn = if (r <= 8) k.dn_m8 else k.dn_m16;
-    try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+    if (r >= 8 and d % 128 == 0) {
+        try cuda.launch.launch(k.dn_m8_n4, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+    } else {
+        try cuda.launch.launch(k.dn_m8, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+    }
 
-    // 4. Shared FP8 sequential fallback when no parallel stream is attached (e.g. prompt small chunks)
+    // 4. Shared sequential fallback when no parallel stream is attached (e.g., DSpark draft pass or small prompt chunks)
     if (par_s == null) {
-        a = .{};
-        a.add(x);
-        i32a(&a, x_stride);
-        i32a(&a, r);
-        for ([_]u64{ mx.sh_w1.words, mx.sh_w1.suh, mx.sh_w3.words, mx.sh_w3.suh }) |v| a.add(v);
-        for ([_]usize{ d, i, sk_s }) |v| i32a(&a, v);
-        a.add(limit);
-        for ([_]u64{ sc.z_sh, sc.cnt_sh, sc.xd_sh }) |v| a.add(v);
-        const sh_fn = if (r <= 8) k.sh_gu_m8 else if (r <= 16) k.sh_gu_r1 else if (r <= 32) k.sh_gu_r2 else k.sh_gu_r4;
-        try cuda.launch.launch(sh_fn, .{ .grid = .{ .x = @intCast(i / bn_dec), .y = @intCast(sk_s) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+        if (use_bf16_sh) {
+            try runSharedBf16(k, sh_blas.?, s, mx, sc, x, x_stride, r, d, i, limit);
+        } else {
+            a = .{};
+            a.add(x);
+            i32a(&a, x_stride);
+            i32a(&a, r);
+            for ([_]u64{ mx.sh_w1.words, mx.sh_w1.suh, mx.sh_w3.words, mx.sh_w3.suh }) |v| a.add(v);
+            for ([_]usize{ d, i, sk_s }) |v| i32a(&a, v);
+            a.add(limit);
+            for ([_]u64{ sc.z_sh, sc.cnt_sh, sc.xd_sh }) |v| a.add(v);
+            const sh_fn = if (r <= 8) k.sh_gu_m8 else if (r <= 16) k.sh_gu_r1 else if (r <= 32) k.sh_gu_r2 else k.sh_gu_r4;
+            try cuda.launch.launch(sh_fn, .{ .grid = .{ .x = @intCast(i / bn_dec), .y = @intCast(sk_s) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
 
-        var sh_call = [_]exl3_linear.Call{.{
-            .layer = mx.sh_w2,
-            .x = sc.xd_sh,
-            .ldx = @intCast(i),
-            .x_dtype = .bf16,
-            .xh = 0,
-            .y = sc.y_sh,
-            .ldy = @intCast(d),
-            .y_dtype = .f32,
-            .counters = sc.cnt_sh,
-        }};
-        try fp8_linear.glinear(fp8k, s, &sh_call, r, sc.z_sh, false);
+            var sh_call = [_]exl3_linear.Call{.{
+                .layer = mx.sh_w2,
+                .x = sc.xd_sh,
+                .ldx = @intCast(i),
+                .x_dtype = .bf16,
+                .xh = 0,
+                .y = sc.y_sh,
+                .ldy = @intCast(d),
+                .y_dtype = .f32,
+                .counters = sc.cnt_sh,
+            }};
+            try fp8_linear.glinear(fp8k, s, &sh_call, r, sc.z_sh, false);
+        }
     } else {
         try s.wait(par_join.?);
     }
@@ -229,14 +257,16 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, s: cuda.Stream
 
 /// Prompt MoE (arbitrary R <= sc.max_rows): multi-CTA grouping + MXFP4 r2 + cuBLAS shared FP8 + combine.
 pub fn prompt(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: *const cublas.Blas, s: cuda.Stream, ws_w: u64, ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, slots: usize, limit: f32) !void {
-    if (r <= 64) return decode(k, fp8k, s, null, null, null, ex, sc, x, x_stride, pick, wts, out, r, slots, limit);
     const mx = ex.mxfp4 orelse return error.NotMxfp4;
+    const top_k = slots - 1;
+    const p = r * top_k;
+    if (r <= 64 or (p <= 512 and mx.sh_w1.bf16 != 0 and mx.sh_w3.bf16 != 0 and mx.sh_w2.bf16 != 0)) {
+        return decode(k, fp8k, blas, null, s, null, null, null, ex, sc, x, x_stride, pick, wts, out, r, slots, limit);
+    }
     if (r > sc.max_rows) return error.ChunkTooLong;
     const d: usize = ex.dims;
     const i: usize = ex.width;
     const e: usize = mx.e_routed;
-    const top_k = slots - 1;
-    const p = r * top_k;
 
     // 1. Multi-CTA deterministic grouping
     var a: cuda.Args = .{};
