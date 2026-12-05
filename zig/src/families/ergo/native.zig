@@ -127,10 +127,18 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
 
     own.m = try fwd.Model.init(gpa, ctx.d, own.s, &own.w, &own.k, context, n_slots);
     errdefer own.m.deinit();
+    own.m.graphs_enabled = !(try @import("sys").environment.read(bool, "TF_ERGO_NO_GRAPHS", false));
 
     if (own.group) |*g| {
+        g.openRoce(gpa, io, ctx.d, own.s, 1024 * 1024) catch |e| {
+            std.log.warn("ergo[rank={d}/{d}]: RoCE fast gather unavailable ({s}), using NCCL", .{ o.rank, o.tp, @errorName(e) });
+        };
+        if (g.fast != null) {
+            std.log.info("ergo[rank={d}/{d}]: RoCE fast gather active (<= 1 MiB, graphs={})", .{ o.rank, o.tp, own.m.graphs_enabled });
+        }
         own.m.nccl_lib = &g.lib;
         own.m.nccl_comm = g.comm;
+        own.m.group = g;
     }
 
     if (tail_spec) |sp| {

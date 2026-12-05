@@ -346,24 +346,23 @@ fn runWorkerInner(gpa: std.mem.Allocator, io: std.Io) !void {
         return error.TailSameDevice;
     }
 
-    var nccl_lib: ?cuda.nccl.Library = null;
-    var nccl_comm: cuda.nccl.Comm = null;
-    defer {
-        if (nccl_comm != null and nccl_lib != null) _ = nccl_lib.?.api.ncclCommDestroy(nccl_comm);
-        if (nccl_lib) |*l| l.close();
-    }
+    var tail_group: ?cuda.tp_group.Group = null;
+    defer if (tail_group) |*g| g.close();
 
     if (init_req.world > 1) {
-        nccl_lib = try cuda.nccl.Library.open();
+        var lib = try cuda.nccl.Library.open();
+        errdefer lib.close();
         writeStatus(rep_fd, .ok);
         var uid: cuda.nccl.UniqueId = .{ .internal = @splat(0) };
         if (init_req.rank == 0) {
-            try nccl_lib.?.check(nccl_lib.?.api.ncclGetUniqueId(&uid), "tail ncclGetUniqueId");
+            try lib.check(lib.api.ncclGetUniqueId(&uid), "tail ncclGetUniqueId");
             try writeAllFd(rep_fd, &uid.internal);
         } else {
             try readExactFd(req_fd, &uid.internal);
         }
-        try nccl_lib.?.check(nccl_lib.?.api.ncclCommInitRank(&nccl_comm, @intCast(init_req.world), uid, @intCast(init_req.rank)), "tail ncclCommInitRank");
+        var comm: cuda.nccl.Comm = null;
+        try lib.check(lib.api.ncclCommInitRank(&comm, @intCast(init_req.world), uid, @intCast(init_req.rank)), "tail ncclCommInitRank");
+        tail_group = .{ .lib = lib, .comm = comm, .rank = init_req.rank, .world = init_req.world };
     }
 
     const shm_fd = std.c.open(@ptrCast(shm_path.ptr), .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
@@ -392,9 +391,17 @@ fn runWorkerInner(gpa: std.mem.Allocator, io: std.Io) !void {
 
     var m = try fwd.Model.init(gpa, &drv, stream, &w, &k, init_req.context, init_req.slots);
     defer m.deinit();
-    if (nccl_lib) |*l| {
-        m.nccl_lib = l;
-        m.nccl_comm = nccl_comm;
+    m.graphs_enabled = !(try @import("sys").environment.read(bool, "TF_ERGO_NO_GRAPHS", false));
+    if (tail_group) |*g| {
+        g.openRoce(gpa, io, &drv, stream, 1024 * 1024) catch |e| {
+            std.log.warn("ergo tail[rank={d}/{d}]: RoCE fast gather unavailable ({s}), using NCCL", .{ init_req.rank, init_req.world, @errorName(e) });
+        };
+        if (g.fast != null) {
+            std.log.info("ergo tail[rank={d}/{d}]: RoCE fast gather active (<= 1 MiB, graphs={})", .{ init_req.rank, init_req.world, m.graphs_enabled });
+        }
+        m.nccl_lib = &g.lib;
+        m.nccl_comm = g.comm;
+        m.group = g;
     }
 
     const reply: InitReply = .{

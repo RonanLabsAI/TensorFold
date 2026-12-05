@@ -322,3 +322,11 @@ extern "C" __global__ void tf_ergo_bf16_to_f32(const __nv_bfloat16* __restrict__
     y[i] = __bfloat162float(x[i]);
   }
 }
+
+// Deterministic 2-rank FP32 sum after RoCE all-gather: dst[i] = gathered[i] + gathered[i + n].
+extern "C" __global__ void tf_ergo_sum_ranks2_f32(const float* __restrict__ gathered, float* __restrict__ dst, int64_t n) {
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+    dst[i] = gathered[i] + gathered[i + n];
+  }
+}

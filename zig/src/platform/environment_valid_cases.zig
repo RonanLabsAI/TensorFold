@@ -120,6 +120,7 @@ pub const valid = [_]Case{
     .{ .name = "TF_ERGO_LAYERS", .raw = "64", .n = 64 },
     .{ .name = "TF_ERGO_TAIL_DEVICE", .raw = "0", .n = 0 },
     .{ .name = "TF_ERGO_TAIL_FROM", .raw = "48", .n = 48 },
+    .{ .name = "TF_ERGO_NO_GRAPHS", .raw = "1", .n = 1 },
     .{ .name = "NCCL_GRAPH_FILE", .raw = "/etc/nccl/ring.xml", .n = 0 },
     .{ .name = "TF_MTP_DRAFTS", .raw = "0", .n = 0 },
     .{ .name = "TF_QWEN_KEEP_LATE", .raw = "0", .n = 0 },

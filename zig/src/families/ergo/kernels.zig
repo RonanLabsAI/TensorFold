@@ -22,6 +22,7 @@ pub const Kernels = struct {
     expert_norm_fn: cuda.Function,
     shared_norm_fn: cuda.Function,
     bf16_to_f32_fn: cuda.Function,
+    sum_ranks2_fn: cuda.Function,
     argmax_fn: cuda.Function,
     to_bf16_fn: cuda.Function,
     draws: cuda.sample.Draws,
@@ -50,6 +51,7 @@ pub const Kernels = struct {
         k.expert_norm_fn = try k.ergo_mod.function("tf_ergo_expert_norm_combine");
         k.shared_norm_fn = try k.ergo_mod.function("tf_ergo_shared_norm_add");
         k.bf16_to_f32_fn = try k.ergo_mod.function("tf_ergo_bf16_to_f32");
+        k.sum_ranks2_fn = try k.ergo_mod.function("tf_ergo_sum_ranks2_f32");
 
         k.router = try grouped.Router.resolve(k.mods[0]);
         k.draws = try cuda.sample.Draws.resolve(k.mods[1]);
@@ -189,6 +191,15 @@ pub const Ops = struct {
         a.add(y);
         a.add(@as(i64, @intCast(n)));
         try o.one(o.k.bf16_to_f32_fn, blocks256(n), 256, &a);
+    }
+
+    pub fn sumRanks2F32(o: Ops, gathered: u64, dst: u64, n: usize) !void {
+        if (n == 0) return;
+        var a: cuda.Args = .{};
+        a.add(gathered);
+        a.add(dst);
+        a.add(@as(i64, @intCast(n)));
+        try o.one(o.k.sum_ranks2_fn, blocks256(n), 256, &a);
     }
 
     pub fn argmax(o: Ops, logits: u64, rows: usize, v: usize, out: u64) !void {

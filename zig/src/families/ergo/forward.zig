@@ -93,6 +93,12 @@ pub const Model = struct {
     /// Optional NCCL communicator for world == 2.
     nccl_lib: ?*const cuda.nccl.Library = null,
     nccl_comm: cuda.nccl.Comm = null,
+    /// Optional tp_group with RoCE fast-path all-gather (replaces NCCL AllReduce for <= 1 MiB decode payloads).
+    group: ?*const cuda.tp_group.Group = null,
+    gather_max_bytes: usize = 1024 * 1024,
+    /// CUDA Graph cache for decode rounds, keyed by (n, n_chains, ng).
+    graphs_enabled: bool = true,
+    graphs: std.AutoHashMapUnmanaged(u64, cuda.graph.Exec) = .empty,
     /// Optional Stage 6A tail worker (runs layers tail_from..64 on secondary GPU).
     tail: ?TailHook = null,
     /// Host staging buffer for embedding gather [max_rows * hidden] f32.
@@ -116,6 +122,8 @@ pub const Model = struct {
         exp_y: u64, // f32 [max_rows * top_k, D]
         /// Contiguous [2, max_rows, D] f32: [0] = moe_out, [1] = shared_out (fused 1-call AllReduce!)
         moe_shared: u64,
+        /// 2-rank RoCE all-gather scratch (2 * 1 MiB).
+        gather: u64,
         part: u64, // qmmf slice partials
         flat: u64,
         paths: u64,
@@ -245,6 +253,7 @@ pub const Model = struct {
             .act = try m.alloc(max_pairs * c.moe_intermediate * 2),
             .exp_y = try m.alloc(max_pairs * c.hidden * 4),
             .moe_shared = try m.alloc(moe_shared_bytes),
+            .gather = try m.alloc(2 * 1024 * 1024),
             .part = try m.alloc(@max(part_bytes, 4096)),
             .flat = try m.alloc((round_rows * 2 + slots * 4) * 4),
             .paths = try m.alloc(round_rows * cuda.tree_attention.max_depth * 4),
@@ -264,6 +273,9 @@ pub const Model = struct {
     }
 
     pub fn deinit(m: *Model) void {
+        var git = m.graphs.valueIterator();
+        while (git.next()) |exec| exec.deinit();
+        m.graphs.deinit(m.gpa);
         for (m.buffers.items) |*b| b.free();
         m.buffers.deinit(m.gpa);
         m.gpa.free(m.k);
@@ -284,10 +296,18 @@ pub const Model = struct {
         };
     }
 
-    fn allReduceF32(m: *const Model, s: cuda.Stream, ptr: u64, count: usize) !void {
+    fn allReduceF32(m: *const Model, o: kern.Ops, ptr: u64, count: usize) !void {
         if (m.world <= 1) return;
+        const bytes = count * 4;
+        if (m.group) |g| {
+            if (g.fast) |f| if (f.fits(bytes) and bytes <= m.gather_max_bytes) {
+                try g.allGather(o.s, ptr, m.s.gather, bytes);
+                try o.sumRanks2F32(m.s.gather, ptr, count);
+                return;
+            };
+        }
         const lib = m.nccl_lib orelse return error.MissingNccl;
-        try lib.check(lib.api.ncclAllReduce(ptr, ptr, count, .f32, .sum, m.nccl_comm, s.handle), "ncclAllReduce");
+        try lib.check(lib.api.ncclAllReduce(ptr, ptr, count, .f32, .sum, m.nccl_comm, o.s.handle), "ncclAllReduce");
     }
 
     fn allGatherF32(m: *const Model, s: cuda.Stream, send_ptr: u64, recv_ptr: u64, per_rank_count: usize) !void {
@@ -301,11 +321,8 @@ pub const Model = struct {
         const c = m.c;
         const s = o.s;
         const w = m.w;
-        const lh = c.localHeads(m.world);
         const lhk = c.localKvHeads(m.world);
         const dh = c.head_dim;
-        const local_e = c.localExperts(m.world);
-        const ep_start = m.rank * local_e;
 
         var n: usize = 0;
         for (chains) |ch| n += ch.tokens.len;
@@ -326,6 +343,7 @@ pub const Model = struct {
         // For decode rounds with global layers, prepare TreeAttention metadata once
         var t_rows: ?cuda.tree_attention.Rows = null;
         var ng: usize = 0;
+        var parents_off: u64 = 0;
         if (!prompt) {
             var most: usize = 0;
             for (chains) |ch| most = @max(most, ch.p0 + ch.tokens.len);
@@ -333,7 +351,7 @@ pub const Model = struct {
             const plan = try ChainPlan.build(m.gpa, chains);
             defer m.gpa.free(plan.flat);
             try m.upload(s, m.s.flat, std.mem.sliceAsBytes(plan.flat));
-            try o.k.tree.paths(s, m.s.flat + plan.parentsAt(), m.s.paths, m.s.depths, n);
+            parents_off = plan.parentsAt();
             const per = m.context * lhk * dh * 2;
             const offs = try m.gpa.alloc(i64, @max(w.layers.len, 1) * 2 * chains.len);
             defer m.gpa.free(offs);
@@ -354,6 +372,68 @@ pub const Model = struct {
         }
 
         if (w.layers.len == 0) return;
+
+        // Decode CUDA Graph capture/replay when all collectives use RoCE fast-path (or world == 1)
+        const roce_covers = m.world == 1 or (if (m.group) |g| (if (g.fast) |f| f.fits(2 * n * c.hidden * 4) and (2 * n * c.hidden * 4) <= m.gather_max_bytes else false) else false);
+        if (!prompt and m.graphs_enabled and roce_covers) {
+            const key: u64 = (@as(u64, n) << 32) | (@as(u64, chains.len) << 16) | @as(u64, ng);
+            if (m.graphs.get(key)) |exec| {
+                try exec.launchOn(s);
+                return;
+            }
+            if (cuda.graph.beginCapture(s, .thread_local)) |_| {
+                var cap_ok = true;
+                m.launchLocalLayers(o, chains, prompt, n, ng, parents_off, t_rows) catch {
+                    cap_ok = false;
+                };
+                if (cap_ok) {
+                    if (cuda.graph.endCapture(s)) |g_val| {
+                        var g = g_val;
+                        defer g.deinit();
+                        if (g.instantiate()) |exec_val| {
+                            var exec = exec_val;
+                            exec.upload(s) catch {};
+                            m.graphs.put(m.gpa, key, exec) catch {
+                                exec.deinit();
+                            };
+                            if (m.graphs.get(key)) |saved| {
+                                try saved.launchOn(s);
+                                return;
+                            }
+                        } else |_| {
+                            m.graphs_enabled = false;
+                        }
+                    } else |_| {
+                        m.graphs_enabled = false;
+                    }
+                } else {
+                    if (cuda.graph.endCapture(s)) |g_val| {
+                        var g = g_val;
+                        g.deinit();
+                    } else |_| {}
+                    m.graphs_enabled = false;
+                }
+            } else |_| {
+                m.graphs_enabled = false;
+            }
+        }
+
+        try m.launchLocalLayers(o, chains, prompt, n, ng, parents_off, t_rows);
+    }
+
+    fn launchLocalLayers(m: *const Model, o: kern.Ops, chains: []const Chain, prompt: bool, n: usize, ng: usize, parents_off: u64, t_rows: ?cuda.tree_attention.Rows) !void {
+        const c = m.c;
+        const s = o.s;
+        const w = m.w;
+        const lh = c.localHeads(m.world);
+        const lhk = c.localKvHeads(m.world);
+        const dh = c.head_dim;
+        const local_e = c.localExperts(m.world);
+        const ep_start = m.rank * local_e;
+
+        if (!prompt) {
+            try o.k.tree.paths(s, m.s.flat + parents_off, m.s.paths, m.s.depths, n);
+        }
 
         // First input_layernorm
         try o.rmsF32ToBf16(m.s.res, w.layers[0].attention_norm, m.s.x, n, c.hidden, c.eps);
@@ -409,7 +489,7 @@ pub const Model = struct {
 
             // wo -> f32 partial -> AllReduce -> post_attn_norm + residual_gate + ffn_norm -> bf16 x
             try o.k.lane.matmulF32(s, m.s.att, lh * dh, n, L.wo, m.s.sub, m.s.part);
-            try m.allReduceF32(s, m.s.sub, n * c.hidden);
+            try m.allReduceF32(o, m.s.sub, n * c.hidden);
             try o.resGateRms(m.s.sub, L.post_attn_norm, L.post_attn_gate, m.s.res, L.ffn_norm, m.s.x, n, c.hidden, c.eps);
 
             // 2. Feed-forward (Dense Layer 0 vs MoE Layers 1..63)
@@ -419,7 +499,7 @@ pub const Model = struct {
                 try o.k.lane.matmul(s, m.s.x, c.hidden, n, L.dense_up, m.s.mlp_mid, m.s.part);
                 try o.relu2Bf16(m.s.mlp_mid, n * local_di);
                 try o.k.lane.matmulF32(s, m.s.mlp_mid, local_di, n, L.dense_down, m.s.sub, m.s.part);
-                try m.allReduceF32(s, m.s.sub, n * c.hidden);
+                try m.allReduceF32(o, m.s.sub, n * c.hidden);
                 try o.resGateRms(m.s.sub, L.post_ffn_norm, L.post_ffn_gate, m.s.res, next_attn_norm, if (next_attn_norm != 0) m.s.x else 0, n, c.hidden, c.eps);
             } else {
                 // Router: x [n, D] @ router [E, D]^T -> f32 logits [n, E]
@@ -449,7 +529,7 @@ pub const Model = struct {
                 try o.k.lane.matmulF32(s, m.s.mlp_mid, local_si, n, L.shared_down, shared_out, m.s.part);
 
                 // Single fused AllReduce of BOTH moe_out and shared_out!
-                try m.allReduceF32(s, m.s.moe_shared, 2 * n * c.hidden);
+                try m.allReduceF32(o, m.s.moe_shared, 2 * n * c.hidden);
 
                 try o.sharedNormAdd(shared_out, L.shared_norm, moe_out, n, c.hidden, c.eps);
                 try o.resGateRms(moe_out, L.post_ffn_norm, L.post_ffn_gate, m.s.res, next_attn_norm, if (next_attn_norm != 0) m.s.x else 0, n, c.hidden, c.eps);

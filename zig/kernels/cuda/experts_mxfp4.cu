@@ -14,12 +14,19 @@ __device__ __forceinline__ uint4 weights(const uint8_t* __restrict__ codes, cons
   const uint32_t hi = __ldg(reinterpret_cast<const uint16_t*>(codes + 16 * g + 8 + 2 * t));
   const uint32_t s = __ldg(scales + g), sb = s ? s << 7 : 0x40u;  // bf16 2^(s - 127); 0 is 2^-127
   const uint32_t scale = sb | sb << 16;
-  const uint32_t a = lo | lo << 12, b = hi | hi << 12;  // nibbles 0, 2 in the low half, 1, 3 in the high half
   uint4 w;
+#if TF_FP_NATIVE
+  w.x = tf_common::mul2(tf_common::e2m1x2(lo), scale);
+  w.y = tf_common::mul2(tf_common::e2m1x2(lo >> 8), scale);
+  w.z = tf_common::mul2(tf_common::e2m1x2(hi), scale);
+  w.w = tf_common::mul2(tf_common::e2m1x2(hi >> 8), scale);
+#else
+  const uint32_t a = lo | lo << 12, b = hi | hi << 12;  // nibbles 0, 2 in the low half, 1, 3 in the high half
   w.x = tf_common::mul2(tf_common::fp4pair(a, 0), scale);
   w.y = tf_common::mul2(tf_common::fp4pair(a, 8), scale);
   w.z = tf_common::mul2(tf_common::fp4pair(b, 0), scale);
   w.w = tf_common::mul2(tf_common::fp4pair(b, 8), scale);
+#endif
   return w;
 }
 

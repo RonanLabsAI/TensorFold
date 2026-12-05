@@ -111,7 +111,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "exlr8_dense", .flags = &.{ "-O3", "--fmad=false" } }, // ours: EXLR8 dense matrices by row, the Metal order
     .{ .name = "nvfp4_experts_tile", .flags = &.{"-O3"}, .min_sm = 80 },
     .{ .name = "experts_bf16", .flags = &.{"-O3"} }, // ours: grouped bf16 experts on the plan, mma fragment blocks
-    .{ .name = "experts_mxfp4", .flags = &.{"-O3"} }, // ours: grouped MXFP4 experts as stored, experts_bf16's chain
+    .{ .name = "experts_mxfp4", .flags = &.{"-O3"}, .native_fp = true }, // ours: grouped MXFP4 experts as stored, experts_bf16's chain
     .{ .name = "ergo", .flags = glue }, // ours: Amazon Ergo 1.1T norms, float64 interleaved RoPE, residual gate, EP router & post-expert norm
     .{ .name = "nvfp4_experts", .flags = &.{"-O3"} }, // nvfp4/experts.cu's device code, the NVFP4 expert kernels
     .{ .name = "nvfp4_experts32", .flags = &.{"-O3"} }, // ours: GLM's routed experts at block 32 with csf0 scales
@@ -302,8 +302,8 @@ test "profile: arch-specific kernels take sm_<n>a from sm_120 on, others plain, 
     try std.testing.expectEqual(@as(?Profile, null), profile(plain, Target.parse("75")));
 }
 
-test "native_fp units: exactly fp8_experts, qmmf and prompt16 (without the flag native-fp only skips)" {
-    const want = [_][]const u8{ "fp8_experts", "qmmf", "prompt16" };
+test "native_fp units: fp8_experts, experts_mxfp4, qmmf and prompt16 (without the flag native-fp only skips)" {
+    const want = [_][]const u8{ "fp8_experts", "experts_mxfp4", "qmmf", "prompt16" };
     var seen: usize = 0;
     for (kernels) |k| {
         if (!k.native_fp) continue;

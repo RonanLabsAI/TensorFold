@@ -332,6 +332,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_ERGO_LAYERS", .scope = .cuda, .kind = .size, .forms = "a whole layer count cap for Amazon Ergo thin checks (unset loads all layers)" },
     .{ .name = "TF_ERGO_TAIL_DEVICE", .scope = .cuda, .kind = .u32, .forms = "a CUDA device ordinal from 0 for Amazon Ergo secondary pipeline GPU (must pair with TF_ERGO_TAIL_FROM)" },
     .{ .name = "TF_ERGO_TAIL_FROM", .scope = .cuda, .kind = .u32, .forms = "the first Amazon Ergo layer index placed on TF_ERGO_TAIL_DEVICE (e.g. 48; must pair with TF_ERGO_TAIL_DEVICE)" },
+    .{ .name = "TF_ERGO_NO_GRAPHS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 disables CUDA Graph capture for Amazon Ergo decode; default 0)" },
     .{ .name = "FZ_BATCH_MTP_CHAIN", .scope = .flashnext, .kind = .flag, .blank_default = false, .forms = "0 or 1 (1 chains a batch's MTP drafts; default 0)" },
     .{ .name = "FZ_BATCH_MTP_SERIAL", .scope = .flashnext, .kind = .flag, .blank_default = false, .forms = "0 or 1 (1 gives each stream its own draft buffers; default 0)" },
     .{ .name = "FZ_VERIFY_OVERLAP", .scope = .flashnext, .kind = .flag, .blank_default = false, .forms = "0 or 1 (0 verifies on a serial encoder; default 1)" },
