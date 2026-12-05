@@ -17,8 +17,8 @@ const Layer = experts.Layer;
 
 pub const Mxfp4Experts = struct {
     mod: Module,
-    fns: [2][3]Function, // decode, prompt; up (SiTU), down_f32, down_bf16
-    resident: [3]usize, // decode blocks the grid may hold: per SM times SMs
+    fns: [2][4]Function, // decode, prompt; up (SiTU), down_f32, down_bf16, up_relu2
+    resident: [4]usize, // decode blocks the grid may hold: per SM times SMs
 
     pub const cols = 32; // output columns a block
     pub const warps = 4;
@@ -27,8 +27,8 @@ pub const Mxfp4Experts = struct {
     pub const scale_max = 252;
 
     pub const symbols = struct {
-        pub const decode = [3][:0]const u8{ "tf_mxfp4_experts_up_situ", "tf_mxfp4_experts_down_f32", "tf_mxfp4_experts_down_bf16" };
-        pub const prompt = [3][:0]const u8{ "tf_mxfp4_experts_prompt_up_situ", "tf_mxfp4_experts_prompt_down_f32", "tf_mxfp4_experts_prompt_down_bf16" };
+        pub const decode = [4][:0]const u8{ "tf_mxfp4_experts_up_situ", "tf_mxfp4_experts_down_f32", "tf_mxfp4_experts_down_bf16", "tf_mxfp4_experts_up_relu2" };
+        pub const prompt = [4][:0]const u8{ "tf_mxfp4_experts_prompt_up_situ", "tf_mxfp4_experts_prompt_down_f32", "tf_mxfp4_experts_prompt_down_bf16", "tf_mxfp4_experts_prompt_up_relu2" };
     };
 
     pub fn load(d: *const driver.Driver, sms: usize) !Mxfp4Experts {
@@ -48,15 +48,16 @@ pub const Mxfp4Experts = struct {
         e.mod.unload();
     }
 
-    /// An up (SiTU on a stored gate and up, both betas set) or a down: 16 pairs an item in decode, 64 in a prompt.
+    /// An up (SiTU on a stored gate+up pair, or single-projection relu^2 when l.relu2) or a down: 16 pairs/item decode, 64 prompt.
     pub fn run(e: *const Mxfp4Experts, s: Stream, prompt: bool, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
         const up = epi == .up;
-        if (up and !(l.situ[0] > 0 and l.situ[1] > 0)) return error.EpilogueNotBuilt;
+        const is_situ = up and !l.relu2;
+        if (is_situ and !(l.situ[0] > 0 and l.situ[1] > 0)) return error.EpilogueNotBuilt;
         const k = if (up) l.dims else l.width; // inputs, in whole 32-value scale groups
         const n = if (up) l.width else l.dims;
         if (k % 32 != 0 or n % cols != 0) return error.UnexpectedShape;
         if ((if (up) l.up_scale else l.down_scale) == 0) return error.MissingScales;
-        const ei = @backingInt(epi);
+        const ei: usize = if (up and l.relu2) 3 else @backingInt(epi);
         const nb = n / cols;
         const units = items * nb;
         const grid = if (prompt) (units + warps - 1) / warps else @min((units + warps - 1) / warps, e.resident[ei]);
@@ -72,7 +73,7 @@ pub const Mxfp4Experts = struct {
         for ([_]u64{ p.items, p.counts, p.members, out }) |v| a.add(v);
         a.add(@as(i32, @intCast(n)));
         a.add(skip);
-        if (up) for (l.situ) |v| a.add(v);
+        if (is_situ) for (l.situ) |v| a.add(v);
         try launch_.launch(e.fns[@intFromBool(prompt)][ei], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = warps * 32, .y = 1, .z = 1 } }, s, &a);
     }
 

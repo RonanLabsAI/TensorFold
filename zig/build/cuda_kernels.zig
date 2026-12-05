@@ -112,6 +112,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "nvfp4_experts_tile", .flags = &.{"-O3"}, .min_sm = 80 },
     .{ .name = "experts_bf16", .flags = &.{"-O3"} }, // ours: grouped bf16 experts on the plan, mma fragment blocks
     .{ .name = "experts_mxfp4", .flags = &.{"-O3"} }, // ours: grouped MXFP4 experts as stored, experts_bf16's chain
+    .{ .name = "ergo", .flags = glue }, // ours: Amazon Ergo 1.1T norms, float64 interleaved RoPE, residual gate, EP router & post-expert norm
     .{ .name = "nvfp4_experts", .flags = &.{"-O3"} }, // nvfp4/experts.cu's device code, the NVFP4 expert kernels
     .{ .name = "nvfp4_experts32", .flags = &.{"-O3"} }, // ours: GLM's routed experts at block 32 with csf0 scales
     .{ .name = "rank_sum", .flags = &.{"-O3"} }, // ours: the rank-order sum of a reduce-scatter (rank_scatter.zig)

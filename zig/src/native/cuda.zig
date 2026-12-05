@@ -30,6 +30,10 @@ pub const glm_tail_worker_arg = @import("glm_cuda").tail.worker_arg;
 pub fn runGlmTailWorker(gpa: Allocator, io: std.Io) noreturn {
     @import("glm_cuda").tail.runWorker(gpa, io);
 }
+pub const ergo_tail_worker_arg = @import("ergo").tail.worker_arg;
+pub fn runErgoTailWorker(gpa: Allocator, io: std.Io) noreturn {
+    @import("ergo").tail.runWorker(gpa, io);
+}
 pub const records = true; // --record opens here (engines.zig refuses it for a backend without this)
 pub const backends: []const []const u8 = &.{"cuda"};
 pub const serves: []const []const u8 = &.{ "--tp", "--mtp-drafts", "--mtp-confidence", "--embedding-residency", "--policy", "--checkpoint-slots", "--spill-gib" };

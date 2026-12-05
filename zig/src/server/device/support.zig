@@ -132,7 +132,11 @@ fn cuda(a: Allocator, m: Machine, o: Offer) !Support {
     const g = m.gpus[pick.?];
     var out: std.ArrayList(Unavailable) = .empty;
     var notes: std.ArrayList([]const u8) = .empty;
-    if (g.sm != 121 and has(o.families, "minimax_m3_vl"))
+    var has_gb = false;
+    for (m.gpus) |mg| if (mg.vendor == .nvidia and (mg.sm == 121 or mg.sm == 103)) {
+        has_gb = true;
+    };
+    if (!has_gb and has(o.families, "minimax_m3_vl"))
         try out.append(a, .{ .family = "minimax_m3_vl", .reason = "MiniMax-M3.1-Flash on CUDA is served on GB10 (sm_121) only so far" });
     if (g.sm < 120) try notes.append(a, "NVFP4 and FP8 weights run by decoding to BF16 here; the FP4 tensor-core paths need Blackwell (sm_12x)");
     if (g.sm < 90) try notes.append(a, "no NVFP4 or FP8 model run is recorded on sm_80 to sm_89 yet");

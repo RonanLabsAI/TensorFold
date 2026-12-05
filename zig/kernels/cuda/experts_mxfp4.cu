@@ -116,8 +116,10 @@ __device__ __forceinline__ void body(const __nv_bfloat16* __restrict__ X, int x_
   }
 TF_MXFP4_EXPERTS(tf_mxfp4_experts_down_f32, 0, 1, 4)
 TF_MXFP4_EXPERTS(tf_mxfp4_experts_down_bf16, 3, 1, 4)
+TF_MXFP4_EXPERTS(tf_mxfp4_experts_up_relu2, 1, 1, 4)
 TF_MXFP4_EXPERTS(tf_mxfp4_experts_prompt_down_f32, 0, 4, 4)
 TF_MXFP4_EXPERTS(tf_mxfp4_experts_prompt_down_bf16, 3, 4, 4)
+TF_MXFP4_EXPERTS(tf_mxfp4_experts_prompt_up_relu2, 1, 4, 4)
 
 // The gated up's entries: gate and up as one stored pair, SiTU into bf16 rows; prompt tiles of 32 (two sums a column).
 #define TF_MXFP4_EXPERTS_UP(NAME, RT, WARPS)                                                                        \
