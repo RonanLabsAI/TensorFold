@@ -1281,6 +1281,7 @@ pub const EngramHost = struct {
     w: []u8, // FP8 rows
     s: []u8, // their E8M0 scales
     rows: []u16, // bf16 [cap, (hi - lo) * head_dim]
+    pinned_rows: ?[]u16 = null, // CUDA pinned host memory for non-blocking decode H2D (2 * 64 * k * row_w)
     aio: ?*engram_aio.Aio = null, // a round's reads by Linux AIO on the tables' O_DIRECT descriptors (else the pool)
     paio: ?*engram_aio.Aio = null, // a prompt chunk's reads the same way, on a ring of its own (else the pool)
     // the rounds' Engram host time (ns, summed; a profile reads it): hashing, the table reads, the decode, the upload
@@ -1343,6 +1344,28 @@ pub const EngramHost = struct {
             .rows = try gpa.alloc(u16, cap * k * t.row_w),
         };
     }
+
+    /// Allocate CUDA pinned host memory for non-blocking async decode H2D (2 Engram layers x max_rows).
+    pub fn initPinned(eh: *EngramHost, d: *const cuda.Driver, max_decode_rows: usize, c: *const Config) void {
+        if (c.engram_layers.slice().len == 0) return;
+        const t = eh.tables.layers.get(@intCast(c.engram_layers.slice()[0])) orelse return;
+        const k = eh.hi - eh.lo;
+        const elems = 2 * max_decode_rows * k * t.row_w;
+        var ptr: ?*anyopaque = null;
+        if (d.api.cuMemHostAlloc(&ptr, elems * 2, cuda.abi.host_alloc_portable) == cuda.abi.success) {
+            if (ptr) |p| {
+                const u16p: [*]u16 = @ptrCast(@alignCast(p));
+                eh.pinned_rows = u16p[0..elems];
+            }
+        }
+    }
+
+    pub fn deinitPinned(eh: *EngramHost, d: *const cuda.Driver) void {
+        if (eh.pinned_rows) |buf| {
+            _ = d.api.cuMemFreeHost(@ptrCast(buf.ptr));
+            eh.pinned_rows = null;
+        }
+    }
 };
 
 /// A prompt chunk's Engram layer j rows ahead of its layer, on a thread of the caller's while the GPU runs the layers
@@ -1374,8 +1397,10 @@ fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usiz
         for (0..k) |q| eh.ahead_flat[j][r * k + q] = eh.hashes[(r * eh.hasher.layers + j) * cols + eh.lo + q];
     }
     const m = n * k;
-    // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
-    if (eh.paio) |aio| try aioGather(aio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]) else try eh.pool.gather(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
+    // Prefer zero-syscall RAM mmap when available; else AIO / reader pool
+    if (t.isMapped()) {
+        try engram_io.gatherMmap(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
+    } else if (eh.paio) |aio| try aioGather(aio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]) else try eh.pool.gather(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
     engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
     eh.ahead_ready[j] = true;
 }
@@ -1412,7 +1437,9 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
         for (0..n) |r| {
             for (0..k) |j| eh.flat[r * k + j] = eh.hashes[(r * eh.hasher.layers + l) * cols + eh.lo + j];
         }
-        if (eh.paio) |aio| try aioGather(aio, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]) else try eh.pool.gather(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
+        if (t.isMapped()) {
+            try engram_io.gatherMmap(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
+        } else if (eh.paio) |aio| try aioGather(aio, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]) else try eh.pool.gather(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
         engram.decodeRows(eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w], m, t.row_w, t.row_s, 8); // the rows on 8 threads
     }
     if (m * t.row_w != n * ew.k) return error.EngramShape;

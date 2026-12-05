@@ -8,16 +8,16 @@ const cublas = @import("cublas.zig");
 const exl3_linear = @import("exl3_linear.zig");
 
 pub const gmax = 8;
-pub const bn = 32; // output columns per CTA (2 warps x 16 cols = 1 FP8 scale block)
+pub const bn = 32; // output columns per CTA (4 warps x 8 cols = 1 FP8 scale block, 128 threads/CTA)
 
-/// Optimal Split-K for (K, N) targeting >= 480 CTAs (~3.2 CTAs/SM on GB300's 152 SMs) to saturate 8 TB/s HBM3e.
+/// Optimal Split-K for zero-SMEM BN=32 FP8 MMA targeting >= 960 CTAs (capped at 8) to saturate 8 TB/s HBM3e.
 pub fn planSk(k: usize, n: usize) u32 {
     const nb = n / bn;
-    if (nb == 0 or nb >= 480) return 1;
+    if (nb == 0 or nb >= 960) return 1;
     const kg4 = k / 128;
     if (kg4 <= 1) return 1;
-    const want = (480 + nb - 1) / nb;
-    return @intCast(@min(@min(want, kg4), 16));
+    const want = (960 + nb - 1) / nb;
+    return @intCast(@min(@min(want, kg4), 8));
 }
 
 pub const Fp8GLayer = extern struct {
@@ -55,24 +55,28 @@ comptime {
 
 pub const Kernels = struct {
     module: cuda.Module,
+    m8: cuda.Function,
     r1: cuda.Function,
     r2: cuda.Function,
     r4: cuda.Function,
     dequant: cuda.Function,
     kv_norm_rope: cuda.Function,
     rope_heads: cuda.Function,
+    router_gate: cuda.Function,
 
     pub fn load(d: *const cuda.Driver, fatbin: []const u8) !Kernels {
         var mod = try cuda.Module.load(d, fatbin);
         errdefer mod.unload();
         return .{
             .module = mod,
+            .m8 = try mod.function("tf_dsv41_fp8_glinear_m8"),
             .r1 = try mod.function("tf_dsv41_fp8_glinear_r1"),
             .r2 = try mod.function("tf_dsv41_fp8_glinear_r2"),
             .r4 = try mod.function("tf_dsv41_fp8_glinear_r4"),
             .dequant = try mod.function("tf_dsv41_fp8_dequant_bf16"),
             .kv_norm_rope = try mod.function("tf_dsv41_kv_norm_rope"),
             .rope_heads = try mod.function("tf_dsv41_rope_heads"),
+            .router_gate = try mod.function("tf_dsv41_router_gate"),
         };
     }
 
@@ -125,11 +129,12 @@ pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const exl3_linea
         if (sk > 1) zoff += @as(u64, sk) * m * c.layer.n;
         blocks += (c.layer.n / bn) * sk;
     }
-    // Use r1 (78 regs -> max occupancy) up to 16 rows, r2 (140 regs) for 17..128 rows (avoids r4's 182-reg occupancy drop)
-    const f = if (m <= 16) k.r1 else k.r2;
+    // Zero-SMEM BN=32 MMA (128 threads/CTA), weight scaled once per K-block:
+    // m8 (M<=8, HALF_M), r1 (M<=16), r2 (M<=32), r4 (M<=64 single weight pass!)
+    const f = if (m <= 8) k.m8 else if (m <= 16) k.r1 else if (m <= 32) k.r2 else k.r4;
     var args: cuda.Args = .{};
     args.add(a);
-    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = 64 }, .pdl = pdl }, stream, &args);
+    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = 128 }, .pdl = pdl }, stream, &args);
 }
 
 /// Fast FP8 -> BF16 dequant into `out_bf16 [N, K]`.
@@ -178,10 +183,22 @@ pub fn ropeHeads(k: *const Kernels, stream: cuda.Stream, x: u64, cos: u64, sin: 
     try cuda.launch.launch(k.rope_heads, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = 256 }, .pdl = true }, stream, &args);
 }
 
+/// Native CUDA router gate for arbitrary R (unlocks ROUND_ROWS=48/64 past Triton _rowmm_parts AOT cap).
+pub fn routerGate(k: *const Kernels, stream: cuda.Stream, x: u64, ldx: usize, w: u64, out: u64, rows: usize, kk: usize, n: usize) !void {
+    const gx = (n + 15) / 16;
+    var args: cuda.Args = .{};
+    args.add(x);
+    args.add(@as(c_int, @intCast(ldx)));
+    args.add(w);
+    args.add(out);
+    for ([_]usize{ rows, kk, n }) |v| args.add(@as(c_int, @intCast(v)));
+    try cuda.launch.launch(k.router_gate, .{ .grid = .{ .x = @intCast(gx), .y = @intCast(rows) }, .block = .{ .x = 128 }, .pdl = true }, stream, &args);
+}
+
 test "fp8 planSk targets GB300 152-SM saturation" {
-    try std.testing.expectEqual(@as(u32, 12), planSk(5120, 1280)); // wq_a: 40*12 = 480 CTAs
-    try std.testing.expectEqual(@as(u32, 16), planSk(5120, 512)); // wkv: 16*16 = 256 CTAs (capped at 16)
-    try std.testing.expectEqual(@as(u32, 1), planSk(1280, 16384)); // wq_b: 512 CTAs
-    try std.testing.expectEqual(@as(u32, 3), planSk(4096, 5120)); // wo_b: 160*3 = 480 CTAs
+    try std.testing.expectEqual(@as(u32, 8), planSk(5120, 1280)); // wq_a: 40*8 = 320 CTAs (capped at 8)
+    try std.testing.expectEqual(@as(u32, 8), planSk(5120, 512)); // wkv: 16*8 = 128 CTAs (capped at 8)
+    try std.testing.expectEqual(@as(u32, 2), planSk(1280, 16384)); // wq_b: 512*2 = 1024 CTAs (3.16 TB/s!)
+    try std.testing.expectEqual(@as(u32, 6), planSk(4096, 5120)); // wo_b: 160*6 = 960 CTAs (2.65+ TB/s!)
     try std.testing.expectEqual(@as(u32, 1), planSk(5120, 64640)); // head: 2020 CTAs
 }

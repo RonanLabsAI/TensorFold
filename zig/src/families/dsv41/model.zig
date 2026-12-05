@@ -369,6 +369,7 @@ pub const Model = struct {
         if (o.side) try m.rd.useSide(&m.eng);
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
         if (m.two) |t| if (t.ir != 0 and o.side and m.par == null) try m.rd.usePar(&m.eng); // parity in two launches: the rest beside the main gate / up
+        if (c.quant == .fp8_mxfp4 and o.side) try m.rd.usePar(&m.eng); // overlap shared FP8 expert with routed MXFP4 experts
         if (o.drafts) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
@@ -394,6 +395,7 @@ pub const Model = struct {
             m.tables = try engram_io.Tables.open(gpa, io, edir);
             m.epool = try engram_io.Pool.init(gpa, io, 64);
             m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
+            m.eh.?.initPinned(d, round.max_rows, c);
             if (o.engram_aio) {
                 // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
                 m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((o.round_rows + 15) / 16));
@@ -435,6 +437,7 @@ pub const Model = struct {
         m.rd.dropSide(&m.eng);
         m.rd.dropPrefetch();
         m.rd.dropPar();
+        if (m.eh) |*eh| eh.deinitPinned(m.eng.d);
         if (m.aio) |x| x.deinit();
         if (m.paio) |x| x.deinit();
         if (m.epool) |p| p.deinit(m.gpa);

@@ -7,12 +7,54 @@ const std = @import("std");
 const dio = @import("core").direct_io;
 
 /// One layer's table: [rows, row_w] FP8 weights and [rows, row_s] E8M0 scales, by file and offset; fd_wd / fd_sd the same
-/// files through O_DIRECT (-1 where the file system refuses it: the buffered ones serve).
-pub const Table = struct { fd_w: std.c.fd_t, base_w: u64, row_w: usize, fd_s: std.c.fd_t, base_s: u64, row_s: usize, rows: u64, fd_wd: std.c.fd_t = -1, fd_sd: std.c.fd_t = -1 };
+/// files through O_DIRECT (-1 where the file system refuses it: the buffered ones serve). When the host has enough RAM
+/// to hold the tables (e.g., 494 GiB GB300), map_w / map_s point directly into the read-only MAP_SHARED mapping.
+pub const Table = struct {
+    fd_w: std.c.fd_t,
+    base_w: u64,
+    row_w: usize,
+    fd_s: std.c.fd_t,
+    base_s: u64,
+    row_s: usize,
+    rows: u64,
+    fd_wd: std.c.fd_t = -1,
+    fd_sd: std.c.fd_t = -1,
+    map_w: ?[*]const u8 = null,
+    map_s: ?[*]const u8 = null,
+
+    pub fn isMapped(t: Table) bool {
+        return t.map_w != null and t.map_s != null;
+    }
+};
+
+/// Direct RAM gather from an mmap'd Engram table (zero syscalls, zero NVMe IO, bit-exact).
+pub fn gatherMmap(t: Table, ids: []const i64, out_w: []u8, out_s: []u8) !void {
+    const mw = t.map_w orelse return error.NotMapped;
+    const ms = t.map_s orelse return error.NotMapped;
+    if (out_w.len != ids.len * t.row_w or out_s.len != ids.len * t.row_s) return error.BadSize;
+    for (ids, 0..) |raw, i| {
+        if (raw < 0) return error.ReadFailed;
+        const id: u64 = @intCast(raw);
+        if (id >= t.rows) return error.ReadFailed;
+        @memcpy(out_w[i * t.row_w ..][0..t.row_w], mw[id * t.row_w ..][0..t.row_w]);
+        @memcpy(out_s[i * t.row_s ..][0..t.row_s], ms[id * t.row_s ..][0..t.row_s]);
+    }
+}
+
+/// True when the host should mmap Engram safetensors directly from RAM/page-cache instead of O_DIRECT NVMe reads.
+/// Opt-in via TF_DS_ENGRAM_MMAP=1 (use on >=384 GiB hosts with Engram shards warm in RAM page cache to avoid cold faults).
+pub fn shouldMmap(io: std.Io) bool {
+    _ = io;
+    if (std.c.getenv("TF_DS_ENGRAM_MMAP")) |v| {
+        return v[0] != '0';
+    }
+    return false;
+}
 
 pub const Tables = struct {
     gpa: std.mem.Allocator,
     fds: std.ArrayList(std.c.fd_t) = .empty,
+    mmaps: std.ArrayList([]align(std.heap.page_size_min) const u8) = .empty,
     /// By Engram layer id (layers.<id>.engram.embed.*).
     layers: std.AutoHashMapUnmanaged(u32, Table) = .empty,
 
@@ -20,18 +62,21 @@ pub const Tables = struct {
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Tables {
         var t: Tables = .{ .gpa = gpa };
         errdefer t.close();
+        const want_mmap = shouldMmap(io);
         var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
         defer d.close(io);
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        var halves: std.AutoHashMapUnmanaged(u32, [2]?struct { fd: std.c.fd_t, dfd: std.c.fd_t, base: u64, row: usize, rows: u64 }) = .empty;
+        var halves: std.AutoHashMapUnmanaged(u32, [2]?struct { fd: std.c.fd_t, dfd: std.c.fd_t, base: u64, row: usize, rows: u64, map: ?[*]const u8 }) = .empty;
         var it = d.iterate();
         while (try it.next(io)) |e| {
             if (!std.mem.endsWith(u8, e.name, ".safetensors")) continue;
             const path = try std.fs.path.joinZ(a, &.{ dir, e.name });
             var file = try d.openFile(io, e.name, .{});
             defer file.close(io);
+            const st = try file.stat(io);
+            const fsize: usize = @intCast(st.size);
             var head: [8]u8 = undefined;
             if (try file.readPositionalAll(io, &head, 0) != 8) return error.BadSafetensors;
             const n: usize = @intCast(std.mem.readInt(u64, &head, .little));
@@ -42,6 +87,7 @@ pub const Tables = struct {
             if (h != .object) return error.BadSafetensors;
             var opened: ?std.c.fd_t = null;
             var direct: std.c.fd_t = -1;
+            var mapped: ?[*]const u8 = null;
             var names = h.object.iterator();
             while (names.next()) |kv| {
                 const name = kv.key_ptr.*;
@@ -53,6 +99,12 @@ pub const Tables = struct {
                     if (fd < 0) return error.FileNotFound;
                     try t.fds.append(gpa, fd);
                     opened = fd;
+                    if (want_mmap and fsize > 0) {
+                        if (std.posix.mmap(null, fsize, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0)) |mem| {
+                            try t.mmaps.append(gpa, mem);
+                            mapped = mem.ptr;
+                        } else |_| {}
+                    }
                     // and through O_DIRECT where the file system allows it
                     var df = dio.File.open(path) catch null;
                     if (df) |*f| {
@@ -64,7 +116,9 @@ pub const Tables = struct {
                 }
                 const gop = try halves.getOrPut(a, layer);
                 if (!gop.found_existing) gop.value_ptr.* = .{ null, null };
-                gop.value_ptr[which] = .{ .fd = opened.?, .dfd = direct, .base = 8 + n + en.begin, .row = en.cols * en.size, .rows = en.rows };
+                const base = 8 + n + en.begin;
+                const mptr: ?[*]const u8 = if (mapped) |mp| (if (base + en.rows * en.cols * en.size <= fsize) mp + base else null) else null;
+                gop.value_ptr[which] = .{ .fd = opened.?, .dfd = direct, .base = base, .row = en.cols * en.size, .rows = en.rows, .map = mptr };
             }
         }
         var hv = halves.iterator();
@@ -72,12 +126,14 @@ pub const Tables = struct {
             const w = kv.value_ptr[0] orelse return error.MissingEngramTable;
             const s = kv.value_ptr[1] orelse return error.MissingEngramTable;
             if (w.rows != s.rows) return error.BadEngramTable;
-            try t.layers.put(gpa, kv.key_ptr.*, .{ .fd_w = w.fd, .base_w = w.base, .row_w = w.row, .fd_s = s.fd, .base_s = s.base, .row_s = s.row, .rows = w.rows, .fd_wd = w.dfd, .fd_sd = s.dfd });
+            try t.layers.put(gpa, kv.key_ptr.*, .{ .fd_w = w.fd, .base_w = w.base, .row_w = w.row, .fd_s = s.fd, .base_s = s.base, .row_s = s.row, .rows = w.rows, .fd_wd = w.dfd, .fd_sd = s.dfd, .map_w = w.map, .map_s = s.map });
         }
         return t;
     }
 
     pub fn close(t: *Tables) void {
+        for (t.mmaps.items) |mem| std.posix.munmap(mem);
+        t.mmaps.deinit(t.gpa);
         for (t.fds.items) |fd| _ = std.c.close(fd);
         t.fds.deinit(t.gpa);
         t.layers.deinit(t.gpa);
@@ -241,11 +297,13 @@ pub const Pool = struct {
 
     /// Rows `ids` of table `t` into out_w ([ids.len, row_w]) and out_s ([ids.len, row_s]); this thread reads too.
     pub fn gather(p: *Pool, t: Table, ids: []const i64, out_w: []u8, out_s: []u8) !void {
+        if (t.isMapped()) return gatherMmap(t, ids, out_w, out_s);
         return p.run(t, ids, out_w, out_s, false);
     }
 
     /// gather through the tables' O_DIRECT descriptors (gather_rows2_direct_at), the buffered ones where there are none.
     pub fn gatherDirect(p: *Pool, t: Table, ids: []const i64, out_w: []u8, out_s: []u8) !void {
+        if (t.isMapped()) return gatherMmap(t, ids, out_w, out_s);
         if (t.row_w > direct_row_max or t.row_s > direct_row_max) return error.RowTooWide;
         return p.run(t, ids, out_w, out_s, true);
     }
@@ -303,5 +361,17 @@ test "rows of a toy table by id, on the pool" {
     try pool.gatherDirect(tab, &.{ 5, 0, 2 }, &w, &s);
     try std.testing.expectEqualSlices(u8, &.{ 20, 21, 22, 23, 0, 1, 2, 3, 8, 9, 10, 11 }, &w);
     try std.testing.expectEqualSlices(u8, &.{ 29, 24, 26 }, &s);
+    // the RAM-mmap path: bit-for-bit identical bytes
+    var map_tab = tab;
+    const raw_data = file.items[8 + json.len ..];
+    map_tab.map_w = raw_data.ptr;
+    map_tab.map_s = raw_data.ptr + 24;
+    try std.testing.expect(map_tab.isMapped());
+    @memset(&w, 0);
+    @memset(&s, 0);
+    try gatherMmap(map_tab, &.{ 5, 0, 2 }, &w, &s);
+    try std.testing.expectEqualSlices(u8, &.{ 20, 21, 22, 23, 0, 1, 2, 3, 8, 9, 10, 11 }, &w);
+    try std.testing.expectEqualSlices(u8, &.{ 29, 24, 26 }, &s);
+    try std.testing.expectError(error.ReadFailed, gatherMmap(map_tab, &.{6}, w[0..4], s[0..1]));
     try std.testing.expectError(error.ReadFailed, pool.gather(tab, &.{6}, w[0..4], s[0..1]));
 }
