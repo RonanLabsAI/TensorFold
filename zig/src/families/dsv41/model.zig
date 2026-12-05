@@ -177,7 +177,7 @@ pub const Model = struct {
     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
     /// and sets up every buffer. Needs `ctx` current on this thread.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, o: Options) !*Model {
-        if (o.world != 2 and o.world != 4) return error.NotPortedYet; // TP2, or the four-node 2D split (prompt2d.zig)
+        if (o.world != 1 and o.world != 2 and o.world != 4) return error.NotPortedYet; // TP1, TP2, or the four-node 2D split (prompt2d.zig)
         const m = try gpa.create(Model);
         errdefer gpa.destroy(m);
         m.* = undefined;
@@ -234,9 +234,9 @@ pub const Model = struct {
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
-        m.round_ms = o.round_ms orelse if (c.quant == .fp8_mxfp4) &draft.gb300_fp8_round_ms else &draft.round_ms;
+        m.round_ms = o.round_ms orelse &draft.round_ms;
         if (m.round_ms.len == 0) return error.BadRoundMs;
-        m.draft_ms = o.draft_ms orelse if (c.quant == .fp8_mxfp4) draft.gb300_fp8_draft_ms else draft.draft_ms;
+        m.draft_ms = o.draft_ms orelse draft.draft_ms;
         m.stream = try cuda.Stream.init(d, true);
         errdefer m.stream.deinit();
 
@@ -276,7 +276,7 @@ pub const Model = struct {
         });
         errdefer m.comm.deinit();
         // TP2: the decode gathers' RDMA ring (both ranks connect before either returns)
-        if (sp.pair == null and o.rdma_devices != null) {
+        if (o.world == 2 and sp.pair == null and o.rdma_devices != null) {
             const list = o.rdma_devices.?;
             if (!cuda.kernels.available) return error.NoKernelImages;
             m.rdma_mod = try cuda.Module.load(d, cuda.kernels.dsv41_rdma);
@@ -305,19 +305,13 @@ pub const Model = struct {
         if (std.c.getenv("TF_DS_BF16_MIN_M")) |v| {
             fp8_linear.bf16_min_m = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fp8_linear.bf16_min_m;
         }
-        // Load-time FP8 -> BF16 dense/shared/Engram/DSpark + router gate weight cache for Blackwell tcgen05 Tensor Cores.
-        // Auto-enabled on fp8_mxfp4 when GPU free VRAM >= 32 GiB (e.g. GB300 TP=2), or explicitly via TF_DS_DENSE_BF16=0|1.
+        // Opt-in load-time FP8 -> BF16 dense/shared/Engram/DSpark weight cache for Blackwell tcgen05 Tensor Cores.
+        // Default OFF to preserve 100% SHA-256 bit-exact determinism (cuBLAS sm_103a stream-K can vary by 1 ULP).
         if (m.fp8k) |*fk| {
             const want_bf16 = if (std.c.getenv("TF_DS_DENSE_BF16")) |v|
                 !std.mem.eql(u8, std.mem.span(v), "0")
-            else blk: {
-                var free_bytes: usize = 0;
-                var total_bytes: usize = 0;
-                break :blk if (d.api.cuMemGetInfo_v2(&free_bytes, &total_bytes) == cuda.abi.success)
-                    free_bytes >= (32 << 30)
-                else
-                    false;
-            };
+            else
+                false;
             if (want_bf16) {
                 const cached_bytes = try fp8_linear.buildDenseBf16(fk, d, m.stream, &m.w, c.*);
                 std.log.info("dsv41: cached {d:.2} GiB dense/shared BF16 weights for tcgen05 Tensor Cores (M >= {d})", .{
@@ -425,8 +419,8 @@ pub const Model = struct {
             m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
             m.eh.?.initPinned(d, round.max_rows, c);
             if (o.engram_aio) {
-                // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
-                m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((o.round_rows + 15) / 16));
+                // a round's reads, 2 x (24 / sp.world) x its rows at most: scale ring by 2 / sp.world (k=24 at world=1)
+                m.aio = try engram_aio.Aio.init(gpa, io, (2 / sp.world) * 1024 * ((o.round_rows + 15) / 16));
                 m.eh.?.aio = m.aio;
                 // a prompt chunk's reads (2 x 12 x 2,048 at most): a ring of 4,096 slots (32 MiB), 1,024 rows a batch
                 m.paio = try engram_aio.Aio.init(gpa, io, 4096);

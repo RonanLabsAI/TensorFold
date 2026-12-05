@@ -21,6 +21,7 @@ pub const Api = struct {
     cublasSetStream_v2: *const fn (Handle, cuda.abi.Stream) callconv(.c) S,
     cublasSetWorkspace_v2: *const fn (Handle, D, usize) callconv(.c) S,
     cublasSetMathMode: *const fn (Handle, c_int) callconv(.c) S,
+    cublasSetAtomicsMode: *const fn (Handle, c_int) callconv(.c) S,
     cublasSgemm_v2: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const f32, D, c_int, D, c_int, *const f32, D, c_int) callconv(.c) S,
     cublasGemmEx: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const anyopaque, D, c_int, c_int, D, c_int, c_int, *const anyopaque, D, c_int, c_int, c_int, c_int) callconv(.c) S,
     cublasGemmStridedBatchedEx: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const anyopaque, D, c_int, c_int, i64, D, c_int, c_int, i64, *const anyopaque, D, c_int, c_int, i64, c_int, c_int, c_int) callconv(.c) S,
@@ -54,6 +55,7 @@ pub const Blas = struct {
         try b.check(api.cublasSetStream_v2(b.handle, stream.handle));
         try b.check(api.cublasSetWorkspace_v2(b.handle, workspace, ws_bytes));
         try b.check(api.cublasSetMathMode(b.handle, default_math));
+        try b.check(api.cublasSetAtomicsMode(b.handle, 0)); // CUBLAS_ATOMICS_NOT_ALLOWED: bit-exact determinism on sm_103a tcgen05
         return b;
     }
 

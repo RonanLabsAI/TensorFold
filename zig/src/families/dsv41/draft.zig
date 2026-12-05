@@ -218,8 +218,9 @@ pub const Drafter = struct {
     local: u64, // fp32 [R, this rank's vocabulary columns]
     // the Markov loop
     mk: tri_markov.Markov,
+    mk1: ?tri_markov.Markov = null, // world == 1: second vocabulary half (64640..129280) so _finish stays BP=64
     msc: tri_markov.Scratch,
-    mg: u64, // fp32 [world, max_streams, 4]: a step's gathered bests
+    mg: u64, // fp32 [world, max_streams, 4]: a step's gathered bests (2 halves at world == 1)
     out: u64, // int64 [max_streams, n + 1]: each stream's last token, then its drafts
     // the confidence head
     embs: u64, // bf16 [max_rows, rank]: the Markov embedding rows of the tokens each step read
@@ -328,7 +329,18 @@ pub const Drafter = struct {
         // the Markov loop: every token's slot -1 (none), then the cached rows of the first 256 frequent tokens
         const none = try a.take(c.vocab * 4);
         try e.d.check(e.d.api.cuMemsetD32Async(none, 0xffffffff, c.vocab, e.s.handle), "cuMemsetD32Async");
-        dr.mk = if (e.two) |tw| try draft2d.markov(c.*, tw, ds.markov_head, ds.markov_embed, none) else try tri_markov.Markov.init(c.*, sp, ds.markov_head, ds.markov_embed, none);
+        dr.mk1 = null;
+        if (e.two) |tw| {
+            dr.mk = try draft2d.markov(c.*, tw, ds.markov_head, ds.markov_embed, none);
+        } else if (e.world == 1) {
+            dr.mk = try tri_markov.Markov.init(c.*, .{ .rank = 0, .world = 2 }, ds.markov_head, ds.markov_embed, none);
+            dr.mk.lg_w = c.vocab;
+            var mk1 = try tri_markov.Markov.init(c.*, .{ .rank = 1, .world = 2 }, ds.markov_head, ds.markov_embed, none);
+            mk1.lg_w = c.vocab;
+            dr.mk1 = mk1;
+        } else {
+            dr.mk = try tri_markov.Markov.init(c.*, sp, ds.markov_head, ds.markov_embed, none);
+        }
         const k = markov_tokens.cached.len;
         const tok = try a.take(k * 8);
         try prompt.upload(e, tok, &markov_tokens.cached, k * 8);
@@ -343,6 +355,10 @@ pub const Drafter = struct {
             try e.s.synchronize(); // (the host table is freed next)
         }
         try dr.mk.fill(e.t, tok, k, cache, slot);
+        if (dr.mk1) |*mk1| {
+            const cache1 = try a.take(k * mk1.cols * 2);
+            try mk1.fill(e.t, tok, k, cache1, slot);
+        }
         dr.msc = .{
             .pv = try a.take(max_streams * dr.mk.n_part * 4),
             .pi = try a.take(max_streams * dr.mk.n_part * 4),
@@ -351,6 +367,7 @@ pub const Drafter = struct {
         };
         try prompt.fill(e, dr.msc.send, 0, max_streams * 4 * 4);
         dr.mg = try a.take(dr.mk.world * max_streams * 4 * 4);
+        try prompt.fill(e, dr.mg, 0, dr.mk.world * max_streams * 4 * 4);
         dr.out = try a.take(max_streams * (max_block + 1) * 8);
         // the confidence head
         const rank = c.markov_rank;
@@ -529,7 +546,11 @@ pub const Drafter = struct {
             pending = dr.gm;
             std.mem.swap(u64, &pre, &pre_f);
         }
-        try tri_basic.hcPost(t, dr.gm, h, dr.post, dr.comb, h, e.world, R, d);
+        if (e.world == 1) {
+            try e.ops.hcPostW1(e.s, dr.gm, h, dr.post, dr.comb, h, R, d);
+        } else {
+            try tri_basic.hcPost(t, dr.gm, h, dr.post, dr.comb, h, e.world, R, d);
+        }
         const S = dr.ds.blocks.len;
         try Probe.check(probe, .stages_h, S, h);
         try Probe.check(probe, .stages_pre, S, pre);
@@ -540,8 +561,20 @@ pub const Drafter = struct {
         try Probe.check(probe, .local, S, dr.local);
         // the Markov loop: out [N, steps + 1], each stream's last token first
         const ts = steps + 1;
-        var g: MarkovGather = .{ .e = e, .dst = dr.mg };
-        try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run });
+        if (dr.mk1) |mk1| {
+            for (0..steps) |i| {
+                var sc0 = dr.msc;
+                sc0.send = dr.mg;
+                _ = try dr.mk.localBest(t, dr.local, dr.out, ts, N, n, i, sc0);
+                var sc1 = dr.msc;
+                sc1.send = dr.mg + N * 4 * 4;
+                _ = try mk1.localBest(t, dr.local + 4 * dr.mk.n_cols, dr.out, ts, N, n, i, sc1);
+                try dr.mk.pick(t, dr.mg, 2, dr.out, ts, N, i);
+            }
+        } else {
+            var g: MarkovGather = .{ .e = e, .dst = dr.mg };
+            try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run });
+        }
         try Probe.check(probe, .markov, S, dr.out);
         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
         const rank = c.markov_rank;
@@ -562,6 +595,13 @@ pub const Drafter = struct {
     fn mix(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
         const c = e.c;
         if (pending.*) |gp| {
+            if (e.world == 1) {
+                try e.ops.hcPostW1(e.s, gp, h, dr.post, dr.comb, spare.*, R, c.hidden);
+                const out = try tri_hc.hcPre2(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, null, R, c.hidden);
+                pending.* = null;
+                spare.* = h;
+                return out;
+            }
             const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, null, R, c.hidden);
             pending.* = null;
             spare.* = h;
@@ -580,12 +620,28 @@ pub const Drafter = struct {
         const hl = lay.wq_b.n / hd; // the block's heads (TP2's on a 2D node too)
         const rope = e.plain; // a window-only stage (Model._cs: ratio 0)
         const pos = dr.row(1);
+        const split_h = c.quant == .fp8_mxfp4 and hl == 64;
+        const hh: usize = if (split_h) 32 else hl;
+        const q0 = dr.q;
+        const q1 = dr.q + R * hh * hd * 2;
+        const o0 = dr.o;
+        const o1 = dr.o + R * hh * hd * 2;
         // attn_in(comp=False): wq_a and wkv, one group
         try prompt.grouped(e, ch, R, &.{ lay.wq_a, lay.wkv }, &.{ dr.x, dr.x }, &.{ c.hidden, c.hidden }, &.{ dr.qa, dr.ykv }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
         if (c.quant == .fp8_mxfp4) {
             try tri_basic.rmsnorm(t, dr.qa, lay.wq_a.n, lay.q_norm, dr.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
-            var qc = [_]exl3_linear.Call{.{ .layer = lay.wq_b, .x = dr.qr, .ldx = @intCast(lay.wq_a.n), .x_dtype = .bf16, .xh = 0, .y = dr.q, .ldy = @intCast(lay.wq_b.n), .y_dtype = .bf16, .counters = 0, .rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd) } }};
-            try prompt.groupedRotated(e, ch, R, &qc);
+            const q_rope: exl3_linear.RopeOut = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd) };
+            if (split_h) {
+                const wb = Engine.splitLinearHalf(lay.wq_b);
+                var qc = [_]exl3_linear.Call{
+                    .{ .layer = wb[0], .x = dr.qr, .ldx = @intCast(lay.wq_a.n), .x_dtype = .bf16, .xh = 0, .y = q0, .ldy = @intCast(hh * hd), .y_dtype = .bf16, .counters = 0, .rope = q_rope },
+                    .{ .layer = wb[1], .x = dr.qr, .ldx = @intCast(lay.wq_a.n), .x_dtype = .bf16, .xh = 0, .y = q1, .ldy = @intCast(hh * hd), .y_dtype = .bf16, .counters = 0, .rope = q_rope },
+                };
+                try prompt.groupedRotated(e, ch, R, &qc);
+            } else {
+                var qc = [_]exl3_linear.Call{.{ .layer = lay.wq_b, .x = dr.qr, .ldx = @intCast(lay.wq_a.n), .x_dtype = .bf16, .xh = 0, .y = dr.q, .ldy = @intCast(lay.wq_b.n), .y_dtype = .bf16, .counters = 0, .rope = q_rope }};
+                try prompt.groupedRotated(e, ch, R, &qc);
+            }
         } else {
             // q_proj with rope (rot_q): q's RMSNorm writes wq_b's rotated rows; wq_b's epilogue applies q's RoPE
             const rot = [_]tri_norm.Rot{.{ .suh = lay.wq_b.suh, .h = dr.xhq }};
@@ -601,11 +657,11 @@ pub const Drafter = struct {
             try tri_norm.kvNormRope(t, dr.ykv, lay.kv_norm, rope.cos, rope.sin, pos, pool.rings[j], plane_rows, dr.row(5), c.eps, true, rd, dr.kvb, R, hd);
         }
         // each row sees its stream's 128 newest absorbed positions (to q0 - 1) and every block row of its stream
-        try tri_attn.sparseAttn(t, .{
-            .q = dr.q,
-            .out = dr.o,
+        const attn_base: tri_attn.Attn = .{
+            .q = q0,
+            .out = o0,
             .rows = R,
-            .h = hl,
+            .h = hh,
             .hd = hd,
             .sink = lay.sink,
             .wsrc = pool.rings[j],
@@ -622,8 +678,17 @@ pub const Drafter = struct {
             .cbase = dr.row(4),
             .ring_rows = pool.ring,
             .parts = .{ .pm = dr.pm_, .pl = dr.pl_, .po = dr.po_ },
-        });
-        if (c.quant == .fp8_mxfp4) {
+        };
+        try tri_attn.sparseAttn(t, attn_base);
+        if (split_h) {
+            var attn_hi = attn_base;
+            attn_hi.q = q1;
+            attn_hi.out = o1;
+            attn_hi.sink = lay.sink + hh * 4;
+            try tri_attn.sparseAttn(t, attn_hi);
+            try fp8_linear.ropeHeads(e.fp8.?, e.s, o0, rope.cos, rope.sin, pos, rd, true, R, hh, hd);
+            try fp8_linear.ropeHeads(e.fp8.?, e.s, o1, rope.cos, rope.sin, pos, rd, true, R, hh, hd);
+        } else if (c.quant == .fp8_mxfp4) {
             try fp8_linear.ropeHeads(e.fp8.?, e.s, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
         } else {
             try tri_norm.ropeHeads(t, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
@@ -632,17 +697,21 @@ pub const Drafter = struct {
         const uw = lay.groups * lay.wo_a[0].n;
         const gw = hl * hd / lay.groups;
         if (c.quant == .fp8_mxfp4) {
-            var xs: [4]u64 = undefined;
-            var outs: [4]u64 = undefined;
+            var xs: [8]u64 = undefined;
+            var outs: [8]u64 = undefined;
+            var lds: [8]usize = undefined;
+            var oss: [8]usize = undefined;
+            const half_g = lay.groups / 2;
+            const o_ld = hh * hd;
             var col: usize = 0;
             for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-                xs[gi] = dr.o + gi * gw * 2;
+                xs[gi] = if (split_h) (if (gi < half_g) o0 else o1) + (gi % half_g) * gw * 2 else dr.o + gi * gw * 2;
                 outs[gi] = dr.u + col * 2;
+                lds[gi] = o_ld;
+                oss[gi] = uw;
                 col += wo.n;
             }
-            const lds = [_]usize{ hl * hd, hl * hd, hl * hd, hl * hd };
-            const oss = [_]usize{ uw, uw, uw, uw };
-            const dts = [_]exl3_linear.DType{ .bf16, .bf16, .bf16, .bf16 };
+            const dts: [8]exl3_linear.DType = @splat(.bf16);
             try prompt.grouped(e, ch, R, lay.wo_a[0..lay.groups], xs[0..lay.groups], lds[0..lay.groups], outs[0..lay.groups], oss[0..lay.groups], dts[0..lay.groups]);
             try prompt.grouped(e, ch, R, &.{lay.wo_b}, &.{dr.u}, &.{uw}, &.{dr.pa}, &.{lay.wo_b.n}, &.{.f32});
         } else {

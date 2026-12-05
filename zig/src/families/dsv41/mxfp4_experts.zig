@@ -190,7 +190,7 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
     for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members }) |v| a.add(v);
     try cuda.launch.launch(k.group_decode, .{ .grid = .{ .x = 1 }, .block = .{ .x = 512 }, .pdl = true }, s, &a);
 
-    // 2. Routed MXFP4 gate+up+SwiGLU: lean 72-reg BN=32 HALF_M FP32 MMA (12-15% faster than gu_m16 across R=8..80!)
+    // 2. Routed MXFP4 gate+up+SwiGLU: BN=32 FP32 MMA (72-reg gu_m8 for R<=8, single-pass gu_m16 for R>8 Zipfian hot experts)
     a = .{};
     a.add(x);
     i32a(&a, x_stride);
@@ -199,20 +199,18 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
     for ([_]usize{ d, i }) |v| i32a(&a, v);
     a.add(limit);
     for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.xd }) |v| a.add(v);
-    try cuda.launch.launch(k.gu_m8, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+    const gu_fn = if (r <= 8) k.gu_m8 else k.gu_m16;
+    try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
 
-    // 3. Routed MXFP4 down: 42-reg dn_m8 for R < 8 (C1), 4x32=128 cols/CTA dn_m8_n4 for R >= 8 (33% faster than dn_m16, bit-exact!)
+    // 3. Routed MXFP4 down: BN=32 FP32 MMA (42-reg dn_m8 for R<=8, single-pass dn_m16 for R>8 Zipfian hot experts)
     a = .{};
     a.add(sc.xd);
     a.add(mx.w2_codes);
     a.add(mx.w2_scales);
     for ([_]usize{ i, d }) |v| i32a(&a, v);
     for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
-    if (r >= 8 and d % 128 == 0) {
-        try cuda.launch.launch(k.dn_m8_n4, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
-    } else {
-        try cuda.launch.launch(k.dn_m8, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
-    }
+    const dn_fn = if (r <= 8) k.dn_m8 else k.dn_m16;
+    try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
 
     // 4. Shared sequential fallback when no parallel stream is attached (e.g., DSpark draft pass or small prompt chunks)
     if (par_s == null) {

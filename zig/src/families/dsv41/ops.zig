@@ -45,6 +45,7 @@ pub const Ops = struct {
     remap_picks: cuda.Function,
     assemble_rest: cuda.Function,
     keys_rebase: cuda.Function,
+    hc_post_w1: cuda.Function,
 
     /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
     pub fn load(d: *const cuda.Driver, pointwise: []const u8, movement: []const u8, family: []const u8) !Ops {
@@ -80,6 +81,7 @@ pub const Ops = struct {
             .remap_picks = try fm.function("tf_ds_remap_picks_kernel"),
             .assemble_rest = try fm.function("tf_ds_assemble_rest_kernel"),
             .keys_rebase = try fm.function("tf_ds_keys_rebase_kernel"),
+            .hc_post_w1 = try fm.function("tf_dsv41_hc_post_w1"),
         };
     }
 
@@ -359,6 +361,16 @@ pub const Ops = struct {
         a.add(@as(u32, @intFromBool(reset)));
         a.add(cap);
         try go(o.gpu_clock, s, 1, 32, &a);
+    }
+
+    /// Single-rank (WORLD=1) mHC post: g [rows, d] fp32, h [rows, 4, d] bf16 -> out [rows, 4, d] bf16 (may alias h).
+    pub fn hcPostW1(o: *const Ops, s: cuda.Stream, g: u64, h: u64, post: u64, comb: u64, out: u64, rows: usize, d: usize) !void {
+        if (rows == 0 or d == 0) return;
+        if (d % 4 != 0) return error.UnsupportedShape;
+        var a: cuda.Args = .{};
+        for ([_]u64{ g, h, post, comb, out }) |v| a.add(v);
+        a.add(@as(c_int, @intCast(d)));
+        try cuda.launch.launch(o.hc_post_w1, .{ .grid = .{ .x = blocks(d / 4, 128), .y = @intCast(rows) }, .block = .{ .x = 128 } }, s, &a);
     }
 
     /// dst row i = src row idx[i] (int64 indices, rows of `bytes` bytes); an index outside [0, src_rows) sets the

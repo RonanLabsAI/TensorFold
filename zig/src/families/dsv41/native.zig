@@ -53,6 +53,8 @@ const round = @import("round.zig");
 const link = @import("link.zig");
 const rank_cache = @import("rank_cache.zig");
 const vision_mod = @import("vision.zig");
+const weights = @import("weights.zig");
+const Config = @import("config.zig").Config;
 
 pub const model_type = "deepseek_v41";
 pub const formats: []const []const u8 = &.{ "exl3-mul1", "fp8-mxfp4" };
@@ -138,11 +140,21 @@ pub fn weightBytes(io: std.Io, dir: []const u8) u64 {
 
 /// weightBytes for a start with or without drafts: --no-drafts loads none of the drafter's entries, so none count.
 pub fn weightBytesWith(io: std.Io, dir: []const u8, drafts: bool) u64 {
-    _ = dir;
     var d = std.Io.Dir.cwd().openDir(io, getenv("TF_DS_RANK_CACHE") orelse return 0, .{ .iterate = true }) catch return 0;
     defer d.close(io);
     const world = std.fmt.parseInt(u32, getenv("TF_TP_WORLD") orelse "2", 10) catch return 0;
-    return rankBytes(std.heap.page_allocator, io, d, world, drafts);
+    const total = rankBytes(std.heap.page_allocator, io, d, world, drafts);
+    if (world == 1 and total > 0) {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        if (Config.read(arena.allocator(), io, dir)) |cfg| {
+            if (cfg.quant == .fp8_mxfp4) {
+                const host_layers = @min(weights.hostExpertLayers(world, .fp8_mxfp4), cfg.layers);
+                return total -| (@as(u64, host_layers) * weights.mxfp4_layer_bytes_w1);
+            }
+        } else |_| {}
+    }
+    return total;
 }
 
 /// Rank 0's bytes in the rank cache `d` of `world` ranks, less the drafter's entries without drafts; 0 without a file.
@@ -155,9 +167,15 @@ fn rankBytes(gpa: std.mem.Allocator, io: std.Io, d: std.Io.Dir, world: u32, draf
 /// positions (else `o.context`), a stream at most `o.context`. Needs `ctx` current.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
     const world = std.fmt.parseInt(u32, getenv("TF_TP_WORLD") orelse "2", 10) catch return error.BadWorld;
-    if (world != 2 and world != 4) return error.NotPortedYet; // TP2, or the four-node 2D split
-    const master = link.parseIp(getenv("TF_TP_MASTER") orelse return error.NoMaster) catch return error.BadMaster;
-    const port = std.fmt.parseInt(u16, getenv("TF_TP_PORT") orelse "29620", 10) catch return error.BadPort;
+    if (world != 1 and world != 2 and world != 4) return error.NotPortedYet; // TP1, TP2, or the four-node 2D split
+    const master = if (world == 1)
+        (if (nonEmpty(getenv("TF_TP_MASTER"))) |v| link.parseIp(v) catch return error.BadMaster else [4]u8{ 127, 0, 0, 1 })
+    else
+        link.parseIp(getenv("TF_TP_MASTER") orelse return error.NoMaster) catch return error.BadMaster;
+    const port = if (world == 1)
+        (if (nonEmpty(getenv("TF_TP_PORT"))) |v| std.fmt.parseInt(u16, v, 10) catch return error.BadPort else @as(u16, 0))
+    else
+        std.fmt.parseInt(u16, getenv("TF_TP_PORT") orelse "29620", 10) catch return error.BadPort;
     const arena_gib = if (getenv("TF_DS_ARENA_GIB")) |t| std.fmt.parseInt(usize, t, 10) catch return error.BadArena else 0;
     const window = if (getenv("TF_DS_WINDOW")) |t| std.fmt.parseInt(usize, t, 10) catch return error.BadWindow else o.context;
     if (window < o.context) return error.BadWindow;
@@ -230,7 +248,7 @@ fn deinitFn(ptr: *anyopaque) void {
 /// A request or a start this engine refuses, in words; null: none of its own.
 pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.NotPortedYet => "the native DeepSeek-V4.1 engine runs tensor parallel over two GPUs or the four nodes of the 2D split: set TF_TP_WORLD=2 or 4",
+        error.NotPortedYet => "the native DeepSeek-V4.1 engine runs on one GPU (TP1), two GPUs (TP2), or four nodes (2D split): set TF_TP_WORLD=1, 2 or 4",
         error.NoMaster, error.BadMaster => "set TF_TP_MASTER to rank 0's fabric address (rank 1: tf-dsv41-lanes MODEL CACHE 1 2 MASTER PORT KIT; ranks 1-3 of four: ... G 4 ...)",
         error.NoRdmaKernels => "TF_RDMA_DEVICES at world 4 needs TF_DS_RDMA_KERNELS (rdma_gather.cu's fatbin) in a build without the kernel images",
         error.NoRankCache => "set TF_DS_RANK_CACHE to the lane's per-rank weight files",

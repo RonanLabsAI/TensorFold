@@ -176,11 +176,27 @@ pub const Engine = struct {
     ring: ?*rdma.Ring = null, // TP2: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
     par: ?*const exl3_experts2d.ParKernels = null, // the parity split's gate / up in one launch (null: the served two)
 
-    /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank: the RDMA ring when the engine has
-    /// one and the slice fits a slot (whole float4s), else NCCL. The same bytes either way.
+    /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank: at world == 1 a local D2D copy
+    /// (skipped when dst == src), else the RDMA ring when the engine has one and the slice fits a slot, else NCCL.
     pub fn gatherF32(e: *const Engine, src: u64, dst: u64, count: usize) !void {
+        if (e.world == 1) {
+            if (dst != src and count > 0) try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(dst, src, count * 4, e.s.handle), "cuMemcpyDtoDAsync");
+            return;
+        }
         if (e.ring) |r| if (count % 4 == 0 and count * 4 <= r.s.max_bytes) return r.gather(e.s, src, @intCast(count / 4), dst);
         return e.comm.allGather(src, dst, count, .f32, e.s);
+    }
+
+    /// Split a row-major FP8/BF16 linear (e.g. wq_b [32768, 1280] at world == 1) into two contiguous N/2 halves.
+    pub fn splitLinearHalf(l: weights.Linear) [2]weights.Linear {
+        const hn = l.n / 2;
+        const w_stride: u64 = @as(u64, hn) * l.k * (if (l.suh != 0) @as(u64, 1) else 2);
+        const s_stride: u64 = if (l.suh != 0) @as(u64, hn / 32) * (l.k / 32) else 0;
+        const b_stride: u64 = @as(u64, hn) * l.k * 2;
+        return .{
+            .{ .words = l.words, .suh = l.suh, .svh = 0, .bf16 = l.bf16, .k = l.k, .n = hn, .k2 = 0, .is_fp8 = l.is_fp8 },
+            .{ .words = l.words + w_stride, .suh = if (l.suh != 0) l.suh + s_stride else 0, .svh = 0, .bf16 = if (l.bf16 != 0) l.bf16 + b_stride else 0, .k = l.k, .n = hn, .k2 = 0, .is_fp8 = l.is_fp8 },
+        };
     }
 
     pub fn heads(e: *const Engine) usize {
@@ -307,7 +323,7 @@ pub const Chunk = struct {
     // the grouped EXL3 linears of decode-sized rows (1..128): rotated rows, split-K partials, each layer's counters
     gxh: u64 = 0, // fp16 [128, the largest group's sum of K]
     gz: u64 = 0, // fp32 [the largest group's split-K partials at 128 rows]
-    counters: [640]Counter = undefined,
+    counters: [1024]Counter = undefined,
     n_counters: usize = 0,
     ktop: u64 = 0, // int64 [cap, index_topk]: torch's top-k values for _topk_finish
     // the DSpark taps and the head
@@ -485,17 +501,17 @@ pub const Chunk = struct {
         var max_xk: usize = 0;
         var max_kn: usize = 0;
         for (e.w.layers) |lay| {
-            var ls: [16]?weights.Linear = @splat(null);
+            var ls: [20]?weights.Linear = @splat(null);
             ls[0] = lay.wq_a;
             ls[1] = lay.wkv;
             ls[2] = lay.wq_b;
             ls[3] = lay.wo_b;
             for (lay.wo_a[0..lay.groups], 0..) |wo, g| ls[4 + g] = wo;
-            ls[8] = lay.comp_wkv;
-            ls[9] = lay.comp_wgate;
-            ls[10] = lay.idx_wq_b;
-            ls[11] = lay.idx_wk;
-            ls[12] = lay.engram_wkv;
+            ls[12] = lay.comp_wkv;
+            ls[13] = lay.comp_wgate;
+            ls[14] = lay.idx_wq_b;
+            ls[15] = lay.idx_wk;
+            ls[16] = lay.engram_wkv;
             for (ls) |ol| {
                 const l = ol orelse continue;
                 max_xk = @max(max_xk, l.k);
@@ -575,17 +591,28 @@ fn layerLinears(e: *const Engine, ch: *Chunk, a: *Arena, lay: weights.Layer, max
     for (lay.wo_a[0..lay.groups]) |wo| wo_k += wo.k;
     max_gk.* = @max(max_gk.*, wo_k);
     max_gz.* = @max(max_gz.*, @max(exl3_linear.zFloats(lay.wo_a[0..lay.groups], 128), fp8_linear.zFloats(lay.wo_a[0..lay.groups], 128)));
-    var ls: [16]?weights.Linear = @splat(null);
+    var ls: [20]?weights.Linear = @splat(null);
     ls[0] = lay.wq_a;
     ls[1] = lay.wkv;
     ls[2] = lay.wq_b;
     ls[3] = lay.wo_b;
     for (lay.wo_a[0..lay.groups], 0..) |wo, g| ls[4 + g] = wo;
-    ls[8] = lay.comp_wkv;
-    ls[9] = lay.comp_wgate;
-    ls[10] = lay.idx_wq_b;
-    ls[11] = lay.idx_wk;
-    ls[12] = lay.engram_wkv;
+    ls[12] = lay.comp_wkv;
+    ls[13] = lay.comp_wgate;
+    ls[14] = lay.idx_wq_b;
+    ls[15] = lay.idx_wk;
+    ls[16] = lay.engram_wkv;
+    if (lay.wq_b.is_fp8 and lay.wq_b.n == 64 * e.c.head_dim) {
+        const wb = Engine.splitLinearHalf(lay.wq_b);
+        ls[17] = wb[1];
+        if (lay.idx_wq_b) |iq| {
+            const qg = [_]weights.Linear{ wb[0], wb[1], iq };
+            max_gz.* = @max(max_gz.*, fp8_linear.zFloats(&qg, 128));
+        } else {
+            const qg = [_]weights.Linear{ wb[0], wb[1] };
+            max_gz.* = @max(max_gz.*, fp8_linear.zFloats(&qg, 128));
+        }
+    }
     for (ls) |ol| {
         const l = ol orelse continue;
         try addLinear(e, ch, a, l, max_gk, max_gz);
@@ -714,11 +741,10 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
                             ls.len,
                         );
                     }
+                } else {
+                    const l = ls[0];
+                    return e.blas.linearBf16Strided(xs[0], ldxs[0], fp8_linear.bf16Ptr(l), outs[0], ldos[0], types[0] == .f32, m, l.k, l.n);
                 }
-                for (ls, 0..) |l, i| {
-                    try e.blas.linearBf16Strided(xs[i], ldxs[i], fp8_linear.bf16Ptr(l), outs[i], ldos[i], types[i] == .f32, m, l.k, l.n);
-                }
-                return;
             }
         }
         // Wide BF16 head at M > 16 runs fastest directly through cuBLAS BF16 Tensor Core GEMM
@@ -902,9 +928,16 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     if (ch.pending) {
-        const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, .{ .gathered = ch.gm, .world = e.world, .h_out = ch.h_alt }, ch.n, c.hidden);
-        swapStreams(ch, src);
-        ch.pending = false;
+        if (e.world == 1) {
+            try e.ops.hcPostW1(e.s, ch.gm, ch.h, ch.post, ch.comb, ch.h_alt, ch.n, c.hidden);
+            swapStreams(ch, ch.h_alt);
+            ch.pending = false;
+            try tri_basic.hcPre(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, ch.n, c.hidden);
+        } else {
+            const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, .{ .gathered = ch.gm, .world = e.world, .h_out = ch.h_alt }, ch.n, c.hidden);
+            swapStreams(ch, src);
+            ch.pending = false;
+        }
     } else {
         try tri_basic.hcPre(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, ch.n, c.hidden);
     }
@@ -992,9 +1025,27 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     } else {
         try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
     }
+    const split_h = hl == 64 and lay.wq_b.is_fp8;
+    const hh: usize = if (split_h) 32 else hl;
+    const q0 = ch.q;
+    const q1 = ch.q + n * hh * hd * 2;
+    const o0 = ch.o;
+    const o1 = ch.o + n * hh * hd * 2;
     try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
-    try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
-    try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
+    if (split_h) {
+        const wb = Engine.splitLinearHalf(lay.wq_b);
+        try mm(e, ch, wb[0], ch.qr, lay.wq_a.n, q0, .bf16, hh * hd);
+        try mm(e, ch, wb[1], ch.qr, lay.wq_a.n, q1, .bf16, hh * hd);
+        try fp8_linear.ropeHeads(e.fp8.?, e.s, q0, rope.cos, rope.sin, ch.pos, rd, false, n, hh, hd);
+        try fp8_linear.ropeHeads(e.fp8.?, e.s, q1, rope.cos, rope.sin, ch.pos, rd, false, n, hh, hd);
+    } else {
+        try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
+        if (c.quant == .fp8_mxfp4) {
+            try fp8_linear.ropeHeads(e.fp8.?, e.s, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
+        } else {
+            try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
+        }
+    }
     // the window keys: the ring's last window - 1 positions before start, then this chunk's rows
     const lo = @max(floor, start -| (c.window - 1));
     const wsrc_rows = if (ring_mode) ring_rows else start - lo + n;
@@ -1043,11 +1094,11 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
             padded = true;
         }
     }
-    try tri_attn.sparseAttn(e.t, .{
-        .q = ch.q,
-        .out = ch.o,
+    const attn_base: tri_attn.Attn = .{
+        .q = q0,
+        .out = o0,
         .rows = n,
-        .h = hl,
+        .h = hh,
         .hd = hd,
         .sink = lay.sink,
         .wsrc = if (ring_mode) ring else ch.wsrc,
@@ -1062,8 +1113,21 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         .scale = scale(hd),
         .window = c.window,
         .one_split = one_split,
-    });
-    try tri_norm.ropeHeads(e.t, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
+    };
+    try tri_attn.sparseAttn(e.t, attn_base);
+    if (split_h) {
+        var attn_hi = attn_base;
+        attn_hi.q = q1;
+        attn_hi.out = o1;
+        attn_hi.sink = lay.sink + hh * 4;
+        try tri_attn.sparseAttn(e.t, attn_hi);
+        try fp8_linear.ropeHeads(e.fp8.?, e.s, o0, rope.cos, rope.sin, ch.pos, rd, true, n, hh, hd);
+        try fp8_linear.ropeHeads(e.fp8.?, e.s, o1, rope.cos, rope.sin, ch.pos, rd, true, n, hh, hd);
+    } else if (c.quant == .fp8_mxfp4) {
+        try fp8_linear.ropeHeads(e.fp8.?, e.s, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
+    } else {
+        try tri_norm.ropeHeads(e.t, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
+    }
     // ring[pos[-keep:] % R] = kv[-keep:] (ring mode wrote them before the attention)
     const keep: usize = if (ring_mode) 0 else @min(n, ring_rows);
     if (keep > 0) {
@@ -1076,24 +1140,29 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const groups = lay.groups;
     const gk = hl * hd / groups;
     const uw = groups * lay.wo_a[0].n;
+    const half_g = groups / 2;
+    const o_ld = hh * hd;
     var col: usize = 0;
     if (n > 128) {
         for (lay.wo_a[0..groups], 0..) |wo, g| {
-            try mm(e, ch, wo, ch.o + g * gk * 2, hl * hd, ch.u + col * 2, .bf16, uw);
+            const src = if (split_h) (if (g < half_g) o0 else o1) + (g % half_g) * gk * 2 else ch.o + g * gk * 2;
+            try mm(e, ch, wo, src, o_ld, ch.u + col * 2, .bf16, uw);
             col += wo.n;
         }
     } else {
         // one group: the column blocks of o read in place, written into u's column blocks
-        var xs: [4]u64 = undefined;
-        var outs: [4]u64 = undefined;
+        var xs: [8]u64 = undefined;
+        var outs: [8]u64 = undefined;
+        var lds: [8]usize = undefined;
+        var oss: [8]usize = undefined;
         for (lay.wo_a[0..groups], 0..) |wo, g| {
-            xs[g] = ch.o + g * gk * 2;
+            xs[g] = if (split_h) (if (g < half_g) o0 else o1) + (g % half_g) * gk * 2 else ch.o + g * gk * 2;
             outs[g] = ch.u + col * 2;
+            lds[g] = o_ld;
+            oss[g] = uw;
             col += wo.n;
         }
-        const lds = [_]usize{ hl * hd, hl * hd, hl * hd, hl * hd };
-        const oss = [_]usize{ uw, uw, uw, uw };
-        const dts = [_]exl3_linear.DType{ .bf16, .bf16, .bf16, .bf16 };
+        const dts: [8]exl3_linear.DType = @splat(.bf16);
         try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
     }
     if (e.two) |t| return t.woB(e, ch, lay); // 2D: the column partner's groups first, then this pair's columns
@@ -1285,6 +1354,7 @@ pub fn scale(hd: usize) f32 {
 /// Comm.gather: [world, n, D] fp32 of every rank's partial, in rank order.
 pub fn gather(e: *const Engine, ch: *const Chunk, src: u64, dst: u64) !void {
     if (e.two) |t| return t.quarters(e, src, dst, ch.n, t.ow, 4); // 2D: the same [2, n, D] from the four quarters
+    if (e.world == 1) return e.gatherF32(src, dst, ch.n * e.c.hidden);
     try e.comm.allGather(src, dst, ch.n * e.c.hidden, .f32, e.s);
 }
 
@@ -1293,6 +1363,12 @@ pub fn gather(e: *const Engine, ch: *const Chunk, src: u64, dst: u64) !void {
 pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
+    if (e.world == 1) {
+        try e.ops.hcPostW1(e.s, ch.ga, ch.h, ch.post, ch.comb, ch.h_alt, ch.n, c.hidden);
+        swapStreams(ch, ch.h_alt);
+        try tri_basic.hcPre(e.t, ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_f, ch.post, ch.comb, ch.part, ch.n, c.hidden);
+        return;
+    }
     const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_f, ch.post, ch.comb, ch.part, .{ .gathered = ch.ga, .world = e.world, .h_out = ch.h_alt }, ch.n, c.hidden);
     swapStreams(ch, src);
 }
@@ -1495,7 +1571,11 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
     const c = e.c;
     const n = ch.n;
     if (ch.pending) {
-        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, c.hidden);
+        if (e.world == 1) {
+            try e.ops.hcPostW1(e.s, ch.gm, ch.h, ch.post, ch.comb, ch.h, n, c.hidden);
+        } else {
+            try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, c.hidden);
+        }
         ch.pending = false;
     }
     const li32: u16 = @intCast(li);
@@ -1535,6 +1615,9 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
     if (psum) {
         try e.two.?.engramSum(e, ch.ek, ch.ekg, ch.kv, n);
         if (prof) eh.p_x += lap(e, eh, &tq);
+    } else if (e.world == 1) {
+        if (prof) eh.p_x += lap(e, eh, &tq);
+        try e.ops.toBf16(e.s, ch.ek, ch.kv, n * en);
     } else {
         if (e.two) |two| try two.quarters(e, ch.ek, ch.ekg, n, two.ew, 4) else try e.comm.allGather(ch.ek, ch.ekg, n * ew.n, .f32, e.s);
         if (prof) eh.p_x += lap(e, eh, &tq);
@@ -1572,7 +1655,7 @@ fn lap(e: *const Engine, eh: *const EngramHost, t: *u64) u64 {
 /// ring is full), then waited for in order.
 fn aioGather(aio: *engram_aio.Aio, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: []u8) !void {
     const per = @max(aio.slots / 4, 1);
-    var batch: [64]u64 = undefined;
+    var batch: [256]u64 = undefined;
     var nb: usize = 0;
     var at: usize = 0;
     errdefer for (batch[0..nb]) |id| aio.wait(id) catch {};
@@ -1627,7 +1710,11 @@ pub fn replayCut(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
 pub fn tap(e: *const Engine, ch: *Chunk, j: usize) !void {
     const c = e.c;
     if (ch.pending) {
-        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
+        if (e.world == 1) {
+            try e.ops.hcPostW1(e.s, ch.gm, ch.h, ch.post, ch.comb, ch.h, ch.n, c.hidden);
+        } else {
+            try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
+        }
         ch.pending = false;
     }
     try e.exact.hcMean4(e.s, ch.h, ch.taps + j * ch.cap * c.hidden * 2, c.hidden, ch.n, c.hidden);
@@ -1645,7 +1732,11 @@ pub fn head(e: *const Engine, ch: *Chunk) !void {
     const c = e.c;
     const n = ch.n;
     if (ch.pending) {
-        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, c.hidden);
+        if (e.world == 1) {
+            try e.ops.hcPostW1(e.s, ch.gm, ch.h, ch.post, ch.comb, ch.h, n, c.hidden);
+        } else {
+            try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, c.hidden);
+        }
         ch.pending = false;
     }
     const last_h = ch.h + (n - 1) * c.hc * c.hidden * 2;
@@ -1654,6 +1745,7 @@ pub fn head(e: *const Engine, ch: *Chunk) !void {
     const hl = e.w.head;
     try mmRows(e, ch, 1, hl, ch.head_x, c.hidden, ch.head_l, .fp32, hl.n);
     if (e.two) |t| return t.quarters(e, ch.head_l, ch.head_g, 1, t.hw, 4); // 2D: the vocabulary quarters, TP2's layout
+    if (e.world == 1) return e.gatherF32(ch.head_l, ch.head_g, hl.n);
     try e.comm.allGather(ch.head_l, ch.head_g, hl.n, .f32, e.s);
 }
 
@@ -1666,6 +1758,17 @@ pub fn endLayer(ch: *Chunk) void {
 
 test "hd ** -0.5 as the served build passes it" {
     try std.testing.expectEqual(@as(u32, 0x3d3504f3), @as(u32, @bitCast(scale(512))));
+}
+
+test "splitLinearHalf divides row-major FP8 wq_b [32768, 1280] into two contiguous halves" {
+    const l: weights.Linear = .{ .words = 0x1000_0000, .suh = 0x2000_0000, .svh = 0, .k = 1280, .n = 32768, .k2 = 0, .is_fp8 = true };
+    const h = Engine.splitLinearHalf(l);
+    try std.testing.expectEqual(@as(u32, 16384), h[0].n);
+    try std.testing.expectEqual(@as(u32, 16384), h[1].n);
+    try std.testing.expectEqual(l.words, h[0].words);
+    try std.testing.expectEqual(l.words + 16384 * 1280, h[1].words);
+    try std.testing.expectEqual(l.suh, h[0].suh);
+    try std.testing.expectEqual(l.suh + (16384 / 32) * (1280 / 32), h[1].suh);
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).

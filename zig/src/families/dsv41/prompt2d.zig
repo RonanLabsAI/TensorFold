@@ -74,6 +74,7 @@ pub const Fan = struct {
     /// words on stderr, before NCCL starts (a follower of fewer streams than rank 0 serves otherwise refuses the first
     /// step of a stream past its own and rank 0 waits for it in an exchange for good).
     pub fn commChecked(f: *const Fan, rank: u32, world: u32, mine: ?Settings) !Comm {
+        if (world == 1) return Comm.local();
         var lib = try nccl.Library.open();
         errdefer lib.close();
         var id: nccl.UniqueId = undefined;
