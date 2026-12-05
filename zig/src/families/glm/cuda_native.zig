@@ -356,7 +356,7 @@ fn finishRank(a: OpenArgs) !Loaded {
     const shared = try @import("sys").environment.value(bool, "TF_GLM_SHARED", ranks.environment("TF_GLM_SHARED"), true);
     own.link.lead(cuda.tp_watch.open(), p.world); // the other ranks begin asleep (follow): the first step wakes them
     if (own.e.local.len > 0 and o.mtp_confidence != null) return error.SharesOneRankEach; // chances need every share's
-    own.lanes = .{ .x = .{ .e = own.e, .link = &own.link }, .whole = !steps, .alone = !shared or own.e.local.len > 0, .mtp_confidence = o.mtp_confidence };
+    own.lanes = .{ .x = .{ .e = own.e, .link = &own.link }, .whole = !steps, .alone = !shared or own.e.local.len > 0 or own.e.tail != null, .mtp_confidence = o.mtp_confidence };
     const extra: u64 = (if (o.drafter != null) dflash.ring_bytes else 0) + if (own.e.images) |v| v.streamBytes() else @as(usize, 0);
     own.layout = if (set.pages) try pages_mod.layout(gpa, own.e, extra) else null;
     if (own.share > 0) if (own.layout) |*l| { // TF_KV_SHARE: the plan counts each kept state's slot
@@ -525,6 +525,11 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.BadExpertHostLayers => "TF_GLM_EXPERT_HOST_LAYERS exceeds the checkpoint's loaded MoE layers",
         error.BadExpertProfile => "TF_GLM_EXPERT_PROFILE is unreadable or does not match this checkpoint's layers and experts (expected TFEXP001)",
         error.InsufficientHostMemory => "TF_GLM_EXPERT_HOST_LAYERS needs more free host RAM (MemAvailable) than this machine has available",
+        error.BadTailConfig => "TF_GLM_TAIL_DEVICE and TF_GLM_TAIL_FROM must be set together (or both unset)",
+        error.BadTailDevice => "TF_GLM_TAIL_DEVICE names a CUDA device ordinal that does not exist on this machine",
+        error.TailSameDevice => "TF_GLM_TAIL_DEVICE cannot be the same GPU as the primary --device",
+        error.BadTailLayer => "TF_GLM_TAIL_FROM must name a loaded MoE layer that computes its own sparse indexer (on full GLM-5.3: 6, 10, ..., 58, 62, 66, 70, 74)",
+        error.TailIncompatible => "TF_GLM_TAIL_DEVICE requires full GLM-5.3 (glm_moe_dsa) at --tp 1 without Grace expert spillover, KV pages, drafter, vision, or packed linears",
         else => null,
     };
 }

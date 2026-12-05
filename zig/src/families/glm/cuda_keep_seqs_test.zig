@@ -82,6 +82,7 @@ const Fake = struct {
         f.e.pages = null;
         f.e.images = null;
         f.e.drafter = null;
+        f.e.tail = null;
         f.e.settings = .{ .kv8 = kv8 };
         f.e.w = undefined;
         f.e.w.config = .{};

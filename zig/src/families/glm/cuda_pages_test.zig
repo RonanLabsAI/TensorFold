@@ -90,6 +90,7 @@ const Fake = struct {
         f.e.local = &.{};
         f.e.pages = null;
         f.e.images = null;
+        f.e.tail = null;
         f.e.settings = .{};
         f.e.w = undefined;
         f.e.w.config = .{};

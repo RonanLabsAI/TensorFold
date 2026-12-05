@@ -20,6 +20,20 @@ pub const Shape = struct {
         return s;
     }
 
+    /// Shape from actual loaded layers (supports non-zero starting layer index for pipeline tail slices).
+    pub fn ofLayers(c: anytype, loaded_layers: anytype, with_mtp: bool) Shape {
+        var nd: usize = 0;
+        var s: Shape = .{ .caches = 0, .row = c.latentRow(), .i_dim = c.i_dim, .pool = c.kpool, .keys = @import("cuda_state.zig").index_ring };
+        for (loaded_layers) |l| {
+            if (l.mixer == .mla) {
+                if (c.dsa and c.shared.isSet(l.index)) s.shared.set(nd);
+                nd += 1;
+            }
+        }
+        s.caches = nd + @intFromBool(with_mtp);
+        return s;
+    }
+
     /// Cache `j` keeps index keys: its ring rows and pooled keys (the MTP layer's always does).
     pub fn pooled(s: Shape, j: usize) bool {
         return !s.shared.isSet(j);

@@ -27,6 +27,8 @@ pub const Settings = struct {
     heat: ?heat.Bands = null, // TF_HEAT_HIGH and TF_HEAT_LOW (upstream's names): a prompt chunk waits on every rank's hottest zone
     layers: u32 = 0, // TF_GLM_LAYERS: the first this many layers only, a thin model for one-GPU checks (0: all)
     expert_host_layers: u32 = 0, // TF_GLM_EXPERT_HOST_LAYERS: tail MoE layers whose EXL3 trellises spill to mapped host memory (0: none)
+    tail_device: ?u32 = null, // TF_GLM_TAIL_DEVICE: secondary CUDA device ordinal for 2-stage layer pipeline
+    tail_from: ?u32 = null, // TF_GLM_TAIL_FROM: first backbone layer index placed on the tail GPU
     dense_bits: u8 = 16, // TF_GLM_DENSE_BITS: the dense linears packed at load to 4, 6 or 8 bits (16: bf16)
     head_bits: u8 = 16, // TF_GLM_HEAD_BITS: the head, likewise
     roce_multi: bool = false, // TF_GLM_ROCE_MULTI: 1 (three ranks or more: small all-gathers on fabric/tp's multirank RoCE beside NCCL) or 0
@@ -152,6 +154,14 @@ pub const Settings = struct {
         }
         s.expert_host_layers = @import("sys").environment.value(u32, "TF_GLM_EXPERT_HOST_LAYERS", get("TF_GLM_EXPERT_HOST_LAYERS"), 0) catch {
             problem.* = "TF_GLM_EXPERT_HOST_LAYERS: a whole layer count from 0";
+            return error.BadSetting;
+        };
+        s.tail_device = @import("sys").environment.value(?u32, "TF_GLM_TAIL_DEVICE", get("TF_GLM_TAIL_DEVICE"), null) catch {
+            problem.* = "TF_GLM_TAIL_DEVICE: a CUDA device ordinal from 0";
+            return error.BadSetting;
+        };
+        s.tail_from = @import("sys").environment.value(?u32, "TF_GLM_TAIL_FROM", get("TF_GLM_TAIL_FROM"), null) catch {
+            problem.* = "TF_GLM_TAIL_FROM: a backbone layer index from 0";
             return error.BadSetting;
         };
         inline for (.{ .{ "TF_GLM_DENSE_BITS", "dense_bits" }, .{ "TF_GLM_HEAD_BITS", "head_bits" } }) |e| if (get(e[0])) |v| {

@@ -457,6 +457,7 @@ fn checkInterruptedPrefix(planned: []const u32) !void {
     c.e.l2pf = null;
     c.e.images = null;
     c.e.pair = null;
+    c.e.tail = null;
     c.e.local = &.{};
     c.e.cap_rows = 0;
     c.e.shared_buf = .{ .d = &d, .ptr = @intFromPtr(&word), .len = @sizeOf(f64), .borrowed = true };

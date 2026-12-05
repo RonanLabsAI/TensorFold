@@ -11,7 +11,7 @@ const shared_rows = engine.shared_rows;
 /// Several streams' windows in one forward: shared row ops, per-part attention and KDA.
 pub fn verifyShared(e: *Engine, parts: []const Part) !void {
     const b = if (e.bs) |*x| x else return error.NoSharedWindows;
-    if (e.local.len > 0) return error.SharesOneRankEach;
+    if (e.local.len > 0 or e.tail != null) return error.SharesOneRankEach;
     if (parts.len == 0 or parts.len > max_shared) return error.WindowTooWide;
     var segs: [max_shared]fw.Seg = undefined;
     var slots: [max_shared]u32 = undefined;

@@ -326,6 +326,8 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_GLM_EXPERT_HOST_LAYERS", .scope = .glm, .kind = .u32, .forms = "a whole layer count from 0 to 4294967295 (tail MoE layers whose EXL3 routed expert trellises spill to mapped host memory; default 0)" },
     .{ .name = "TF_GLM_EXPERT_PROFILE", .scope = .glm, .kind = .path, .forms = "a path without control characters to a TFEXP001 expert routing profile for hot/cold Grace spillover (unset spills whole tail layers)" },
     .{ .name = "TF_GLM_EXPERT_RECORD", .scope = .glm, .kind = .path, .forms = "a path without control characters to write a TFEXP001 expert routing profile from live router picks (unset disables recording)" },
+    .{ .name = "TF_GLM_TAIL_DEVICE", .scope = .glm, .kind = .u32, .forms = "a CUDA device ordinal from 0 for the secondary pipeline GPU (must pair with TF_GLM_TAIL_FROM; unset disables pipeline)" },
+    .{ .name = "TF_GLM_TAIL_FROM", .scope = .glm, .kind = .u32, .forms = "the first backbone layer index placed on TF_GLM_TAIL_DEVICE (must compute its own sparse indexer, e.g. 58 or 62; unset disables pipeline)" },
     .{ .name = "FZ_BATCH_MTP_CHAIN", .scope = .flashnext, .kind = .flag, .blank_default = false, .forms = "0 or 1 (1 chains a batch's MTP drafts; default 0)" },
     .{ .name = "FZ_BATCH_MTP_SERIAL", .scope = .flashnext, .kind = .flag, .blank_default = false, .forms = "0 or 1 (1 gives each stream its own draft buffers; default 0)" },
     .{ .name = "FZ_VERIFY_OVERLAP", .scope = .flashnext, .kind = .flag, .blank_default = false, .forms = "0 or 1 (0 verifies on a serial encoder; default 1)" },

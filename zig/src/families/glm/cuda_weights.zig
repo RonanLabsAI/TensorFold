@@ -502,10 +502,13 @@ fn recipeTable(r: *const core.modelopt.Recipes) ?*const core.modelopt.Recipes {
 
 const default_host_experts: @import("cuda_host_experts.zig").Plan = .{};
 
-/// weights.load without the MTP head: embedding, layers, final norm, the rank's head rows (bf16, MXFP8); `pack_dense`.
-pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, with_mtp: bool, host_experts: *const @import("cuda_host_experts.zig").Plan) !Weights {
+pub const Parts = enum { full, tail };
+
+/// weights.load: full rank weights (.full) or tail layer slice (.tail, skipping embed, norm, head, and MTP).
+pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, with_mtp: bool, host_experts: *const @import("cuda_host_experts.zig").Plan, parts: Parts) !Weights {
     if (@import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) {
         if (host_experts.active()) return error.ExpertHostNeedsExl3;
+        if (parts == .tail) return error.BadTailConfig;
         return @import("cuda_tfq3.zig").loadWeights(gpa, io, d, stream, tools, dir, c, share, layers, with_mtp);
     }
     var w: Weights = .{ .gpa = gpa, .config = c, .share = share };
@@ -524,14 +527,16 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
     if (recipes) |*r| L.recipes = recipeTable(r);
     w.layers = try gpa.alloc(Layer, layers.len);
     try @import("cuda_load_ahead.zig").layers(&L, prefix, layers, w.layers);
-    const embedding = try L.get("embed_tokens.weight", .{});
-    try validateEmbedding(embedding, L.w.config);
-    try L.whole(embedding, .bf16);
-    w.embed = try L.put("embed", .{});
-    w.norm = try L.norm("norm.weight", .{}, "norm");
-    const vocab: formats.Part = .{ .rel = "lm_head", .rows = .{ share.vocab.lo, share.vocab.hi } };
-    w.head = try formats.cut(&L, &head_ck, &.{"lm_head"}, &.{vocab}, &.{ .bf16, .mxfp8 }, "head", .{});
-    if (with_mtp and c.mtp > 0) w.mtp = try @import("cuda_mtp_load.zig").load(&L, &head_ck);
+    if (parts == .full) {
+        const embedding = try L.get("embed_tokens.weight", .{});
+        try validateEmbedding(embedding, L.w.config);
+        try L.whole(embedding, .bf16);
+        w.embed = try L.put("embed", .{});
+        w.norm = try L.norm("norm.weight", .{}, "norm");
+        const vocab: formats.Part = .{ .rel = "lm_head", .rows = .{ share.vocab.lo, share.vocab.hi } };
+        w.head = try formats.cut(&L, &head_ck, &.{"lm_head"}, &.{vocab}, &.{ .bf16, .mxfp8 }, "head", .{});
+        if (with_mtp and c.mtp > 0) w.mtp = try @import("cuda_mtp_load.zig").load(&L, &head_ck);
+    }
     return w;
 }
 

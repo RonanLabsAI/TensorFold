@@ -9,6 +9,7 @@ const Error = @import("driver.zig").Error;
 pub const Usage = struct { device: u64, host: u64, peak: u64, host_peak: u64 = 0, allocs: u64 = 0 };
 
 var device_bytes: std.atomic.Value(u64) = .init(0);
+var secondary_device_bytes: std.atomic.Value(u64) = .init(0);
 var host_bytes: std.atomic.Value(u64) = .init(0);
 var host_peak_bytes: std.atomic.Value(u64) = .init(0);
 var peak_bytes: std.atomic.Value(u64) = .init(0);
@@ -16,6 +17,20 @@ var driver_allocs: std.atomic.Value(u64) = .init(0); // live DeviceBuffers from 
 var counts_mutex: std.atomic.Mutex = .unlocked;
 var allocation_limit: ?u64 = null;
 var reserved_bytes: u64 = 0;
+threadlocal var active_device_slot: u8 = 0;
+
+/// Selects which device accounting slot this thread's DeviceBuffer allocations charge (0 = primary, 1+ = secondary).
+/// Returns the previous slot so callers can restore it with `defer`.
+pub fn setDeviceSlot(slot: u8) u8 {
+    const prev = active_device_slot;
+    active_device_slot = slot;
+    return prev;
+}
+
+/// Live DeviceBuffer bytes allocated on secondary devices (slot != 0).
+pub fn secondaryDeviceBytes() u64 {
+    return secondary_device_bytes.load(.monotonic);
+}
 
 /// Caps DeviceBuffer plus pinned HostBuffer bytes (driver-private ones excluded); returns the previous limit.
 pub fn setAllocationLimit(limit: ?u64) Error!?u64 {
@@ -131,16 +146,18 @@ pub const DeviceBuffer = struct {
     len: usize,
     owner: ?Hook = null, // captured at allocation; changing the installed hook cannot transfer ownership
     borrowed: bool = false, // a span of memory another value owns (a carveout's): free leaves it alone
+    slot: u8 = 0, // device accounting slot captured at allocation (0 = primary, 1+ = secondary)
 
     /// `len` bytes, 256-byte aligned (512 from an installed arena); zero bytes allocate nothing and hold address 0.
     pub fn alloc(d: *const Driver, len: usize) Error!DeviceBuffer {
-        return allocVia(d, len, alloc_hook);
+        return allocVia(d, len, if (active_device_slot == 0) alloc_hook else null);
     }
 
     /// As alloc, through `hook` instead of the installed one (an owner's own sub-allocator; null: cuMemAlloc).
     pub fn allocVia(d: *const Driver, len: usize, hook: ?Hook) Error!DeviceBuffer {
-        try reserveAllocation(len);
-        errdefer finishAllocation(null, len);
+        const slot = active_device_slot;
+        if (slot == 0) try reserveAllocation(len);
+        errdefer if (slot == 0) finishAllocation(null, len);
         var p: abi.DevicePtr = 0;
         var owner: ?Hook = null;
         if (len > 0) {
@@ -153,8 +170,12 @@ pub const DeviceBuffer = struct {
                 _ = driver_allocs.fetchAdd(1, .monotonic);
             }
         }
-        finishAllocation(&device_bytes, len);
-        return .{ .d = d, .ptr = p, .len = len, .owner = owner };
+        if (slot == 0) {
+            finishAllocation(&device_bytes, len);
+        } else {
+            held(&secondary_device_bytes, len);
+        }
+        return .{ .d = d, .ptr = p, .len = len, .owner = owner, .slot = slot };
     }
 
     /// Allocates and fills from host bytes in one call.
@@ -178,7 +199,7 @@ pub const DeviceBuffer = struct {
                     _ = driver_allocs.fetchSub(1, .monotonic);
                 }
             }
-            freed(&device_bytes, self.len);
+            freed(if (self.slot == 0) &device_bytes else &secondary_device_bytes, self.len);
         }
         self.* = undefined;
     }

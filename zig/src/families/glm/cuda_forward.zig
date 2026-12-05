@@ -206,6 +206,13 @@ pub const Forward = struct {
     index_split: bool = false, // TF_GLM_INDEX_SPLIT: this prompt chunk's indexer rows split across the ranks (rank 0's choice)
     shared_side: ?*@import("cuda_shared_side.zig").Side = null,
     l2pf: ?*const l2pf_mod.L2pf = null, // TF_GLM_L2PF: a decode window's sites read their next weights into L2
+    tail: ?TailRun = null, // Stage 3c: secondary GPU tail pipeline stage (layers from..last-1)
+
+    pub const TailRun = struct {
+        t: *@import("cuda_tail.zig").Tail,
+        states: []State,
+        prefill: bool,
+    };
 
     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {
@@ -448,12 +455,13 @@ pub const Forward = struct {
         const pieces = if (f.pieces) |p| (if (f.ranks[0].b.prefill) ranges(R, p.count, &cut) else 0) else 0;
         // overlap.Overlap.begin: pieced with two pieces or more, and split takes a chunk of one piece too
         if (pieces > 1 or (pieces == 1 and f.splits(R))) try f.pieced(f.pieces.?, R, cut[0..pieces]) else try f.whole(R);
+        if (f.tail) |tr| try tr.t.run(f, tr.states, tr.prefill, R);
         try f.finish(R, head);
         if (f.prof) |p| p.mark(f.stream, .head);
     }
 
     /// The unpieced loop over the layers (and the stream mean): each site's partials whole, then the glue.
-    fn whole(f: *const Forward, R: usize) !void {
+    pub fn whole(f: *const Forward, R: usize) !void {
         const c = &f.ranks[0].w.config;
         const pf = f.prefetch();
         var li: usize = 0;
@@ -599,5 +607,6 @@ pub const Forward = struct {
             st.pending = 0;
             try st.setPos(f.stream, st.pos + keep);
         }
+        if (f.tail) |tr| try tr.t.commit(tr.states, keep);
     }
 };
