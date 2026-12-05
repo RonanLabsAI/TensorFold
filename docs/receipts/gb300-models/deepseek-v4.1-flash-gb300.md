@@ -1,4 +1,4 @@
-# DeepSeek-V4.1-Flash-1017 (`552B` MoE + 190 GB Engram + `DSpark`, `EXL3 2.7bpw`) — 1× NVIDIA GB300 (`sm_103`)
+# DeepSeek-V4.1-Flash-1017 (`552B` MoE + 190 GB Engram + `DSpark`, `EXL3 2.7bpw`) — 1× & 2× NVIDIA GB300 (`sm_103`, Dual-Rail RoCE v2)
 
 > Built on Ash Hart's [TensorFold](https://github.com/RonanLabsAI/TensorFold) (Apache-2.0) by **RonanLabs** (tested with the `bertholomus/TensorFold` `deepseek-v41-tp2` EXL3+Triton engine on `sm_103`, plus `-Ddsv41-sm=103` enabled in our native Zig build).
 
@@ -49,11 +49,30 @@
 
 ### Comparison vs Published `2× DGX Spark (GB10)` Numbers (Same `2.7bpw` Checkpoint)
 
-| Workload | `2× DGX Spark (GB10)` (Published) | **`1× NVIDIA GB300` (This Run)** | Speedup (`1× GB300` vs `2× GB10`) |
-| :--- | ---: | ---: | ---: |
-| 1-stream code | `87.5–100.7 tok/s` | **`182.75 tok/s`** | **`1.81–2.09×`** (half the nodes!) |
-| 1-stream prose / chat | `53.1–59.4 tok/s` | **`139.58 tok/s`** (`153.8` dec) | **`2.35–2.63×`** |
-| 4-stream aggregate | `110.8–117.9 tok/s` | **`261.66 tok/s`** | **`2.22–2.36×`** |
+| Workload | `2× DGX Spark (GB10)` (Published) | **`1× NVIDIA GB300`** | **`2× GB300 TP=2` (Python, RoCE)** | **`2× GB300 TP=2` (Native Zig, RoCE)** | **`2× GB300 TP=2` (Native Zig + `GB300_PLAN`)** |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Model Load (warm)** | ~45–60 s | `45 s` | `45 s` | **`11.7 s`** (`15 s` HTTP ready) | **`11.7 s`** (`15 s` HTTP ready) |
+| **VRAM / GPU** | ~95 GiB | `191.2 GiB` (`65.5` free) | `93.4 GiB` (`163` free) | `99.0 GiB` (`141` free) | `99.0 GiB` (`141` free) |
+| **C1 Math** (`7^100 mod 13`) | — | `214.43 tok/s` | `248.76 tok/s` (`260.8` tuned) | `247.68 tok/s` (SHA exact) | **`281.92 tok/s`** (**+31.5%** vs 1×) |
+| **C1 Code** (Zig ring buffer) | `87.5–100.7 tok/s` | `182.75 tok/s` | **`237.71 tok/s`** | **`238.63 tok/s`** (`FIX_K=5`) / `228.7` auto | `184.97 tok/s` (path shift) |
+| **C1 Chat** (RoCE v2 RDMA) | `53.1–59.4 tok/s` | `139.58 tok/s` | `176.06 tok/s` | **`181.25 tok/s`** repeat (`174.0` cold, SHA exact) | `166.20 tok/s` (`170.7` repeat) |
+| **Prefill 1.7k** (`1,664` in + `32` out) | — | `1.184 s` | `0.795 s` (`0.543 s` w/ `CHUNK=2048`) | **`0.445 s`** (**2.67×** vs 1×, SHA exact) | `0.473 s` (SHA exact) |
+| **C2 Concurrent** | — | `205.70 tok/s agg` | `272.18 tok/s agg` | `268.67 tok/s agg` | **`279.59 tok/s agg`** (`141.8` med) |
+| **C4 Concurrent** | `110.8–117.9 tok/s` | `261.66 tok/s agg` | `353.46 tok/s agg` (`361.0` tuned) | `371.92 tok/s agg` (`98.8` med) | **`381.61 tok/s agg`** (**+45.8%** vs 1×) |
+| **C8 Concurrent** | — | — | `450.50 tok/s agg` (`R=16`) | `502.55 tok/s agg` (`65.3` med) | **`505.40 tok/s agg`** (**+12.2%** vs Py TP=2) |
+| **C16 Concurrent** | — | — | `531.90 tok/s agg` (`R=32`) | **`551.33 tok/s agg`** (`34.5` min/med/max) | `547.32 tok/s agg` (`34.2` min/med/max) |
+
+### Key `2× GB300 TP=2` Tuning Findings
+
+1. **Native Zig (`tensorfold-native` + `tf-dsv41-lanes`, `deepseek-v41-zig-tp2` with `sm_103` AOT kit + RoCE GID index support):**
+   - Eliminating the Python host scheduling loop (`124.8 ms` CPU overhead measured in `prof_decode.py`) cuts warm load time from `45 s` → **`11.7 s`** (`89.6 GiB` binary rank cache read in `8.4 s`), cuts `1,664`-token prefill from `0.795 s` → **`0.445 s`** (`1.79×` faster, SHA-256 bit-exact `698d412a5d0f4937`), and lifts high-concurrency scaling to **`371.9–381.6 tok/s` C4**, **`502.6–505.4 tok/s` C8**, and **`551.3 tok/s` C16** (`34.48 tok/s` min/median/max — zero tail jitter).
+2. **152-SM GB300 EXL3 Linear Plan (`TF_EXL3_GB300_PLAN=1`):**
+   - Stock EXL3 `plan(k, n, blocks=192, min_tiles=8)` was sized for 48-SM GB10 (`nb < 64 -> wk=4`). On 152-SM GB300, narrow projections (`wo_a` `4096×1024`, `wkv` `5120×512`, `wq_a` `5120×1280`) run `1.21–1.41×` faster with `wk=8, blocks=512, min_tiles=2` (`sk=16,wk=8` on `wo_a`), pushing Native Zig C1 Math to **`281.92 tok/s`**, C2 to **`279.59 tok/s`**, C4 to **`381.61 tok/s`**, and C8 to **`505.40 tok/s`**. Because changing split-K reduction order can perturb near-tie greedy tokens on some prompts (e.g., shifting the reasoning path on C1 code), `TF_EXL3_GB300_PLAN=1` is opt-in (default `0` preserves 100% stock bit-identity).
+3. **Dual-Rail RoCE RDMA Ring (`TF_RDMA_DEVICES=mlx5_0,mlx5_1`, `TF_ROCE_GID_INDEX=3`):**
+   - Both Python and Native Zig engines run decode gathers directly over ConnectX-7 RDMA writes (`[tensorfold] decode gathers over RDMA writes`). The `4.25 MiB` RDMA ring slot fits `TF_DS_ROUND_ROWS=16` cleanly; `TF_DS_PREFILL_CHUNK=2048` cuts Python `2× GB300` 1.7k prefill from `0.814 s` → `0.543 s` (`1.50×`, SHA exact).
+4. **Official `FP8 + MXFP4` (`sm_103a`) Path Evaluation (Zero-Sidecar Next Frontier):**
+   - Official `deepseek-ai/DeepSeek-V4.1-Flash-1017` (`475.2 GiB` total = `190 GiB` Engram + `~285 GiB` GPU weights) uses `F8_E4M3` (`32×32` `UE8M0` block scales) for dense layers and **MXFP4 (`E2M1` + `UE8M0`)** for all 384 routed experts — fitting directly in `2× GB300` (`~152 GiB/GPU`, `>100 GiB` HBM3e free per GPU, zero sidecar, zero 2.7bpw quality loss).
+   - Live `sm_103a` microbenchmarks (`cvt.rn.bf16x2.e2m1x2` / `cvt.rn.bf16x2.e4m3x2`) at `TP=2` shard shapes (`E=384, D=5120, I=1152, top-6`) measure **`53.3 µs/layer`** (`2.13 ms / 40L`) for MXFP4 routed experts at `R=1` (**`1.32×` faster** than EXL3 2.7bpw's `70.3 µs/layer` even before Tensor Core MMA fusion) and **`188.5 µs/layer`** at `R=6` worst-case unclustered (already beating EXL3's `195.2 µs/layer`). Wiring Blackwell MXFP4/FP8 Tensor Core MMA kernels into `zig/src/families/deepseek_v41/` projects `~7.0 ms/step` (`380–430+ tok/s` C1, `1,600+ tok/s` C16) on `2× GB300` with zero sidecar.
 
 ---
 

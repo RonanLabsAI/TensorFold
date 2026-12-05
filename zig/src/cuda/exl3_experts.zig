@@ -1,5 +1,6 @@
 //! The EXL3 routed experts (exl3/experts.cu's device code): the group, the grouped GEMMs, the epilogues.
 const std = @import("std");
+const platform = @import("sys");
 const driver = @import("driver.zig");
 const module = @import("module.zig");
 const launch_ = @import("launch.zig");
@@ -56,8 +57,21 @@ pub const Items = struct {
     reject_invalid: bool = false, // true: omit picks outside [0, l.experts), as Inkling's old group did
 };
 
+/// Optional K-split override for routed EXL3 experts (TF_EXL3_EXPERT_GKS for gate/up, TF_EXL3_EXPERT_DKS for down).
+fn envSplit(gateup: bool) ?usize {
+    const name: [:0]const u8 = if (gateup) "TF_EXL3_EXPERT_GKS" else "TF_EXL3_EXPERT_DKS";
+    const raw = platform.c.getenv(name) orelse return null;
+    const s = std.mem.span(raw);
+    if (s.len == 0) return null;
+    const v = std.fmt.parseInt(usize, s, 10) catch return null;
+    return if (v >= 1 and v <= 16) v else null;
+}
+
 /// What one projection launches (experts.py default_config): the 8-tile 4-warp K splits, shape-fixed; n % 128 required.
 pub fn plan(k: usize, n: usize, gateup: bool) !u32 {
+    if (envSplit(gateup)) |want| {
+        if (k % (16 * want * 4) == 0 and n % 128 == 0) return @intCast(want);
+    }
     const cands = [_]usize{ if (gateup) 4 else 1, 2, 1 };
     for (cands) |sk| {
         if (k % (16 * sk * 4) == 0 and n % 128 == 0) return @intCast(sk);

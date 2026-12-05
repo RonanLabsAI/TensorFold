@@ -87,8 +87,11 @@ pub fn pick(w: Weight, m: usize, midm: bool, use_wc: bool, min_rows: usize) ?Pic
     return .{ .linear = idx };
 }
 
+/// A launch plan: K splits and warps per block.
+pub const Plan = struct { sk: u32, wk: u32 };
+
 /// What one shape launches, from the shape alone so a row's bits never depend on the row count (linear.py plan).
-pub fn plan(k: usize, n: usize, blocks: usize, min_tiles: usize) struct { sk: u32, wk: u32 } {
+pub fn plan(k: usize, n: usize, blocks: usize, min_tiles: usize) Plan {
     const kt = k / 16;
     const nb = n / 128;
     var sk: usize = 1;
@@ -149,11 +152,51 @@ pub const Weight = struct {
     }
 };
 
-/// A weight's launch: the family's fixed (sk, wk) when given, else plan()'s; either is the shape's alone.
-pub fn planOf(w: Weight) struct { sk: u32, wk: u32 } {
+/// Whether TF_EXL3_GB300_PLAN=1 is active (152-SM GB300 EXL3 decode linear tiling).
+pub fn gb300PlanEnabled() bool {
+    const v = platform.c.getenv("TF_EXL3_GB300_PLAN") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
+
+/// High-SM (152-SM GB300) launch plan for one EXL3 linear shape.
+/// Narrow matrices (nb < 32) use 8 warps and deeper split-K (blocks=512, min_tiles=2);
+/// mid-width matrices (32 <= nb < 64) target >= 384 blocks; wide short-K matrices use 4 warps.
+pub fn planGb300(k: usize, n: usize) Plan {
+    const kt = k / 16;
+    const nb = n / 128;
+    var sk: usize = 1;
+    var wk: usize = 4;
+    if (nb < 32) {
+        wk = 8;
+        while (nb * sk < 512 and sk < 64) sk *= 2;
+        while ((wk > 4 or sk > 1) and (kt % (sk * wk) != 0 or kt / (sk * wk) < 2)) {
+            if (sk > 1) sk /= 2 else if (wk > 4) wk = 4 else break;
+        }
+        return .{ .sk = @intCast(sk), .wk = @intCast(wk) };
+    }
+    if (nb >= wide_blocks) {
+        wk = if (kt <= 128) 4 else 8;
+        if (nb < 256 and kt <= 128 and kt % (2 * wk) == 0 and kt / (2 * wk) >= 4) sk = 2;
+        while ((wk > 4 or sk > 1) and (kt % (sk * wk) != 0 or kt / (sk * wk) < 4)) {
+            if (wk > 4) wk = 4 else if (sk > 1) sk /= 2 else break;
+        }
+        return .{ .sk = @intCast(sk), .wk = @intCast(wk) };
+    }
+    while (nb * sk < 384 and sk < 64) sk *= 2;
+    while (sk > 1 and (kt % (sk * wk) != 0 or kt / (sk * wk) < 4)) sk /= 2;
+    return .{ .sk = @intCast(sk), .wk = @intCast(wk) };
+}
+
+/// Default launch plan for one shape: 152-SM GB300 plan when TF_EXL3_GB300_PLAN=1, else stock plan.
+pub fn defaultPlan(k: usize, n: usize) Plan {
+    if (gb300PlanEnabled()) return planGb300(k, n);
+    return plan(k, n, 192, 8);
+}
+
+/// A weight's launch: the family's fixed (sk, wk) when given, else defaultPlan()'s; either is the shape's alone.
+pub fn planOf(w: Weight) Plan {
     if (w.sk != 0) return .{ .sk = w.sk, .wk = w.wk };
-    const p = plan(w.k, w.n, 192, 8);
-    return .{ .sk = p.sk, .wk = p.wk };
+    return defaultPlan(w.k, w.n);
 }
 
 /// Whether the current context's device takes programmatic dependent launches (compute capability 9.0 or newer).
@@ -480,6 +523,17 @@ test "the plan matches linear.py's for known shapes" {
     try std.testing.expectEqual(@as(@TypeOf(plan(0, 0, 192, 8)), .{ .sk = 1, .wk = 4 }), plan(512, 1024, 192, 8));
     try std.testing.expectEqual(@as(@TypeOf(plan(0, 0, 192, 8)), .{ .sk = 1, .wk = 4 }), plan(512, 512, 192, 8));
     try std.testing.expectEqual(@as(@TypeOf(plan(0, 0, 192, 8)), .{ .sk = 4, .wk = 4 }), plan(2048, 4096, 192, 8));
+}
+
+test "planGb300 scales narrow and mid-width shapes for 152-SM GB300" {
+    try std.testing.expectEqual(@as(@TypeOf(planGb300(0, 0)), .{ .sk = 16, .wk = 8 }), planGb300(4096, 1024));
+    try std.testing.expectEqual(@as(@TypeOf(planGb300(0, 0)), .{ .sk = 8, .wk = 8 }), planGb300(5120, 512));
+    try std.testing.expectEqual(@as(@TypeOf(planGb300(0, 0)), .{ .sk = 8, .wk = 8 }), planGb300(5120, 1280));
+    try std.testing.expectEqual(@as(@TypeOf(planGb300(0, 0)), .{ .sk = 1, .wk = 4 }), planGb300(1280, 32768));
+    try std.testing.expectEqual(@as(@TypeOf(planGb300(0, 0)), .{ .sk = 2, .wk = 4 }), planGb300(1280, 16384));
+    try std.testing.expectEqual(@as(@TypeOf(planGb300(0, 0)), .{ .sk = 16, .wk = 8 }), planGb300(6144, 256));
+    try std.testing.expectEqual(@as(@TypeOf(planGb300(0, 0)), .{ .sk = 16, .wk = 4 }), planGb300(6144, 4096));
+    try std.testing.expectEqual(@as(@TypeOf(planGb300(0, 0)), .{ .sk = 8, .wk = 4 }), planGb300(4096, 6144));
 }
 
 test "the stored and strips strides of one layout" {

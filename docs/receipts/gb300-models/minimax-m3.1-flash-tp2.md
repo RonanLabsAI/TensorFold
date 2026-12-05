@@ -34,11 +34,15 @@ Add `--no-drafts` to both ranks to disable the built-in DSpark speculative draft
 
 ## Verified Results (`TP=2` on 2× GB300, Greedy `temperature=0`, `seed=42`, `max_tokens=128`)
 
-| Configuration | C1 Code (tok/s) | C1 Chat (tok/s) | C1 Math (tok/s) | C2 Agg (tok/s) | C2 Median / Stream |
+| Configuration | C1 Code (tok/s) | C1 Chat (tok/s) | C1 Math (tok/s) | C2 Agg (tok/s) | C4 Agg (tok/s) |
 |---|---:|---:|---:|---:|---:|
-| **2× GB300 (`sm_103`) + DSpark + Vision** | **94.98** (`2.17x`) | **79.52** (`1.78x`) | **85.50** (`1.90x`) | **138.19** | **71.28 tok/s** |
-| **2× GB300 (`sm_103`) Plain (`--no-drafts`)** | 43.87 | 44.63 | 45.11 | 75.32 | 37.68 tok/s |
+| **2× GB300 (`sm_103`) + DSpark + Vision + `GB300_PLAN=1` + `GRAPHS=1`** | **99.10** (**+4.3%**) | **83.07** (`84.76` rep, **+4.5–6.6%**) | **88.23** (**+3.2%**) | 123.84 (`69.8` med) | **164.74** (`47.3` med) |
+| **2× GB300 (`sm_103`) + DSpark + Vision + `GB300_PLAN=1` + `GKS=8/DKS=2` + `GRAPHS=1`** | 91.94 | 80.88 | **95.66** (**+11.9%**) | 111.58 | 154.79 |
+| **2× GB300 (`sm_103`) + DSpark + Vision (Stock EXL3 Plan)** | 94.98 (`2.17x`) | 79.52 (`1.78x`) | 85.50 (`1.90x`) | **138.19** (`71.3` med) | — |
+| **2× GB300 (`sm_103`) Plain (`--no-drafts`)** | 43.87 | 44.63 | 45.11 | 75.32 (`37.7` med) | — |
 | *Reference: 2× DGX Spark GB10 + DSpark (upstream recipe)* | *38.1–39.4* | *24.3–24.4* | *—* | *31.0–52.0* | *—* |
+
+Adding `TF_EXL3_GB300_PLAN=1 TF_MINIMAX_GRAPHS=1` lifts C1 throughput across every prompt (+3.2% to +6.6%, reaching `99.1 tok/s` code and `84.8 tok/s` repeat chat) with `RoCE all-gather: 2 ranks, 2 HCA(s), 2 stripe(s) a peer` active and 100% deterministic repeat output (`a006c250c98eb72d`). Higher routed-expert K-splits (`TF_EXL3_EXPERT_GKS=8 TF_EXL3_EXPERT_DKS=2`) boost C1 math further (`95.66 tok/s`, +11.9%) at a tradeoff to C2/C4 batch throughput, so expert K-split overrides remain opt-in.
 
 Compared to the published 2× DGX Spark (`sm_121`) baseline, 2× DGX Station GB300 over dual-rail RoCE delivers **2.45× higher code decode** and **3.26× higher chat decode**.
 

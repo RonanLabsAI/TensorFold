@@ -16,8 +16,9 @@ pub const DType = shared.DType;
 pub const Scratch = sx.Scratch;
 
 /// (K splits, warps a program) for a K x N layer: the shared linear's plan, the shape's alone.
+/// Under TF_EXL3_GB300_PLAN=1, scales K splits for 152-SM GB300 while keeping 4 warps on narrow projections so qkvg stays fused.
 pub fn plan(k: usize, n: usize) [2]usize {
-    const p = shared.plan(k, n, 192, 8);
+    const p = if (shared.gb300PlanEnabled()) shared.plan(k, n, 512, 4) else shared.plan(k, n, 192, 8);
     return .{ p.sk, p.wk };
 }
 
@@ -39,10 +40,10 @@ pub const Linear = struct {
         return .{ @intCast(st.k), @intCast(st.nb) };
     }
 
-    /// The shared linear's view of this layer.
+    /// The shared linear's view of this layer (pins l.split so pack scratch and launch always match).
     pub fn weight(l: Linear) shared.Weight {
         const st = shared.strides(l.k, l.n, l.k2, true);
-        return .{ .trellis = l.words, .suh = l.suh, .svh = l.svh, .bias = l.bias, .k = @intCast(l.k), .n = @intCast(l.n), .halves = l.k2, .codebook = .mul1, .stride_k = st.k, .stride_nb = st.nb };
+        return .{ .trellis = l.words, .suh = l.suh, .svh = l.svh, .bias = l.bias, .k = @intCast(l.k), .n = @intCast(l.n), .halves = l.k2, .codebook = .mul1, .stride_k = st.k, .stride_nb = st.nb, .sk = @intCast(l.split[0]), .wk = @intCast(l.split[1]) };
     }
 };
 

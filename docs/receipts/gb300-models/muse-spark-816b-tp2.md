@@ -42,6 +42,8 @@ Enabling `sm_103` in TensorFold's hand-written CUDA `muse_spark` family (`zig/sr
 | **C4 Concurrent** (4 × 256 tok) | 1,024 | **107.37 tok/s agg** | 27.69 tok/s | — |
 | **Prefill 1.8k** (1,777 in + 32 out) | 1,809 | `2.975 s` wall | — | `19785aa1556f5aea` |
 
+*GB300 152-SM EXL3 tuning A/B (`TF_EXL3_GB300_PLAN=1 TF_EXL3_EXPERT_GKS=8 TF_EXL3_EXPERT_DKS=4`):* lifts single-stream chat to **`37.98 tok/s`** cold (**+2.4%**) / **`41.93 tok/s`** warm (**+2.3%**, deterministic `437f2eaab7ec6179`) and C1 math to **`35.24 tok/s`** (+0.8%), while trading off batched C4 throughput (`107.37 → 97.12 tok/s`) due to larger split-K partial reduction (`z`) on multi-row batches. Use stock expert splits (`GKS=4, DKS=1`) for batched serving and opt into `DKS=4` only for single-stream latency.
+
 *Note: Plain decode only (no drafter served, following upstream TensorFold's licensing policy for Muse Spark Open).*
 
 ---
