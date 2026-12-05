@@ -15,7 +15,7 @@ pub const Mt2 = struct {
     pub fn resolve(mod: cuda.Module, sm: u32, sms: usize, dense27: bool) !Mt2 {
         const on = try cuda.sm120_test_override.select("TF_CUDA_TEST_ATTN_MT2", &cuda.sm120_test_override.mt2, sm, sms);
         const w2 = try @import("sys").environment.read(bool, "TF_QWEN_DECODE_W2", false);
-        return .{ .enabled = on and dense27, .paged = try mod.function("tf_q35_attn_rows8_mt2"), .whole = try mod.function("tf_q35_attn_rows8_mt2_whole"), .w2 = w2 and dense27 and sm >= 120, .w2whole = try mod.function("tf_q35_attn_rows8_w2_whole") };
+        return .{ .enabled = on and dense27, .paged = try mod.function("tf_q35_attn_rows8_mt2"), .whole = try mod.function("tf_q35_attn_rows8_mt2_whole"), .w2 = w2 and dense27 and (sm == 103 or sm >= 120), .w2whole = try mod.function("tf_q35_attn_rows8_w2_whole") };
     }
 };
 

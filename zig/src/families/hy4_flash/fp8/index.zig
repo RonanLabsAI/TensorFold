@@ -74,7 +74,7 @@ pub const Kernels = struct {
             .score_decode_paged = try mod.function("tf_hy4_idx_score_decode_paged"),
             .score_decode_rope_paged = try mod.function("tf_hy4_idx_score_decode_rope_paged"),
             .score_prefill_paged = try mod.function("tf_hy4_idx_score_prefill_paged"),
-            .clusters = cap >= 120,
+            .clusters = cap == 103 or cap >= 120,
             .pdl = cap >= 90,
             .sms = 1,
             .occ_pre = 1,

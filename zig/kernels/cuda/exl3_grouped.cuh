@@ -33,8 +33,8 @@ __device__ __forceinline__ void ldg_at(const uint32_t* p, const int (&at)[LW], u
     for (int l = 0; l < LW; ++l) w[l] = ldg_stream_u32(p + at[l]);
 }
 
-// PLAIN at sm_120 up is the contract's baseline alone (the served kernels read ahead): its indices before the loop.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// PLAIN at sm_103 and sm_120 up is the contract's baseline alone (the served kernels read ahead): its indices before the loop.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1030 || __CUDA_ARCH__ >= 1200)
 constexpr bool plain_at_once = true;
 #else
 constexpr bool plain_at_once = false;

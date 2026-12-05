@@ -2,8 +2,8 @@
 const native = @import("cuda_native.zig");
 
 pub const model_type = @import("config_dsa.zig").model_type;
-/// Mia-AiLab's EXL3 export: routed experts in mcg trellises, everything else bf16.
-pub const formats: []const []const u8 = &.{"exl3"};
+/// Mia-AiLab EXL3 and ModelOpt NVFP4/MIXED_PRECISION exports for full GLM-5.3 (glm_moe_dsa).
+pub const formats: []const []const u8 = &.{ "exl3", "modelopt-nvfp4", "modelopt-mixed" };
 pub const default_context = native.default_context;
 pub const ceiling_switch = native.ceiling_switch;
 pub const raisedCeiling = native.raisedCeiling;

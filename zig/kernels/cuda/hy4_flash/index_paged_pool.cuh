@@ -247,7 +247,7 @@ __device__ __forceinline__ void pool_1cta_body(const int* __restrict__ JS, const
     for (int q = 0; q < 4; ++q) store_tile<F>(P[q], q, cg_, rinv, knw[q], cs[q], live, dst);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1030 || __CUDA_ARCH__ >= 1200)
 
 __device__ __forceinline__ void cluster_arrive() { asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory"); }
 __device__ __forceinline__ void cluster_wait() { asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory"); }
