@@ -49,11 +49,22 @@ pub fn parseSpec(dev_raw: ?[]const u8, from_raw: ?[]const u8) (Error || error{In
 /// Validates that `spec` is a legal 2-stage pipeline cut on `c` at `world` ranks.
 /// Full GLM-5.3 shares sparse-attention indexers in 4-layer blocks, so `spec.from` must
 /// compute its own indexer (`!c.shared.isSet(spec.from)` — e.g. layers 58, 62, 66, 70, 74).
-pub fn validateSpec(c: *const config.Config, loaded_layers: u32, world: usize, spec: Spec) Error!void {
-    if (world != 1 or !c.dsa or c.hc != 1) return error.TailIncompatible;
+/// Supports single-host (`world == 1`) and 4-GPU 2-node heterogeneous (`world >= 2` with `tp_direct`).
+pub fn validateSpec(c: *const config.Config, loaded_layers: u32, world: usize, tp_direct: bool, spec: Spec) Error!void {
+    if (!c.dsa or c.hc != 1) return error.TailIncompatible;
+    if (world != 1 and !(world >= 2 and tp_direct)) return error.TailIncompatible;
     const limit = @min(loaded_layers, c.layers);
     if (spec.from < c.dense_layers or spec.from >= limit) return error.BadTailLayer;
     if (c.shared.isSet(spec.from)) return error.BadTailLayer;
+}
+
+/// Derives the tail workers' NCCL_COMM_ID from the primary ranks' `host:port` by adding `delta` to the port.
+pub fn bumpCommPort(raw: []const u8, delta: u16, buf: []u8) Error![]const u8 {
+    const colon = std.mem.lastIndexOfScalar(u8, raw, ':') orelse return error.BadTailConfig;
+    const host = raw[0..colon];
+    const port = std.fmt.parseInt(u16, raw[colon + 1 ..], 10) catch return error.BadTailConfig;
+    const next_port = std.math.add(u16, port, delta) catch return error.BadTailConfig;
+    return std.fmt.bufPrint(buf, "{s}:{d}", .{ host, next_port }) catch return error.BadTailConfig;
 }
 
 /// Exact stored checkpoint bytes of backbone layers `[from, limit)` moved to the tail GPU.
@@ -105,6 +116,8 @@ const InitReq = extern struct {
     held_first: u32,
     held_count: u32,
     held_total: u32,
+    rank: u32,
+    world: u32,
     hop_bytes: u64,
     tiled: u8,
     prompt_fixed_k: u8,
@@ -112,7 +125,8 @@ const InitReq = extern struct {
     kda_wide: u8,
     split: u8,
     ring: u8,
-    _pad2: [2]u8 = .{ 0, 0 },
+    tp_direct: u8,
+    _pad2: u8 = 0,
     device_ordinal: u32,
     primary_uuid: [16]u8,
     checkpoint_len: u32,
@@ -208,6 +222,9 @@ pub const Tail = struct {
         kda_wide: bool,
         split: bool,
         ring: bool,
+        rank: usize,
+        world: usize,
+        tp_direct: bool,
         spec: Spec,
     ) !*Tail {
         if (comptime builtin.os.tag != .linux) return error.TailIncompatible;
@@ -237,18 +254,36 @@ pub const Tail = struct {
         defer gpa.free(exe_path);
         var dev_env_buf: [64]u8 = undefined;
         const dev_env = std.fmt.bufPrint(&dev_env_buf, "CUDA_VISIBLE_DEVICES={d}", .{spec.device}) catch return error.BadTailConfig;
-        const argv = [_][]const u8{
-            "/usr/bin/env",
-            "-u",
-            env_device,
-            "-u",
-            env_from,
-            "CUDA_DEVICE_ORDER=PCI_BUS_ID",
-            dev_env,
-            exe_path,
-            worker_arg,
-        };
-        var child = try std.process.spawn(io, .{ .argv = &argv, .stdin = .pipe, .stdout = .pipe });
+        var comm_val_buf: [360]u8 = undefined;
+        var comm_env_buf: [384]u8 = undefined;
+        var argv_buf: [10][]const u8 = undefined;
+        var argc: usize = 0;
+        argv_buf[argc] = "/usr/bin/env";
+        argc += 1;
+        argv_buf[argc] = "-u";
+        argc += 1;
+        argv_buf[argc] = env_device;
+        argc += 1;
+        argv_buf[argc] = "-u";
+        argc += 1;
+        argv_buf[argc] = env_from;
+        argc += 1;
+        argv_buf[argc] = "CUDA_DEVICE_ORDER=PCI_BUS_ID";
+        argc += 1;
+        argv_buf[argc] = dev_env;
+        argc += 1;
+        if (world > 1) {
+            const raw_id = if (std.c.getenv("NCCL_COMM_ID")) |p| std.mem.span(p) else return error.BadTailConfig;
+            const bumped = try bumpCommPort(raw_id, 100, &comm_val_buf);
+            const comm_env = std.fmt.bufPrint(&comm_env_buf, "NCCL_COMM_ID={s}", .{bumped}) catch return error.BadTailConfig;
+            argv_buf[argc] = comm_env;
+            argc += 1;
+        }
+        argv_buf[argc] = exe_path;
+        argc += 1;
+        argv_buf[argc] = worker_arg;
+        argc += 1;
+        var child = try std.process.spawn(io, .{ .argv = argv_buf[0..argc], .stdin = .pipe, .stdout = .pipe });
         errdefer {
             if (child.stdin) |f| f.close(io);
             if (child.stdout) |f| f.close(io);
@@ -268,6 +303,8 @@ pub const Tail = struct {
             .held_first = @intCast(held.first),
             .held_count = @intCast(held.count),
             .held_total = @intCast(held.total),
+            .rank = @intCast(rank),
+            .world = @intCast(world),
             .hop_bytes = hop_bytes,
             .tiled = @intFromBool(tiled),
             .prompt_fixed_k = @intFromBool(prompt_fixed_k),
@@ -275,6 +312,7 @@ pub const Tail = struct {
             .kda_wide = @intFromBool(kda_wide),
             .split = @intFromBool(split),
             .ring = @intFromBool(ring),
+            .tp_direct = @intFromBool(tp_direct),
             .device_ordinal = spec.device,
             .primary_uuid = primary_uuid,
             .checkpoint_len = @intCast(checkpoint.len),
@@ -477,16 +515,28 @@ fn workerMain(gpa: std.mem.Allocator, io: std.Io) !void {
         .{ req.device_ordinal, tail_name, tail_sm, @as(f64, @floatFromInt(mem0.free)) / gib, @as(f64, @floatFromInt(mem0.total)) / gib, req.from, req.last - 1 },
     );
 
+    var group: ?cuda.tp_group.Group = if (req.world > 1)
+        cuda.tp_group.Group.open(&d, req.rank, req.world) catch |err| {
+            sendInitError(rep_fd, .failed);
+            return err;
+        }
+    else
+        null;
+    defer if (group) |*g| g.close();
+
     const cfg_path = try std.fs.path.join(gpa, &.{ ck_path, "config.json" });
     defer gpa.free(cfg_path);
     const cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 24));
     defer gpa.free(cfg_text);
-    const c = try config_dsa.of(gpa, cfg_text);
+    var c = try config_dsa.of(gpa, cfg_text);
+    if (req.tp_direct != 0 and req.world > 1) c.shares = 0;
 
     var stream = try cuda.Stream.init(&d, false);
     defer stream.deinit();
 
-    var m = try fw.Modules.load(&d, &ctx, null, c.rope != 0, false);
+    const exl3_mod = @import("cuda_exl3.zig");
+    const block32 = if (exl3_mod.isExl3(gpa, cfg_text)) null else try @import("cuda_experts.zig").wantsBlock32(gpa, cfg_text);
+    var m = try fw.Modules.load(&d, &ctx, block32, c.rope != 0, false);
     defer m.deinit();
     m.tiled = req.tiled != 0;
     m.mm.prompt_fixed_k = req.prompt_fixed_k != 0;
@@ -607,12 +657,16 @@ fn workerMain(gpa: std.mem.Allocator, io: std.Io) !void {
                     try d.check(d.api.cuMemcpyHtoDAsync_v2(buf.x, hop.bytes.ptr, bytes, stream.handle), "tail worker HtoD");
                     rank_buf[j] = .{ .w = &sh.w, .st = st, .b = buf };
                 }
+                const ex: fw.Exchange = if (group) |*g|
+                    .{ .nccl = .{ .lib = &g.lib, .comm = g.comm, .collective = null, .gather_post = null } }
+                else
+                    .local;
                 const tf: fw.Forward = .{
                     .d = &d,
                     .m = &m,
                     .stream = stream,
                     .ranks = rank_buf[0..shares.len],
-                    .exchange = .local,
+                    .exchange = ex,
                     .kda_wide = req.kda_wide != 0,
                     .split = req.split != 0,
                     .ring = req.ring != 0,
@@ -665,17 +719,24 @@ test "tail pipeline validator enforces full GLM-5.3 TP=1 and non-shared sparse-i
 
     // Valid indexer-computing boundaries: 58, 62, 66, 70, 74
     for ([_]u32{ 6, 58, 62, 66, 70, 74 }) |from| {
-        try validateSpec(&c, 78, 1, .{ .device = 0, .from = from });
+        try validateSpec(&c, 78, 1, false, .{ .device = 0, .from = from });
+        try validateSpec(&c, 78, 2, true, .{ .device = 0, .from = from });
     }
-    // Invalid: layers sharing a prior indexer (59, 60, 61, 63), dense layers (0..2), out of range, or world > 1
+    // Invalid: layers sharing a prior indexer (59, 60, 61, 63), dense layers (0..2), out of range, or world > 1 without tp_direct
     for ([_]u32{ 0, 2, 3, 59, 60, 61, 63, 78 }) |bad_from| {
-        try std.testing.expectError(error.BadTailLayer, validateSpec(&c, 78, 1, .{ .device = 0, .from = bad_from }));
+        try std.testing.expectError(error.BadTailLayer, validateSpec(&c, 78, 1, false, .{ .device = 0, .from = bad_from }));
     }
-    try std.testing.expectError(error.TailIncompatible, validateSpec(&c, 78, 3, .{ .device = 0, .from = 62 }));
+    try std.testing.expectError(error.TailIncompatible, validateSpec(&c, 78, 2, false, .{ .device = 0, .from = 62 }));
+    try std.testing.expectError(error.TailIncompatible, validateSpec(&c, 78, 3, false, .{ .device = 0, .from = 62 }));
 
     // Non-DSA (Flash) is refused in Phase 1.
     const flash: config.Config = .{};
-    try std.testing.expectError(error.TailIncompatible, validateSpec(&flash, 45, 1, .{ .device = 0, .from = 30 }));
+    try std.testing.expectError(error.TailIncompatible, validateSpec(&flash, 45, 1, false, .{ .device = 0, .from = 30 }));
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("10.1.2.3:29600", try bumpCommPort("10.1.2.3:29500", 100, &buf));
+    try std.testing.expectEqualStrings("[::1]:29600", try bumpCommPort("[::1]:29500", 100, &buf));
+    try std.testing.expectError(error.BadTailConfig, bumpCommPort("10.1.2.3", 100, &buf));
 }
 
 test "cache Shape.ofLayers maps tail layers 62..77 to pooled keys at offsets 0, 4, 8, 12" {

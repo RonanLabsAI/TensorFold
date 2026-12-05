@@ -529,7 +529,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.BadTailDevice => "TF_GLM_TAIL_DEVICE names a CUDA device ordinal that does not exist on this machine",
         error.TailSameDevice => "TF_GLM_TAIL_DEVICE cannot be the same GPU as the primary --device",
         error.BadTailLayer => "TF_GLM_TAIL_FROM must name a loaded MoE layer that computes its own sparse indexer (on full GLM-5.3: 6, 10, ..., 58, 62, 66, 70, 74)",
-        error.TailIncompatible => "TF_GLM_TAIL_DEVICE requires full GLM-5.3 (glm_moe_dsa) at --tp 1 without Grace expert spillover, KV pages, drafter, vision, or packed linears",
+        error.TailIncompatible => "TF_GLM_TAIL_DEVICE requires full GLM-5.3 (glm_moe_dsa) at --tp 1 or --tp >= 2 with TF_GLM_TP_DIRECT=1, without Grace expert spillover, KV pages, drafter, vision, or packed linears",
         else => null,
     };
 }

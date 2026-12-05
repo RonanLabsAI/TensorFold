@@ -266,7 +266,7 @@ pub fn toolPieces(s: *Settings, comptime get: *const fn ([:0]const u8) ?[]const 
 
 /// What every rank must agree on, as bytes the communicator carries.
 pub const Fingerprint = extern struct {
-    layout: u32 = 25, // this struct's version (24, plus tp_direct)
+    layout: u32 = 26, // this struct's version (25, plus tail_from)
     world: u32,
     rank: u32,
     kv8: u32 = 0,
@@ -294,6 +294,7 @@ pub const Fingerprint = extern struct {
     solo: u32 = 0, // TF_GLM_CHUNK_SOLO: rank 0's solo passes need the wider prompt buffers on every rank
     keep_seqs: u32 = 0, // TF_GLM_KEEP_SEQS: every rank keeps a released slot's sequence alike
     tp_direct: u32 = 0, // TF_GLM_TP_DIRECT: every rank shards full GLM-5.3 directly across world ranks or uses fixed shares alike
+    tail_from: u32 = 0, // TF_GLM_TAIL_FROM: every rank splits tail layers at the same boundary (0: off)
     l2pf: [4]u32 = @splat(0), // TF_GLM_L2PF's words: every rank prefetches alike, so none waits on a slower one's windows
     shared_expert: u32 = 1,
     gather_post: u32 = 1,
@@ -312,6 +313,7 @@ pub const Fingerprint = extern struct {
         world,
         keep_seqs,
         tp_direct,
+        tail_from,
         kv8,
         pages,
         prompt_fixed_k,
@@ -382,6 +384,7 @@ pub const Fingerprint = extern struct {
             .solo = @intFromBool(s.solo),
             .keep_seqs = @intFromBool(s.keep_seqs),
             .tp_direct = @intFromBool(s.tp_direct),
+            .tail_from = s.tail_from orelse 0,
             .l2pf = s.l2pf.words(),
             .shared_expert = @intFromBool(s.shared_expert),
             .gather_post = @intFromBool(s.gather_post),
@@ -431,6 +434,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
             "solo",
             "keep_seqs",
             "tp_direct",
+            "tail_from",
             "l2pf",
             "shared_expert",
             "gather_post",
@@ -538,6 +542,7 @@ fn explain(f: Fingerprint.Field) []const u8 {
         .world => "the ranks were started with different world sizes",
         .keep_seqs => "TF_GLM_KEEP_SEQS",
         .tp_direct => "TF_GLM_TP_DIRECT",
+        .tail_from => "TF_GLM_TAIL_FROM",
         .kv8 => "--kv-cache fp8",
         .pages => "TF_KV_PAGES (unset or auto pages from two ranks)",
         .prompt_fixed_k => "TF_GLM_PROMPT_K",

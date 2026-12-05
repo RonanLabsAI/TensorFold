@@ -203,7 +203,7 @@ pub const Lanes = struct {
 
     fn prefillManyFn(ptr: *anyopaque, ss: []const *lanes.Stream) anyerror!bool {
         const self = of(ptr);
-        if (!self.x.e.m.tiled or ss.len > engine.max_together or share_mod.of(self.x.e) != null) return false; // the store keeps a pass alone
+        if (!self.x.e.m.tiled or ss.len > engine.max_together or share_mod.of(self.x.e) != null or self.x.e.local.len > 0 or self.x.e.tail != null) return false; // the store keeps a pass alone
         for (ss) |s| if (!canBatch(s)) return false;
         var opened: usize = 0;
         errdefer for (ss[0..opened]) |s| releaseFn(ptr, s);

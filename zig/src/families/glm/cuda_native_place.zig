@@ -35,9 +35,10 @@ pub fn weightShare(a: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64
     const loaded_layers = host_experts.loadedLayers(&c, layers_setting);
     const whole = @import("cuda_thin_bytes.zig").count(a, io, dir, total, layers_setting, c.layers, drafts and c.mtp > 0);
     const requested = try host_experts.parseRequested(ranks.environment(host_experts.env_layers));
+    const tp_direct = @import("sys").environment.value(bool, "TF_GLM_TP_DIRECT", ranks.environment("TF_GLM_TP_DIRECT"), false) catch false;
     const tail_spec = try tail_mod.parseSpec(ranks.environment(tail_mod.env_device), ranks.environment(tail_mod.env_from));
     if (tail_spec) |sp| {
-        try tail_mod.validateSpec(&c, loaded_layers, p.world, sp);
+        try tail_mod.validateSpec(&c, loaded_layers, p.world, tp_direct, sp);
         if (requested > 0) return error.TailIncompatible;
         const offloaded = tail_mod.tailLayerBytes(a, io, dir, &c, sp.from, loaded_layers) catch 0;
         const resident = whole -| offloaded;

@@ -173,20 +173,20 @@ pub const Engine = struct {
         const block32 = if (is_tfq3 or exl3.isExl3(gpa, text)) null else try @import("cuda_experts.zig").wantsBlock32(gpa, text);
         var m = try fw.Modules.load(d, ctx, block32, c.rope != 0, is_tfq3);
         errdefer m.deinit();
-        const pair = prompt_pair.wanted(o.settings.pair, o.settings.solo, world);
-        const joint_experts = pair and o.settings.pair_experts;
-        var pieces = try fw.Pieces.init(d, o.settings.pieces, pair);
-        errdefer pieces.deinit();
         if (o.settings.layers > c.layers) return error.BadLayers;
         const total_layers: u32 = if (o.settings.layers > 0) o.settings.layers else c.layers;
         const tail_spec = if (o.settings.tail_device != null or o.settings.tail_from != null) blk: {
             if (o.settings.tail_device == null or o.settings.tail_from == null) return error.BadTailConfig;
             const sp: tail_mod.Spec = .{ .device = o.settings.tail_device.?, .from = o.settings.tail_from.? };
-            try tail_mod.validateSpec(&c, total_layers, world, sp);
+            try tail_mod.validateSpec(&c, total_layers, world, o.settings.tp_direct, sp);
             if (o.settings.expert_host_layers > 0 or o.settings.pages or o.drafter or o.vision != null or o.settings.dense_bits != 16 or o.settings.head_bits != 16)
                 return error.TailIncompatible;
             break :blk sp;
         } else null;
+        const pair = tail_spec == null and prompt_pair.wanted(o.settings.pair, o.settings.solo, world);
+        const joint_experts = pair and o.settings.pair_experts;
+        var pieces = try fw.Pieces.init(d, o.settings.pieces, pair);
+        errdefer pieces.deinit();
         const primary_layer_count: usize = if (tail_spec) |sp| sp.from else total_layers;
         const layers = try a.alloc(u32, primary_layer_count);
         for (layers, 0..) |*l, i| l.* = @intCast(i);
@@ -278,7 +278,7 @@ pub const Engine = struct {
         }
         try held_shares.fill(e);
         if (tail_spec) |sp| {
-            e.tail = try tail_mod.Tail.init(gpa, io, d, ctx, checkpoint, c, held, tail_layers, o.capacity, e.bp.rows, o.settings.tiled, o.settings.prompt_fixed_k, e.m.moe_direct, o.settings.kda_wide, o.settings.split, o.settings.ring, sp);
+            e.tail = try tail_mod.Tail.init(gpa, io, d, ctx, checkpoint, c, held, tail_layers, o.capacity, e.bp.rows, o.settings.tiled, o.settings.prompt_fixed_k, e.m.moe_direct, o.settings.kda_wide, o.settings.split, o.settings.ring, tg.rank, tg.world, o.settings.tp_direct, sp);
             try e.tail.?.fill(e);
         }
         errdefer if (e.tail) |t| t.deinit();
