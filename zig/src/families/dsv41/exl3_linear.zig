@@ -21,10 +21,34 @@ fn planN(l: weights.Linear) usize {
 }
 
 pub fn plan(k: usize, n: usize) struct { sk: u32, wk: u32 } {
-    const blocks = 192;
-    const min_tiles = 8;
     const kt = k / 16;
     const nb = n / 128;
+    const gb300 = if (std.c.getenv("TF_EXL3_GB300_PLAN")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (gb300) {
+        var sk: usize = 1;
+        var wk: usize = 4;
+        if (nb < 32) {
+            wk = 8;
+            while (nb * sk < 512 and sk < 64) sk *= 2;
+            while ((wk > 4 or sk > 1) and (kt % (sk * wk) != 0 or kt / (sk * wk) < 2)) {
+                if (sk > 1) sk /= 2 else if (wk > 4) wk = 4 else break;
+            }
+            return .{ .sk = @intCast(sk), .wk = @intCast(wk) };
+        }
+        if (nb >= 64) {
+            wk = if (kt <= 128) 4 else 8;
+            if (nb < 256 and kt <= 128 and kt % (2 * wk) == 0 and kt / (2 * wk) >= 4) sk = 2;
+            while ((wk > 4 or sk > 1) and (kt % (sk * wk) != 0 or kt / (sk * wk) < 4)) {
+                if (wk > 4) wk = 4 else if (sk > 1) sk /= 2 else break;
+            }
+            return .{ .sk = @intCast(sk), .wk = @intCast(wk) };
+        }
+        while (nb * sk < 384 and sk < 64) sk *= 2;
+        while (sk > 1 and (kt % (sk * wk) != 0 or kt / (sk * wk) < 4)) sk /= 2;
+        return .{ .sk = @intCast(sk), .wk = @intCast(wk) };
+    }
+    const blocks = 192;
+    const min_tiles = 8;
     var sk: usize = 1;
     var wk: usize = if (nb >= 64) 8 else 4;
     if (nb < 64) {

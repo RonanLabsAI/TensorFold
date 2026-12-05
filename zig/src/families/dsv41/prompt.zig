@@ -33,6 +33,8 @@ const exact = @import("exact.zig");
 const tri_index = @import("tri_index.zig");
 const idx_split = @import("idx_split.zig");
 const exl3_linear = @import("exl3_linear.zig");
+const fp8_linear = @import("fp8_linear.zig");
+const mxfp4_experts = @import("mxfp4_experts.zig");
 const prompt2d = @import("prompt2d.zig");
 const rdma = @import("rdma.zig");
 
@@ -160,6 +162,8 @@ pub const Engine = struct {
     pf: *const exl3_prefill.Kernels,
     lin: *const exl3_linear.Kernels,
     ex: *const exl3_experts.Kernels,
+    fp8: ?*const fp8_linear.Kernels = null,
+    mx: ?*const mxfp4_experts.Kernels = null,
     ops: *const ops.Ops,
     exact: *const exact.Exact,
     c: *const Config,
@@ -290,6 +294,7 @@ pub const Chunk = struct {
     // Model._moe_scratch's decode scratch: windows under 64 rows (a prompt's small chunk, every decode round), one for
     // every layer of the same slots and experts, its epoch carried from call to call
     xsd: exl3_experts.DecodeScratch,
+    mxs: mxfp4_experts.Scratch = .{},
     gl: u64, // fp32 [16, D / 256, experts]: rowmm_gate's chunk sums (chunks of up to 16 rows)
     cidxp: u64 = 0, // int64 [cap, index_topk + 16]: the selection padded with -1 to whole 16-column tiles
     // Engram (zero when no layer has it)
@@ -459,14 +464,21 @@ pub const Chunk = struct {
             try rg.take(a, 2, &ch.kv, cap * en * 2);
             break;
         }
-        const sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width + if (ex.rest) |r| r.width else 0, ex.count); // parity: the pack
-        ch.xs.rows = cap;
-        ch.xs.slots = sl;
-        const shared = [_]?u8{ 2, 3, 2, 0, null, null, null, null, null, null, null }; // xg, xu, xd, z: the regions'
-        inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d" }, 0..) |f, j| {
-            if (shared[j]) |g| try rg.take(a, g, &@field(ch.xs, f), sz[j]) else @field(ch.xs, f) = try a.take(sz[j]);
+        ch.mxs = .{};
+        if (c.quant == .fp8_mxfp4) {
+            ch.xs = std.mem.zeroes(exl3_experts.Scratch);
+            ch.xsd = std.mem.zeroes(exl3_experts.DecodeScratch);
+            ch.mxs = try initMxfp4Scratch(e, a, cap, c.top_k, ex.dims, ex.width, ex.count - 1);
+        } else {
+            const sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width + if (ex.rest) |r| r.width else 0, ex.count); // parity: the pack
+            ch.xs.rows = cap;
+            ch.xs.slots = sl;
+            const shared = [_]?u8{ 2, 3, 2, 0, null, null, null, null, null, null, null }; // xg, xu, xd, z: the regions'
+            inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d" }, 0..) |f, j| {
+                if (shared[j]) |g| try rg.take(a, g, &@field(ch.xs, f), sz[j]) else @field(ch.xs, f) = try a.take(sz[j]);
+            }
+            ch.xsd = try decodeScratch(e, a, ex, sl);
         }
-        ch.xsd = try decodeScratch(e, a, ex, sl);
         if (e.two) |t| try t.clearRest(e); // parity: the rest launches' grouping starts empty
         ch.gl = try a.take(16 * (d / 256) * c.experts * 4);
         // prefill.Workspace: the largest prompt GEMM's rotated input and W_q (fp16) over every layer, and the Hadamard
@@ -522,7 +534,7 @@ pub const Chunk = struct {
                 kv_k += lay.wkv.k;
             }
             max_gk = @max(max_gk, kv_k);
-            max_gz = @max(max_gz, exl3_linear.zFloats(kv[0..ds.blocks.len], 128));
+            max_gz = @max(max_gz, @max(exl3_linear.zFloats(kv[0..ds.blocks.len], 128), fp8_linear.zFloats(kv[0..ds.blocks.len], 128)));
             try addLinear(e, &ch, a, ds.main_proj, &max_gk, &max_gz);
         }
         try rg.take(a, 1, &ch.taps, @max(c.dspark_taps.slice().len, 1) * cap * d * 2);
@@ -530,9 +542,12 @@ pub const Chunk = struct {
         ch.gz = try a.take(@max(max_gz, 1) * 4);
         try rg.place(a);
         // the scratch as experts.py makes it: zeros, the member lists -1
-        const xs = ch.xs;
-        for ([_]u64{ xs.xg, xs.xu, xs.xd, xs.z, xs.no_y, xs.ids, xs.count, xs.counts }, [_]usize{ sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7] }) |p, n| try fill(e, p, 0, n);
-        try fill32(e, xs.members, 0xffffffff, sz[8] / 4);
+        if (c.quant != .fp8_mxfp4) {
+            const xs = ch.xs;
+            const sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width + if (ex.rest) |r| r.width else 0, ex.count);
+            for ([_]u64{ xs.xg, xs.xu, xs.xd, xs.z, xs.no_y, xs.ids, xs.count, xs.counts }, [_]usize{ sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7] }) |p, n| try fill(e, p, 0, n);
+            try fill32(e, xs.members, 0xffffffff, sz[8] / 4);
+        }
         try fill(e, ch.neg, 0xff, cap * 8);
         var had: [128 * 128]u16 = undefined;
         exl3_prefill.hadamard(&had);
@@ -546,11 +561,20 @@ pub const Chunk = struct {
 fn layerLinears(e: *const Engine, ch: *Chunk, a: *Arena, lay: weights.Layer, max_gk: *usize, max_gz: *usize) !void {
     const in_group = [_]weights.Linear{ lay.wq_a, lay.wkv };
     max_gk.* = @max(max_gk.*, lay.wq_a.k + lay.wkv.k);
-    max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&in_group, 128));
+    max_gz.* = @max(max_gz.*, @max(exl3_linear.zFloats(&in_group, 128), fp8_linear.zFloats(&in_group, 128)));
+    if (lay.comp_wkv) |ck| {
+        if (lay.comp_wgate) |cg| {
+            const cg_arr = [_]weights.Linear{ lay.wq_a, lay.wkv, ck, cg };
+            max_gz.* = @max(max_gz.*, fp8_linear.zFloats(&cg_arr, 128));
+        } else {
+            const cg_arr = [_]weights.Linear{ lay.wq_a, lay.wkv, ck };
+            max_gz.* = @max(max_gz.*, fp8_linear.zFloats(&cg_arr, 128));
+        }
+    }
     var wo_k: usize = 0;
     for (lay.wo_a[0..lay.groups]) |wo| wo_k += wo.k;
     max_gk.* = @max(max_gk.*, wo_k);
-    max_gz.* = @max(max_gz.*, exl3_linear.zFloats(lay.wo_a[0..lay.groups], 128));
+    max_gz.* = @max(max_gz.*, @max(exl3_linear.zFloats(lay.wo_a[0..lay.groups], 128), fp8_linear.zFloats(lay.wo_a[0..lay.groups], 128)));
     var ls: [16]?weights.Linear = @splat(null);
     ls[0] = lay.wq_a;
     ls[1] = lay.wkv;
@@ -572,13 +596,25 @@ fn layerLinears(e: *const Engine, ch: *Chunk, a: *Arena, lay: weights.Layer, max
 /// left zero by each launch).
 fn addLinear(e: *const Engine, ch: *Chunk, a: *Arena, l: weights.Linear, max_gk: *usize, max_gz: *usize) !void {
     max_gk.* = @max(max_gk.*, l.k);
-    max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&[_]weights.Linear{l}, 128));
+    max_gz.* = @max(max_gz.*, @max(exl3_linear.zFloats(&[_]weights.Linear{l}, 128), fp8_linear.zFloats(&[_]weights.Linear{l}, 128)));
     if (ch.n_counters == ch.counters.len) return error.TooManyLinears;
     const bytes = 8 * (l.n / 128) * 4;
     const ptr = try a.take(bytes);
     try fill(e, ptr, 0, bytes);
     ch.counters[ch.n_counters] = .{ .words = l.words, .ptr = ptr };
     ch.n_counters += 1;
+}
+
+/// Allocate and zero-initialize scratch for MXFP4 routed + FP8 shared experts.
+pub fn initMxfp4Scratch(e: *const Engine, a: *Arena, max_rows: usize, top_k: usize, d: usize, i: usize, e_routed: usize) !mxfp4_experts.Scratch {
+    const sz = mxfp4_experts.Scratch.sizes(max_rows, top_k, d, i, e_routed);
+    var sc: mxfp4_experts.Scratch = .{ .max_rows = max_rows, .max_e = e_routed };
+    inline for (.{ "active_ids", "active_count", "member_off", "member_cnt", "expert_off", "counts", "members", "xd", "y_routed", "z_gu", "cnt_gu", "xd_sh", "g_sh", "u_sh", "y_sh", "z_sh", "cnt_sh" }, 0..) |f, j| {
+        const ptr = try a.take(sz[j]);
+        @field(sc, f) = ptr;
+        if (j == 10 or j == 16) try fill(e, ptr, 0, sz[j]); // cnt_gu, cnt_sh must start zeroed
+    }
+    return sc;
 }
 
 /// Model._moe_scratch's decode scratch: experts.py Scratch(rows=max(n, 64), prompt=False), zeros but its member lists'
@@ -627,6 +663,17 @@ pub fn counterOf(ch: *const Chunk, l: weights.Linear) !u64 {
 /// TF_EXL3_PDL and TF_EXL3_L2_DISCARD).
 pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType) !void {
     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
+    if (ls[0].is_fp8) {
+        // Wide BF16 head at M > 16 runs fastest directly through cuBLAS BF16 Tensor Core GEMM
+        if (ls.len == 1 and ls[0].suh == 0 and m > 16) {
+            return e.blas.linearBf16Strided(xs[0], ldxs[0], ls[0].words, outs[0], ldos[0], types[0] == .f32, m, ls[0].k, ls[0].n);
+        }
+        var calls: [8]exl3_linear.Call = undefined;
+        for (ls, 0..) |l, i| {
+            calls[i] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = 0, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
+        }
+        return fp8_linear.glinear(e.fp8.?, e.s, calls[0..ls.len], m, ch.gz, true);
+    }
     var calls: [8]exl3_linear.Call = undefined;
     var off: usize = 0;
     for (ls, 0..) |l, i| {
@@ -642,6 +689,7 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
 pub fn groupedRotated(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl3_linear.Call) !void {
     if (m == 0 or m > 128 or calls.len > exl3_linear.gmax) return error.NotADecodeWindow;
     for (calls) |*c| c.counters = try counterOf(ch, c.layer);
+    if (calls[0].layer.is_fp8) return fp8_linear.glinear(e.fp8.?, e.s, calls, m, ch.gz, true);
     try exl3_linear.glinear(e.lin, e.s, calls, m, ch.gz, true, true);
 }
 
@@ -784,6 +832,16 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 
 /// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond 128 rows, the layer's own group (GROUPED) up to 128.
 fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
+    if (l.is_fp8) {
+        if (m > 128 or (l.suh == 0 and m > 16)) {
+            return fp8_linear.prefill(e.fp8.?, e.blas, e.s, ch.ws.w, l, x, ldx, out, out_type == .fp32, os, m);
+        }
+        const dt: exl3_linear.DType = switch (out_type) {
+            .bf16 => .bf16,
+            .fp32 => .f32,
+        };
+        return grouped(e, ch, m, &.{l}, &.{x}, &.{ldx}, &.{out}, &.{os}, &.{dt});
+    }
     if (m > 128) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
     const dt: exl3_linear.DType = switch (out_type) {
         .bf16 => .bf16,
@@ -1180,6 +1238,9 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
         try tri_norm.route(e.t, ch.logits, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
     }
     try routeSpans(e, ch, lay, shared_id, sl, kc);
+    if (lay.experts.mxfp4 != null) {
+        return mxfp4_experts.prompt(e.mx.?, e.fp8.?, e.blas, e.s, ch.ws.w, lay.experts, ch.mxs, ch.x, d, ch.pick, ch.wts, ch.pm, n, sl, c.swiglu_limit);
+    }
     if (e.two) |t| return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
     // routed(): a chunk of fewer than EXACT_ROWS rows takes the decode window's fused path and scratch
     if (n < exl3_experts.exact_rows) return exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);

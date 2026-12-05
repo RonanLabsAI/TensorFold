@@ -38,7 +38,11 @@ pub const Ids = struct {
     }
 };
 
+/// Checkpoint quantization format: EXL3 mul1 or official DeepSeek-V4.1 FP8 (32x32 UE8M0) + MXFP4 (E2M1 + UE8M0) experts.
+pub const QuantFormat = enum { exl3, fp8_mxfp4 };
+
 pub const Config = struct {
+    quant: QuantFormat = .exl3,
     layers: usize,
     draft_layers: usize,
     hidden: usize,
@@ -158,12 +162,13 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8, why: *Why) !Config {
         why.set("config.json's model_type is {f}, not deepseek_v41", .{std.json.fmt(mt, .{})});
         return error.NotDeepSeekV41;
     }
-    try quantization(top, why);
+    const quant = try quantization(top, why);
     const o = if (top.get("text_config")) |t| (if (t == .object) t.object else top) else top;
     const rope_v = try field(o, "rope_scaling");
     if (rope_v != .object) return error.BadConfig;
     const rope = rope_v.object;
     var c = Config{
+        .quant = quant,
         .layers = try int(o, "num_hidden_layers"),
         .draft_layers = try int(o, "num_nextn_predict_layers"),
         .hidden = try int(o, "hidden_size"),
@@ -240,22 +245,38 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8, why: *Why) !Config {
     return c;
 }
 
-/// The EXL3 checkpoint our kernels read: quant_method exl3, the mul1 codebook.
-fn quantization(top: std.json.ObjectMap, why: *Why) !void {
+/// Supported checkpoint quantizations: EXL3 mul1 or official FP8 (32x32 UE8M0) + MXFP4 experts.
+fn quantization(top: std.json.ObjectMap, why: *Why) !QuantFormat {
     const q = top.get("quantization_config") orelse {
-        why.set("config.json declares no quantization_config; the native DeepSeek-V4.1 kernels read EXL3 checkpoints", .{});
+        why.set("config.json declares no quantization_config; expected exl3 (mul1) or fp8 (ue8m0 + fp4 experts)", .{});
         return error.UnsupportedQuantization;
     };
     const m = if (q == .object) q.object.get("quant_method") else null;
-    if (m == null or m.? != .string or !std.mem.eql(u8, m.?.string, "exl3")) {
-        why.set("config.json's quant_method is not exl3; the native DeepSeek-V4.1 kernels read EXL3 checkpoints", .{});
+    if (m == null or m.? != .string) {
+        why.set("config.json's quant_method is missing; expected exl3 or fp8", .{});
         return error.UnsupportedQuantization;
     }
-    const cb = q.object.get("codebook");
-    if (cb == null or cb.? != .string or !std.mem.eql(u8, cb.?.string, "mul1")) {
-        why.set("config.json's EXL3 codebook is not mul1; the served kernels were built for mul1", .{});
+    if (std.mem.eql(u8, m.?.string, "exl3")) {
+        const cb = q.object.get("codebook");
+        if (cb == null or cb.? != .string or !std.mem.eql(u8, cb.?.string, "mul1")) {
+            why.set("config.json's EXL3 codebook is not mul1; the served kernels were built for mul1", .{});
+            return error.UnsupportedQuantization;
+        }
+        return .exl3;
+    }
+    if (std.mem.eql(u8, m.?.string, "fp8")) {
+        const sf = q.object.get("scale_fmt");
+        const ed = q.object.get("expert_dtype");
+        if (sf != null and sf.? == .string and std.mem.eql(u8, sf.?.string, "ue8m0") and
+            ed != null and ed.? == .string and std.mem.eql(u8, ed.?.string, "fp4"))
+        {
+            return .fp8_mxfp4;
+        }
+        why.set("config.json's fp8 quantization requires scale_fmt=ue8m0 and expert_dtype=fp4", .{});
         return error.UnsupportedQuantization;
     }
+    why.set("config.json's quant_method is neither exl3 nor fp8+mxfp4", .{});
+    return error.UnsupportedQuantization;
 }
 
 /// The shapes the served kernels and our TP2 split (DESIGN.md section 2) are built for.

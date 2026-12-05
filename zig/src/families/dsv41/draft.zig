@@ -22,6 +22,8 @@ const tri_attn = @import("tri_attn.zig");
 const tri_markov = @import("tri_markov.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
+const fp8_linear = @import("fp8_linear.zig");
+const mxfp4_experts = @import("mxfp4_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
 const draft2d = @import("draft2d.zig");
 
@@ -209,6 +211,7 @@ pub const Drafter = struct {
     gm: u64,
     xsd: exl3_experts.DecodeScratch,
     xs: exl3_experts.Scratch, // a pass of EXACT_ROWS rows or more (13+ streams): the chunk path on a scratch of its own (d48)
+    mxs: mxfp4_experts.Scratch = .{},
     // the head
     xc: u64, // bf16 [R, D]: the collapsed streams (pre-norm: the confidence head reads them)
     xn: u64,
@@ -304,8 +307,13 @@ pub const Drafter = struct {
         dr.pm = try a.take(R * d * 4);
         dr.gm = try a.take(e.world * R * d * 4);
         // Model._moe_scratch(("moe", top-k + 1, the stages' experts, decode)): one decode scratch of their own
-        dr.xsd = try prompt.decodeScratch(e, a, b0.experts, dr.slots_moe);
-        {
+        dr.mxs = .{};
+        if (c.quant == .fp8_mxfp4) {
+            dr.xsd = std.mem.zeroes(exl3_experts.DecodeScratch);
+            dr.xs = std.mem.zeroes(exl3_experts.Scratch);
+            dr.mxs = try prompt.initMxfp4Scratch(e, a, R, dr.topk, b0.experts.dims, b0.experts.width, b0.experts.count - 1);
+        } else {
+            dr.xsd = try prompt.decodeScratch(e, a, b0.experts, dr.slots_moe);
             const ex = b0.experts;
             const sz = exl3_experts.Scratch.sizes(R, dr.slots_moe, ex.dims, ex.width, ex.count);
             dr.xs.rows = R;
@@ -514,7 +522,7 @@ pub const Drafter = struct {
             pending = dr.ga;
             h = try dr.mix(e, h, &spare, &pending, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, R);
             try Probe.check(probe, .moe_in, j, dr.x);
-            try dr.moe(e, j, R);
+            try dr.moe(e, ch, j, R);
             try Probe.check(probe, .moe_out, j, dr.pm);
             if (e.two) |tw| try tw.pairGather(e, dr.pm, dr.gm, R, d, 4) else try e.gatherF32(dr.pm, dr.gm, R * d);
             try Probe.check(probe, .moe_gather, j, dr.gm);
@@ -574,14 +582,24 @@ pub const Drafter = struct {
         const pos = dr.row(1);
         // attn_in(comp=False): wq_a and wkv, one group
         try prompt.grouped(e, ch, R, &.{ lay.wq_a, lay.wkv }, &.{ dr.x, dr.x }, &.{ c.hidden, c.hidden }, &.{ dr.qa, dr.ykv }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
-        // q_proj with rope (rot_q): q's RMSNorm writes wq_b's rotated rows; wq_b's epilogue applies q's RoPE
-        const rot = [_]tri_norm.Rot{.{ .suh = lay.wq_b.suh, .h = dr.xhq }};
-        try tri_norm.rmsnormRot(t, dr.qa, lay.wq_a.n, lay.q_norm, c.eps, &rot, dr.qr, lay.wq_a.n, R, lay.wq_a.n);
-        var qc = [_]exl3_linear.Call{.{ .layer = lay.wq_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = dr.xhq, .y = dr.q, .ldy = @intCast(lay.wq_b.n), .y_dtype = .bf16, .counters = 0, .rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd) } }};
-        try prompt.groupedRotated(e, ch, R, &qc);
+        if (c.quant == .fp8_mxfp4) {
+            try tri_basic.rmsnorm(t, dr.qa, lay.wq_a.n, lay.q_norm, dr.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
+            var qc = [_]exl3_linear.Call{.{ .layer = lay.wq_b, .x = dr.qr, .ldx = @intCast(lay.wq_a.n), .x_dtype = .bf16, .xh = 0, .y = dr.q, .ldy = @intCast(lay.wq_b.n), .y_dtype = .bf16, .counters = 0, .rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd) } }};
+            try prompt.groupedRotated(e, ch, R, &qc);
+        } else {
+            // q_proj with rope (rot_q): q's RMSNorm writes wq_b's rotated rows; wq_b's epilogue applies q's RoPE
+            const rot = [_]tri_norm.Rot{.{ .suh = lay.wq_b.suh, .h = dr.xhq }};
+            try tri_norm.rmsnormRot(t, dr.qa, lay.wq_a.n, lay.q_norm, c.eps, &rot, dr.qr, lay.wq_a.n, R, lay.wq_a.n);
+            var qc = [_]exl3_linear.Call{.{ .layer = lay.wq_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = dr.xhq, .y = dr.q, .ldy = @intCast(lay.wq_b.n), .y_dtype = .bf16, .counters = 0, .rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd) } }};
+            try prompt.groupedRotated(e, ch, R, &qc);
+        }
         // the block rows' keys: normed and roped, stored nowhere (ring row -1)
         const plane_rows = pool.slots * pool.ring;
-        try tri_norm.kvNormRope(t, dr.ykv, lay.kv_norm, rope.cos, rope.sin, pos, pool.rings[j], plane_rows, dr.row(5), c.eps, true, rd, dr.kvb, R, hd);
+        if (c.quant == .fp8_mxfp4) {
+            try fp8_linear.kvNormRope(e.fp8.?, e.s, dr.ykv, lay.kv_norm, rope.cos, rope.sin, pos, pool.rings[j], plane_rows, dr.row(5), c.eps, true, rd, dr.kvb, R, hd);
+        } else {
+            try tri_norm.kvNormRope(t, dr.ykv, lay.kv_norm, rope.cos, rope.sin, pos, pool.rings[j], plane_rows, dr.row(5), c.eps, true, rd, dr.kvb, R, hd);
+        }
         // each row sees its stream's 128 newest absorbed positions (to q0 - 1) and every block row of its stream
         try tri_attn.sparseAttn(t, .{
             .q = dr.q,
@@ -605,28 +623,48 @@ pub const Drafter = struct {
             .ring_rows = pool.ring,
             .parts = .{ .pm = dr.pm_, .pl = dr.pl_, .po = dr.po_ },
         });
-        try tri_norm.ropeHeads(t, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
+        if (c.quant == .fp8_mxfp4) {
+            try fp8_linear.ropeHeads(e.fp8.?, e.s, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
+        } else {
+            try tri_norm.ropeHeads(t, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
+        }
         // wo_ab: wo_a's inputs rotated from o's column blocks, its epilogue writing wo_b's rotated rows; wo_b (fp32)
-        var calls: [exl3_linear.gmax]exl3_linear.Call = undefined;
         const uw = lay.groups * lay.wo_a[0].n;
         const gw = hl * hd / lay.groups;
-        var col: usize = 0;
-        var off: usize = 0;
-        for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-            calls[gi] = .{ .layer = wo, .x = dr.o + gi * gw * 2, .ldx = @intCast(hl * hd), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = dr.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = try prompt.counterOf(ch, wo), .rot = .{ .suh = lay.wo_b.suh, .xh = dr.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) } };
-            col += wo.n;
-            off += R * wo.k;
+        if (c.quant == .fp8_mxfp4) {
+            var xs: [4]u64 = undefined;
+            var outs: [4]u64 = undefined;
+            var col: usize = 0;
+            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                xs[gi] = dr.o + gi * gw * 2;
+                outs[gi] = dr.u + col * 2;
+                col += wo.n;
+            }
+            const lds = [_]usize{ hl * hd, hl * hd, hl * hd, hl * hd };
+            const oss = [_]usize{ uw, uw, uw, uw };
+            const dts = [_]exl3_linear.DType{ .bf16, .bf16, .bf16, .bf16 };
+            try prompt.grouped(e, ch, R, lay.wo_a[0..lay.groups], xs[0..lay.groups], lds[0..lay.groups], outs[0..lay.groups], oss[0..lay.groups], dts[0..lay.groups]);
+            try prompt.grouped(e, ch, R, &.{lay.wo_b}, &.{dr.u}, &.{uw}, &.{dr.pa}, &.{lay.wo_b.n}, &.{.f32});
+        } else {
+            var calls: [exl3_linear.gmax]exl3_linear.Call = undefined;
+            var col: usize = 0;
+            var off: usize = 0;
+            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                calls[gi] = .{ .layer = wo, .x = dr.o + gi * gw * 2, .ldx = @intCast(hl * hd), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = dr.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = try prompt.counterOf(ch, wo), .rot = .{ .suh = lay.wo_b.suh, .xh = dr.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) } };
+                col += wo.n;
+                off += R * wo.k;
+            }
+            try exl3_linear.rotMany(e.lin, e.s, calls[0..lay.groups], R, true);
+            try exl3_linear.glinear(e.lin, e.s, calls[0..lay.groups], R, ch.gz, true, true);
+            var cb = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = dr.xb, .y = dr.pa, .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
+            try prompt.groupedRotated(e, ch, R, &cb);
         }
-        try exl3_linear.rotMany(e.lin, e.s, calls[0..lay.groups], R, true);
-        try exl3_linear.glinear(e.lin, e.s, calls[0..lay.groups], R, ch.gz, true, true);
-        var cb = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = dr.xb, .y = dr.pa, .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
-        try prompt.groupedRotated(e, ch, R, &cb);
     }
 
     /// Model.moe(lay, x, topk) of a pass's rows: the gate's chunk sums (rowmm_gate; past decode_rows rows the gate's fp32
     /// matmul), the routing at the stages' top-k with the shared expert in every row's last slot, the routed experts'
     /// decode path on the stages' own scratch.
-    fn moe(dr: *Drafter, e: *const Engine, j: usize, R: usize) !void {
+    fn moe(dr: *Drafter, e: *const Engine, ch: *const Chunk, j: usize, R: usize) !void {
         const c = e.c;
         const lay = dr.ds.blocks[j];
         const ne: usize = lay.experts.count - 1;
@@ -639,6 +677,9 @@ pub const Drafter = struct {
             try e.blas.xwT(dr.xf, dr.gate_f[j], dr.gl, R, c.hidden, ne);
         }
         try tri_norm.route(e.t, dr.gl, kc, lay.gate_b, dr.topk, c.routed_scaling, lay.experts.count - 1, dr.pick, dr.mw, R, ne, dr.slots_moe);
+        if (lay.experts.mxfp4 != null) {
+            return mxfp4_experts.prompt(e.mx.?, e.fp8.?, e.blas, e.s, ch.ws.w, lay.experts, dr.mxs, dr.x, c.hidden, dr.pick, dr.mw, dr.pm, R, dr.slots_moe, c.swiglu_limit);
+        }
         // routed(): fewer than EXACT_ROWS rows take the decode window's fused path, more the chunk's (13+ streams)
         if (R < exl3_experts.exact_rows) return exl3_experts.decode(e.ex, e.s, lay.experts, dr.xsd, dr.x, c.hidden, dr.pick, dr.mw, dr.pm, R, c.swiglu_limit);
         try exl3_experts.prompt(e.ex, e.s, lay.experts, dr.xs, dr.x, c.hidden, dr.pick, dr.mw, dr.pm, R, c.swiglu_limit);

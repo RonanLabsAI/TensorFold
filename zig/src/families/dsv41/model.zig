@@ -21,6 +21,8 @@ const exl3_prefill = @import("exl3_prefill.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const exl3_experts2d = @import("exl3_experts2d.zig");
+const fp8_linear = @import("fp8_linear.zig");
+const mxfp4_experts = @import("mxfp4_experts.zig");
 const ops_mod = @import("ops.zig");
 const exact = @import("exact.zig");
 const cublas = @import("cublas.zig");
@@ -39,8 +41,8 @@ pub const resume_rows = 2048;
 pub const max_streams = draft.max_streams;
 /// The pool's streams when unset (--parallel 4).
 pub const max_streams_default = draft.default_streams;
-/// The RDMA ring's slot (the served 4.25 MiB: a 16-row round's logits half fits).
-pub const ring_bytes = 4456448;
+/// The RDMA ring's slot (17 MiB: fits up to 64-row rounds' FP32 logits half = 16.55 MB).
+pub const ring_bytes = 17 * 1024 * 1024;
 
 pub const Options = struct {
     model_dir: []const u8, // config.json
@@ -109,6 +111,8 @@ pub const Model = struct {
     pf: exl3_prefill.Kernels,
     lg: exl3_linear.Kernels,
     exk: exl3_experts.Kernels,
+    fp8k: ?fp8_linear.Kernels = null,
+    mxk: ?mxfp4_experts.Kernels = null,
     ops: ops_mod.Ops,
     ex: exact.Exact,
     par: ?exl3_experts2d.ParKernels, // the parity split's one-launch gate / up (parOne)
@@ -200,6 +204,11 @@ pub const Model = struct {
         m.pool_cap = o.pool;
         m.ctx_cap = if (o.context != 0) @min(o.context, o.pool) else o.pool;
         m.fill_slot = 0;
+        m.fill_seq = &.{};
+        m.ahead = null;
+        m.next_rows = chunk_rows;
+        m.fp8k = null;
+        m.mxk = null;
         m.prof = false;
         m.timer = null;
         m.ptimer = null;
@@ -285,6 +294,10 @@ pub const Model = struct {
         m.exk = try exl3_experts.Kernels.load(d, try readKit(a, io, o.kit_dir, "experts.cubin"), try readKit(a, io, o.kit_dir, "experts_cb.cubin"), exl3_linear.codebook_mul1);
         errdefer m.exk.unload();
         if (!cuda.kernels.available) return error.NoKernelImages;
+        m.fp8k = if (c.quant == .fp8_mxfp4) try fp8_linear.Kernels.load(d, cuda.kernels.dsv41_fp8) else null;
+        errdefer if (m.fp8k) |*x| x.unload();
+        m.mxk = if (c.quant == .fp8_mxfp4) try mxfp4_experts.Kernels.load(d, cuda.kernels.dsv41_mxfp4_experts) else null;
+        errdefer if (m.mxk) |*x| x.unload();
         m.ops = try ops_mod.Ops.load(d, cuda.kernels.torch_pointwise, cuda.kernels.torch_movement, cuda.kernels.dsv41_ops);
         errdefer m.ops.unload();
         m.ex = try exact.Exact.load(d, cuda.kernels.dsv41_torch);
@@ -332,11 +345,11 @@ pub const Model = struct {
                 var devices: std.ArrayList([]const u8) = .empty;
                 var dit = std.mem.splitScalar(u8, devs, ',');
                 while (dit.next()) |x| try devices.append(a, x);
-                m.rdma_rings = try ring2d.Rings.open(gpa, d, try rdma.Kernels.load(m.rdma_mod.?), devices.items, o.rank, .{ .max_bytes = ring_bytes, .gid_index = 5 }, &m.comm, m.stream);
+                m.rdma_rings = try ring2d.Rings.open(gpa, d, try rdma.Kernels.load(m.rdma_mod.?), devices.items, o.rank, .{ .max_bytes = ring_bytes, .gid_index = rdmaGidIndex() }, &m.comm, m.stream);
                 m.two.?.rings = &m.rdma_rings.?;
             }
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .fp8 = if (m.fp8k) |*x| x else null, .mx = if (m.mxk) |*x| x else null, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
         m.eng.round_rows = o.round_rows;
         if (m.par) |*x| m.eng.par = x;
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, m.ctx_cap); // a stream's keys at most
@@ -432,6 +445,8 @@ pub const Model = struct {
         m.arena.deinit();
         m.rope_buf.free();
         if (m.par) |*x| x.unload();
+        if (m.mxk) |*x| x.unload();
+        if (m.fp8k) |*x| x.unload();
         m.ex.unload();
         m.ops.unload();
         m.exk.unload();
@@ -460,11 +475,22 @@ pub const Model = struct {
         if (m.neighbor_gather) |*ng| try ng.check();
     }
 
+    /// Read RoCE GID index from TF_ROCE_GID_INDEX or NCCL_IB_GID_INDEX (default 5).
+    fn rdmaGidIndex() u8 {
+        for ([_][:0]const u8{ "TF_ROCE_GID_INDEX", "NCCL_IB_GID_INDEX" }) |k| {
+            if (std.c.getenv(k)) |v| {
+                const s = std.mem.span(v);
+                if (std.fmt.parseInt(u8, s, 10)) |n| return n else |_| {}
+            }
+        }
+        return 5;
+    }
+
     /// TP2's RDMA ring for the decode gathers: created on both ranks, the queue-pair infos exchanged over NCCL,
     /// connected, and started once both are (an all-gather as the barrier).
     pub fn openRing(gpa: std.mem.Allocator, d: *const cuda.Driver, k: rdma.Kernels, devices: []const []const u8, rank: u32, comm: *const comm_mod.Comm, stream: cuda.Stream) !*rdma.Ring {
         if (comm.world != 2) return error.NotTwoRanks;
-        const r = try rdma.Ring.create(gpa, d, k, devices, rank, 2, .{ .max_bytes = ring_bytes, .gid_index = 5 });
+        const r = try rdma.Ring.create(gpa, d, k, devices, rank, 2, .{ .max_bytes = ring_bytes, .gid_index = rdmaGidIndex() });
         errdefer r.destroy(gpa);
         const per = @sizeOf(rdma.Info);
         const mine = [2]rdma.Info{ r.info(0), r.info(1) };

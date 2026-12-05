@@ -107,10 +107,13 @@ fn dtypeOf(d: st.DType) !DType {
         .bf16 => .bf16,
         .f16 => .f16,
         .f32 => .f32,
+        .i8 => .i8,
         .i16 => .i16,
         .i32 => .i32,
         .i64 => .i64,
         .u8 => .u8,
+        .f8_e4m3 => .f8e4m3,
+        .f8_e8m0 => .f8e8m0,
         else => error.UnsupportedDType,
     };
 }
@@ -119,7 +122,7 @@ const Source = struct { t: st.Tensor, name: []const u8 };
 
 fn source(sh: *const Shards, k: Key, buf: []u8) !Source {
     const name = if (!k.exl3) k.name else blk: {
-        const tail = if (std.mem.eql(u8, k.part, "tr")) "trellis" else if (std.mem.eql(u8, k.part, "suh")) "suh" else if (std.mem.eql(u8, k.part, "svh")) "svh" else return error.BadKey;
+        const tail = if (std.mem.eql(u8, k.part, "tr")) "trellis" else if (std.mem.eql(u8, k.part, "suh")) "suh" else if (std.mem.eql(u8, k.part, "svh")) "svh" else if (std.mem.eql(u8, k.part, "w")) "weight" else if (std.mem.eql(u8, k.part, "s") or std.mem.eql(u8, k.part, "ms")) "scale" else return error.BadKey;
         break :blk try std.fmt.bufPrint(buf, "{s}.{s}", .{ k.name, tail });
     };
     return .{ .t = sh.get(name) orelse return error.MissingTensor, .name = name };
@@ -138,7 +141,21 @@ pub fn describe(sh: *const Shards, key: []const u8) !Slice {
             if (k.cols) |c| out.shape[1] = (c[1] - c[0]) / 16;
         } else if (std.mem.eql(u8, k.part, "suh")) {
             if (k.rows) |r| out.shape[0] = r[1] - r[0];
-        } else if (k.cols) |c| out.shape[0] = c[1] - c[0];
+        } else if (std.mem.eql(u8, k.part, "svh")) {
+            if (k.cols) |c| out.shape[0] = c[1] - c[0];
+        } else if (std.mem.eql(u8, k.part, "w")) {
+            if (out.rank != 2) return error.UnexpectedTensor;
+            if (k.cols) |c| out.shape[0] = c[1] - c[0];
+            if (k.rows) |r| out.shape[1] = if (s.t.dtype == .i8) (r[1] - r[0]) / 2 else (r[1] - r[0]);
+        } else if (std.mem.eql(u8, k.part, "s")) {
+            if (out.rank != 2) return error.UnexpectedTensor;
+            if (k.cols) |c| out.shape[0] = (c[1] - c[0]) / 32;
+            if (k.rows) |r| out.shape[1] = (r[1] - r[0]) / 32;
+        } else if (std.mem.eql(u8, k.part, "ms")) {
+            if (out.rank != 2) return error.UnexpectedTensor;
+            if (k.cols) |c| out.shape[0] = c[1] - c[0];
+            if (k.rows) |r| out.shape[1] = (r[1] - r[0]) / 32;
+        } else return error.BadKey;
     }
     var n: usize = out.dtype.size();
     for (out.shape[0..out.rank]) |d| n *= d;
@@ -179,9 +196,30 @@ pub fn readFrom(sh: *const Shards, key: []const u8, bytes: ?[]const u8, out: []u
         const from = try dtypeOf(t.dtype);
         if (k.dtype == null or k.dtype.? == from) return @memcpy(out, t.bytes);
         if (from == .f16 and k.dtype.? == .f32) return widenHalf(t.bytes, out);
+        if (from == .bf16 and k.dtype.? == .f32) return widenBf16(t.bytes, out);
+        if (from == .bf16 and k.dtype.? == .f16) return bf16ToHalf(t.bytes, out);
         return error.UnsupportedConversion;
     }
     const es = (try dtypeOf(t.dtype)).size();
+    if (std.mem.eql(u8, k.part, "w") or std.mem.eql(u8, k.part, "s") or std.mem.eql(u8, k.part, "ms")) {
+        const is_s = std.mem.eql(u8, k.part, "s");
+        const is_ms = std.mem.eql(u8, k.part, "ms");
+        const n0 = if (k.cols) |c| (if (is_s) c[0] / 32 else c[0]) else 0;
+        const n1 = if (k.cols) |c| (if (is_s) c[1] / 32 else c[1]) else t.dim(0);
+        const k_div: usize = if (is_s or is_ms) 32 else if (t.dtype == .i8) 2 else 1;
+        const k0 = if (k.rows) |r| r[0] / k_div else 0;
+        const k1 = if (k.rows) |r| r[1] / k_div else t.dim(1);
+        const src_row = t.dim(1) * es;
+        const dst_row = (k1 - k0) * es;
+        if (k0 == 0 and k1 == t.dim(1)) {
+            return @memcpy(out, t.bytes[n0 * src_row ..][0..out.len]);
+        }
+        const lo = k0 * es;
+        for (0..(n1 - n0)) |i| {
+            @memcpy(out[i * dst_row ..][0..dst_row], t.bytes[(n0 + i) * src_row + lo ..][0..dst_row]);
+        }
+        return;
+    }
     if (std.mem.eql(u8, k.part, "tr")) {
         const row = t.dim(1) * t.dim(2) * es; // one K tile row: every N tile's words
         const k0 = if (k.rows) |r| r[0] / 16 else 0;
@@ -207,6 +245,25 @@ fn widenHalf(src: []const u8, out: []u8) void {
     for (0..n) |i| {
         const h: f16 = @bitCast(std.mem.readInt(u16, src[2 * i ..][0..2], .little));
         std.mem.writeInt(u32, out[4 * i ..][0..4], @bitCast(@as(f32, h)), .little);
+    }
+}
+
+/// bf16 -> f32, exact (zero-extend low 16 mantissa bits).
+fn widenBf16(src: []const u8, out: []u8) void {
+    const n = src.len / 2;
+    for (0..n) |i| {
+        const b: u32 = std.mem.readInt(u16, src[2 * i ..][0..2], .little);
+        std.mem.writeInt(u32, out[4 * i ..][0..4], b << 16, .little);
+    }
+}
+
+/// bf16 -> f16, round-to-nearest-even via f32.
+fn bf16ToHalf(src: []const u8, out: []u8) void {
+    const n = src.len / 2;
+    for (0..n) |i| {
+        const b: u32 = std.mem.readInt(u16, src[2 * i ..][0..2], .little);
+        const f: f32 = @bitCast(b << 16);
+        std.mem.writeInt(u16, out[2 * i ..][0..2], @bitCast(@as(f16, @floatCast(f))), .little);
     }
 }
 

@@ -55,7 +55,7 @@ const rank_cache = @import("rank_cache.zig");
 const vision_mod = @import("vision.zig");
 
 pub const model_type = "deepseek_v41";
-pub const formats: []const []const u8 = &.{"exl3-mul1"};
+pub const formats: []const []const u8 = &.{ "exl3-mul1", "fp8-mxfp4" };
 /// The Python lane's default window; the server's --context moves it up to the model's 1,048,576.
 pub const default_context: i64 = 262144;
 pub const max_segments: u32 = 1;

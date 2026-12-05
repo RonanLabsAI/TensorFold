@@ -5,7 +5,7 @@ const exlr8_build = @import("exlr8.zig");
 const golden_build = @import("golden.zig");
 
 /// Each .cu in zig/kernels/cuda (`src`, else `name`) with the flags its Python extension passes in `extra_cuda_cflags`.
-const Kernel = struct { name: []const u8, flags: []const []const u8, src: ?[]const u8 = null, arch_specific: bool = false };
+const Kernel = struct { name: []const u8, flags: []const []const u8, src: ?[]const u8 = null, arch_specific: bool = false, sm103a: bool = false };
 
 /// The torch-op replacements' qualification flags (runs/006): no contraction, no flush to zero.
 const torch_ops = &[_][]const u8{ "-O3", "--fmad=false", "--ftz=false" };
@@ -62,6 +62,8 @@ const kernels = [_]Kernel{
     .{ .name = "dsv41_torch", .flags = torch_ops }, // ours: DeepSeek-V4.1 torch arithmetic at torch's rounding points
     .{ .name = "dsv41_rdma", .src = "dsv41/rdma_gather", .flags = &.{"-O3"} }, // ours: the decode gathers' RDMA kernel pair
     .{ .name = "dsv41_experts_par", .src = "dsv41/experts_par", .flags = &.{ "-O3", "-lineinfo" } }, // ours: the exl3 extension's gate / up with the parity split's rest in its grid (tensorfold_exl3_experts_v19's flags)
+    .{ .name = "dsv41_fp8", .flags = &.{ "-O3", "-DTF_NATIVE_FP_DECODE" }, .arch_specific = true, .sm103a = true }, // official FP8 (32x32 UE8M0) + BF16 dense linears (sm_103a native decode)
+    .{ .name = "dsv41_mxfp4_experts", .flags = &.{ "-O3", "-DTF_NATIVE_FP_DECODE" }, .arch_specific = true, .sm103a = true }, // official MXFP4 routed experts + FP8 shared expert (sm_103a native decode)
 };
 
 /// torch.utils.cpp_extension's own nvcc flags (torch 2.13): C++20 and which half/bf16 operators the headers define.
@@ -369,8 +371,9 @@ fn fatbin(b: *std.Build, nvcc: []const u8, version: std.Build.LazyPath, k: Kerne
     run.addArgs(k.flags);
     var it = std.mem.tokenizeScalar(u8, sms, ',');
     while (it.next()) |sm| {
-        // arch-specific features (the block-scaled FP4 mma) from sm_120 on; older targets build the trapping fallback
-        const a = if (k.arch_specific and (std.fmt.parseInt(u32, sm, 10) catch 0) >= 120) "a" else "";
+        // arch-specific features: sm_120a+ for arch_specific, plus sm_103a when sm103a is set
+        const sm_n = std.fmt.parseInt(u32, sm, 10) catch 0;
+        const a = if ((k.arch_specific and sm_n >= 120) or (k.sm103a and sm_n == 103)) "a" else "";
         run.addArg(b.fmt("-gencode=arch=compute_{s}{s},code=sm_{s}{s}", .{ sm, a, sm, a }));
     }
     run.addArgs(&.{ "-MD", "-MF" });

@@ -158,6 +158,26 @@ const Builder = struct {
         }
     }
 
+    /// Official FP8 (E4M3 + 32x32 UE8M0) linear: "{prefix}.weight" (part "w") and "{prefix}.scale" (part "s").
+    fn fp8(b: *Builder, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !void {
+        var buf: [256]u8 = undefined;
+        try b.out.append(b.a, .{ .key = try b.a.dupe(u8, try partKey(&buf, prefix, cols, rows, "w")), .dtype = .f8e4m3 });
+        try b.out.append(b.a, .{ .key = try b.a.dupe(u8, try partKey(&buf, prefix, cols, rows, "s")), .dtype = .f8e8m0 });
+    }
+
+    /// Official BF16 linear (head, compressor, indexer.wk): "{prefix}.weight" (part "w").
+    fn bf16Lin(b: *Builder, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !void {
+        var buf: [256]u8 = undefined;
+        try b.out.append(b.a, .{ .key = try b.a.dupe(u8, try partKey(&buf, prefix, cols, rows, "w")), .dtype = .bf16 });
+    }
+
+    /// Official MXFP4 expert projection: "{prefix}.weight" (I8 packed E2M1, part "w") and "{prefix}.scale" (UE8M0, part "ms").
+    fn mxfp4(b: *Builder, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !void {
+        var buf: [256]u8 = undefined;
+        try b.out.append(b.a, .{ .key = try b.a.dupe(u8, try partKey(&buf, prefix, cols, rows, "w")), .dtype = .i8 });
+        try b.out.append(b.a, .{ .key = try b.a.dupe(u8, try partKey(&buf, prefix, cols, rows, "ms")), .dtype = .f8e8m0 });
+    }
+
     fn fmt(b: *Builder, comptime f: []const u8, args: anytype) ![]const u8 {
         return std.fmt.allocPrint(b.a, f, args);
     }
@@ -167,11 +187,57 @@ const Builder = struct {
 fn block(b: *Builder, c: Config, s: Split, p: []const u8, i: usize, experts: usize) !void {
     const d = c.hidden;
     const gl = s.groups(c);
+    const is_fp8 = c.quant == .fp8_mxfp4;
     for ([_][]const u8{ "hc_attn", "hc_ffn" }) |hc| for ([_][]const u8{ "fn", "scale", "base" }) |part| {
         try b.plain(try b.fmt("{s}.{s}_{s}", .{ p, hc, part }), .f32);
     };
     try b.plain(try b.fmt("{s}.attn_norm.weight", .{p}), null);
     try b.plain(try b.fmt("{s}.ffn_norm.weight", .{p}), null);
+    if (is_fp8) {
+        try b.fp8(try b.fmt("{s}.attn.wq_a", .{p}), null, null);
+        try b.plain(try b.fmt("{s}.attn.q_norm.weight", .{p}), null);
+        try b.fp8(try b.fmt("{s}.attn.wq_b", .{p}), s.wqB(c), null);
+        try b.fp8(try b.fmt("{s}.attn.wkv", .{p}), null, null);
+        try b.plain(try b.fmt("{s}.attn.kv_norm.weight", .{p}), null);
+        try b.plain(try b.fmt("{s}.attn.attn_sink", .{p}), .f32);
+        const ga = s.woAGroups(c);
+        for (ga[0]..ga[0] + ga[1]) |g| {
+            try b.fp8(try b.fmt("{s}.attn.wo_a", .{p}), .{ g * c.o_lora, (g + 1) * c.o_lora }, null);
+        }
+        try b.fp8(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora));
+        if (c.kv_sources.has(i)) {
+            try b.bf16Lin(try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null);
+            try b.plain(try b.fmt("{s}.attn.compressor.norm.weight", .{p}), null);
+            if (c.ratios[i] > 1) try b.bf16Lin(try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null);
+        }
+        if (c.index_sources.has(i)) {
+            try b.fp8(try b.fmt("{s}.attn.indexer.wq_b", .{p}), null, null);
+            try b.plain(try b.fmt("{s}.attn.indexer.weights_proj.weight", .{p}), .f32);
+            if (c.kv_sources.has(i)) {
+                try b.bf16Lin(try b.fmt("{s}.attn.indexer.wk", .{p}), null, null);
+                try b.plain(try b.fmt("{s}.attn.indexer.k_norm.weight", .{p}), null);
+            }
+        }
+        try b.plain(try b.fmt("{s}.ffn.gate.weight", .{p}), .f16);
+        try b.plain(try b.fmt("{s}.ffn.gate.bias", .{p}), .f32);
+        const xp = s.expertParts(c);
+        for (0..experts) |e| {
+            const ep = try b.fmt("{s}.ffn.experts.{d}", .{ p, e });
+            try b.mxfp4(try b.fmt("{s}.w1", .{ep}), xp.gu, null);
+            try b.mxfp4(try b.fmt("{s}.w3", .{ep}), xp.gu, null);
+            try b.mxfp4(try b.fmt("{s}.w2", .{ep}), xp.dcols, xp.half);
+        }
+        const sp = try b.fmt("{s}.ffn.shared_experts", .{p});
+        try b.fp8(try b.fmt("{s}.w1", .{sp}), xp.gu, null);
+        try b.fp8(try b.fmt("{s}.w3", .{sp}), xp.gu, null);
+        try b.fp8(try b.fmt("{s}.w2", .{sp}), xp.dcols, xp.half);
+        if (c.engram_layers.has(i)) {
+            try b.fp8(try b.fmt("{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
+            try b.plain(try b.fmt("{s}.engram.q_weight", .{p}), .f32);
+            try b.plain(try b.fmt("{s}.engram.k_weight", .{p}), .f32);
+        }
+        return;
+    }
     try b.exl3(try b.fmt("{s}.attn.wq_a", .{p}), null, null, d, c.q_lora);
     try b.plain(try b.fmt("{s}.attn.q_norm.weight", .{p}), null);
     try b.exl3(try b.fmt("{s}.attn.wq_b", .{p}), s.wqB(c), null, c.q_lora, null);
@@ -226,14 +292,22 @@ pub fn wants(a: std.mem.Allocator, c: Config, s: Split, dspark: bool) ![]Want {
     var b: Builder = .{ .a = a };
     try b.plain("embed.weight", null);
     try b.plain("norm.weight", null);
-    try b.exl3("head", s.headCols(c), null, c.hidden, null);
+    if (c.quant == .fp8_mxfp4) {
+        try b.bf16Lin("head", s.headCols(c), null);
+    } else {
+        try b.exl3("head", s.headCols(c), null, c.hidden, null);
+    }
     for (0..c.layers) |i| try block(&b, c, s, try b.fmt("layers.{d}", .{i}), i, c.experts);
     if (dspark and c.dspark_block > 0) {
         // DSpark stays TP2 inside the pair on a 2D split (weights.py _load_2d: load_block at world 2)
         const tp2: Split = .{ .rank = s.rank, .world = s.world };
         for (0..c.draft_layers) |j| try block(&b, c, tp2, try b.fmt("mtp.{d}", .{j}), c.layers + j, c.draft_experts);
         const last = try b.fmt("mtp.{d}", .{c.draft_layers - 1});
-        try b.exl3("mtp.0.main_proj", null, null, c.dspark_taps.len * c.hidden, c.hidden);
+        if (c.quant == .fp8_mxfp4) {
+            try b.fp8("mtp.0.main_proj", null, null);
+        } else {
+            try b.exl3("mtp.0.main_proj", null, null, c.dspark_taps.len * c.hidden, c.hidden);
+        }
         try b.plain("mtp.0.main_norm.weight", null);
         try b.plain(try b.fmt("{s}.norm.weight", .{last}), null);
         try b.plain(try b.fmt("{s}.markov_head.embed.weight", .{last}), null);

@@ -22,6 +22,8 @@ const tri_attn = @import("tri_attn.zig");
 const tri_index = @import("tri_index.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
+const fp8_linear = @import("fp8_linear.zig");
+const mxfp4_experts = @import("mxfp4_experts.zig");
 const round2d = @import("round2d.zig");
 const exl3_experts2d = @import("exl3_experts2d.zig");
 const engram = @import("engram.zig");
@@ -309,18 +311,22 @@ pub const Round = struct {
         rd.hg = try a.take(e.world * R * hh * 4);
         rd.logits = try a.take(R * e.world * hh * 4);
         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
-        // wo_a_rot's suh: the slices' suh one after another (torch.cat's bytes)
+        // wo_a_rot's suh: the slices' suh one after another (EXL3 only; FP8 needs no Hadamard rotation)
         rd.wo_suh = try gpa.alloc(u64, w.layers.len);
-        for (w.layers, 0..) |lay, li| {
-            var k: usize = 0;
-            for (lay.wo_a[0..lay.groups]) |wo| k += wo.k;
-            const dst = try a.take(k * 2);
-            var off: usize = 0;
-            for (lay.wo_a[0..lay.groups]) |wo| {
-                try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(dst + off * 2, wo.suh, wo.k * 2, e.s.handle), "cuMemcpyDtoDAsync");
-                off += wo.k;
+        if (c.quant == .fp8_mxfp4) {
+            @memset(rd.wo_suh, 0);
+        } else {
+            for (w.layers, 0..) |lay, li| {
+                var k: usize = 0;
+                for (lay.wo_a[0..lay.groups]) |wo| k += wo.k;
+                const dst = try a.take(k * 2);
+                var off: usize = 0;
+                for (lay.wo_a[0..lay.groups]) |wo| {
+                    try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(dst + off * 2, wo.suh, wo.k * 2, e.s.handle), "cuMemcpyDtoDAsync");
+                    off += wo.k;
+                }
+                rd.wo_suh[li] = dst;
             }
-            rd.wo_suh[li] = dst;
         }
         var ev = try cuda.Event.init(e.d, false);
         errdefer ev.deinit();
@@ -580,9 +586,22 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const nb: usize = if (ratio != 0) rd.bucket / ratio else 0;
     const idx_all = has_idx and li != c.candidate_source and nb <= c.index_topk;
     const need_iq = has_idx and !idx_all;
-    // q_proj with kv (rot_q): q's RMSNorm writes wq_b's (and the indexer wq_b's) rotated rows and the window KV into
-    // the ring in one launch; wq_b's epilogue applies q's RoPE
-    {
+    // q_proj with kv: FP8 skips Hadamard rotations (rmsnorm + kvNormRope + grouped wq_b[+RoPE], idx_wq_b)
+    if (c.quant == .fp8_mxfp4) {
+        try tri_basic.rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
+        try fp8_linear.kvNormRope(e.fp8.?, e.s, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), c.eps, true, rd_dim, rd.kout, R, hd);
+        var calls: [2]exl3_linear.Call = undefined;
+        var n: usize = 0;
+        const qls = [_]?weights.Linear{ lay.wq_b, if (need_iq) lay.idx_wq_b else null };
+        const outs = [_]u64{ rd.q, rd.iq };
+        for (qls) |ol| {
+            const l = ol orelse continue;
+            calls[n] = .{ .layer = l, .x = rd.qr, .ldx = @intCast(lay.wq_a.n), .x_dtype = .bf16, .xh = 0, .y = outs[n], .ldy = @intCast(l.n), .y_dtype = .bf16, .counters = 0 };
+            if (n == 0) calls[n].rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd_dim) };
+            n += 1;
+        }
+        try prompt.groupedRotated(e, ch, R, calls[0..n]);
+    } else {
         var rot: [2]tri_norm.Rot = undefined;
         var calls: [2]exl3_linear.Call = undefined;
         var n: usize = 0;
@@ -653,7 +672,11 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
             const ih = c.index_heads;
             const id = c.index_head_dim;
             const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
-            try tri_norm.ropeHeads(t, rd.iq, rope.cos, rope.sin, pos, rd_dim, false, R, ih, id);
+            if (c.quant == .fp8_mxfp4) {
+                try fp8_linear.ropeHeads(e.fp8.?, e.s, rd.iq, rope.cos, rope.sin, pos, rd_dim, false, R, ih, id);
+            } else {
+                try tri_norm.ropeHeads(t, rd.iq, rope.cos, rope.sin, pos, rd_dim, false, R, ih, id);
+            }
             try tri_attn.fp4QdP2(t, rd.iq, rd.iq4, R * ih * id);
             try tri_norm.rowmmWts(t, rd.x, c.hidden, lay.idx_proj_h, exact.indexScale(c.index_head_dim, c.index_heads), rd.iw, R, c.hidden, ih);
             const kk = @min(c.index_topk, nb);
@@ -731,26 +754,45 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         .wbase = rd.g(.wbase),
         .cbase = cbase,
         .ring_rows = ring_rows,
-        .rot = .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
+        .rot = if (c.quant == .fp8_mxfp4) null else .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
         .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
     });
+    if (c.quant == .fp8_mxfp4) try fp8_linear.ropeHeads(e.fp8.?, e.s, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
     try rd.mark(e, .a_core);
-    var calls: [exl3_linear.gmax]exl3_linear.Call = undefined;
     const uw = lay.groups * lay.wo_a[0].n;
-    var col: usize = 0;
-    var off: usize = 0;
-    for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-        const rot: exl3_linear.RotOut = if (e.two) |tw| round2d.woRot(tw, lay, col) else .{ .suh = lay.wo_b.suh, .xh = rd.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) };
-        calls[gi] = .{ .layer = wo, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xhwo + off * 2, .y = rd.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = 0, .rot = rot };
-        col += wo.n;
-        off += R * wo.k;
+    if (c.quant == .fp8_mxfp4) {
+        var xs: [4]u64 = undefined;
+        var outs: [4]u64 = undefined;
+        var col: usize = 0;
+        for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+            xs[gi] = rd.o + gi * gk * 2;
+            outs[gi] = rd.u + col * 2;
+            col += wo.n;
+        }
+        const lds = [_]usize{ hl * hd, hl * hd, hl * hd, hl * hd };
+        const oss = [_]usize{ uw, uw, uw, uw };
+        const dts = [_]exl3_linear.DType{ .bf16, .bf16, .bf16, .bf16 };
+        try prompt.grouped(e, ch, R, lay.wo_a[0..lay.groups], xs[0..lay.groups], lds[0..lay.groups], outs[0..lay.groups], oss[0..lay.groups], dts[0..lay.groups]);
+        try rd.mark(e, .a_woa);
+        try rd.mark(e, .a_x);
+        try prompt.grouped(e, ch, R, &.{lay.wo_b}, &.{rd.u}, &.{uw}, &.{rd.pa}, &.{lay.wo_b.n}, &.{.f32});
+    } else {
+        var calls: [exl3_linear.gmax]exl3_linear.Call = undefined;
+        var col: usize = 0;
+        var off: usize = 0;
+        for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+            const rot: exl3_linear.RotOut = if (e.two) |tw| round2d.woRot(tw, lay, col) else .{ .suh = lay.wo_b.suh, .xh = rd.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) };
+            calls[gi] = .{ .layer = wo, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xhwo + off * 2, .y = rd.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = 0, .rot = rot };
+            col += wo.n;
+            off += R * wo.k;
+        }
+        try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
+        try rd.mark(e, .a_woa);
+        if (e.two) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
+        try rd.mark(e, .a_x);
+        var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.pa, .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
+        try prompt.groupedRotated(e, ch, R, &cb_call);
     }
-    try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
-    try rd.mark(e, .a_woa);
-    if (e.two) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
-    try rd.mark(e, .a_x);
-    var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.pa, .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
-    try prompt.groupedRotated(e, ch, R, &cb_call);
     // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
     if (l2_skip & 2 == 0) try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, l2_mb[1] << 20);
 }
@@ -765,7 +807,9 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
     try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - 1, rd.pick, rd.mw, R, c.experts, sl);
     try rd.mark(e, .m_rt);
-    if (e.two) |tw| if (tw.ir != 0) {
+    if (lay.experts.mxfp4 != null) {
+        try mxfp4_experts.decode(e.mx.?, e.fp8.?, e.s, lay.experts, ch.mxs, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, sl, c.swiglu_limit);
+    } else if (e.two) |tw| if (tw.ir != 0) {
         // 2D with the parity split: the rest's gate / up in the main launch (else beside it), the packs exchanged and
         // assembled, down
         if (e.par) |pk|
@@ -796,8 +840,9 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, l2_mb[2] << 20);
 }
 
-/// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits).
+/// A linear's weight bytes (for L2 prefetch): EXL3 trellis, or FP8 (1 B/elem) / BF16 (2 B/elem).
 fn linearBytes(l: weights.Linear) [2]u64 {
+    if (l.is_fp8) return .{ l.words, @as(u64, l.k) * l.n * (if (l.suh != 0) @as(u64, 1) else 2) };
     return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
 }
 
