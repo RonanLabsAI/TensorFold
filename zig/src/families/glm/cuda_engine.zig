@@ -182,13 +182,39 @@ pub const Engine = struct {
         const has_packs = o.settings.dense_bits != 16 or o.settings.head_bits != 16;
         if (has_packs and !o.settings.tiled) return error.PackedNeedsGlmMm;
         if (held.count > 1) try held_shares.refused(&o, o.drafter, o.vision != null or has_packs);
-        const host_experts = try @import("cuda_host_experts.zig").planFor(&c, @intCast(layers.len), o.settings.expert_host_layers);
-        if (host_experts.active() and rank == 0) std.log.info(
-            "glm: spilling EXL3 routed expert trellises for layers {d}..{d} ({d} layers) into mapped pinned host memory",
-            .{ host_experts.first_layer, host_experts.last_layer - 1, host_experts.count() },
-        );
+        const host_experts_mod = @import("cuda_host_experts.zig");
+        var host_experts = try host_experts_mod.planFromProfile(gpa, io, &c, @intCast(layers.len), o.settings.expert_host_layers, ranks.environment(host_experts_mod.env_profile));
+        defer host_experts.deinit(gpa);
+        if (host_experts.active() and rank == 0) {
+            if (host_experts.isHotCold()) {
+                std.log.info(
+                    "glm: hot/cold EXL3 spillover: {d}/{d} experts in mapped host ({d:.2}% of calibrated router picks)",
+                    .{ host_experts.spilled_experts, host_experts.total_moe_experts, host_experts.calibratedSpillPct() },
+                );
+            } else {
+                std.log.info(
+                    "glm: spilling EXL3 routed expert trellises for layers {d}..{d} ({d} layers) into mapped pinned host memory",
+                    .{ host_experts.first_layer, host_experts.last_layer - 1, host_experts.count() },
+                );
+            }
+        }
+        if (rank == 0) if (ranks.environment(host_experts_mod.env_record)) |raw_rec| {
+            const rec_path = std.mem.trim(u8, raw_rec, " \t\r\n");
+            if (rec_path.len > 0) {
+                e.m.expert_rec = try host_experts_mod.Recorder.init(gpa, io, rec_path, c.layers, c.experts);
+                if (e.graphs != null) {
+                    e.graphs = null;
+                    std.log.info("glm: TF_GLM_EXPERT_RECORD disables TF_GLM_GRAPHS while collecting router frequencies", .{});
+                }
+                std.log.info("glm: recording backbone MoE router picks to {s} ({d} layers x {d} experts)", .{ rec_path, c.layers, c.experts });
+            }
+        };
+        errdefer if (e.m.expert_rec) |rc| {
+            rc.deinit();
+            e.m.expert_rec = null;
+        };
         const tiler: tile.Tiler = .{ .gpa = gpa, .mk = &e.m.mm, .s = stream, .d = d, .enabled = o.settings.tiled, .dense = o.settings.dense_bits, .head = o.settings.head_bits, .packs = &e.packs };
-        e.w = try @import("cuda_load_owner.zig").finish(try weights.load(gpa, io, d, stream, e.m.tools(), checkpoint, c, share, layers, o.mtp, host_experts), tiler, tile.Tiler.apply);
+        e.w = try @import("cuda_load_owner.zig").finish(try weights.load(gpa, io, d, stream, e.m.tools(), checkpoint, c, share, layers, o.mtp, &host_experts), tiler, tile.Tiler.apply);
         errdefer e.w.deinit();
         errdefer {
             gpa.free(e.packs.ptrs);
@@ -219,14 +245,14 @@ pub const Engine = struct {
         e.pairs = try cuda.DeviceBuffer.alloc(d, pair_bytes * held.total * pick_rows);
         errdefer e.pairs.free();
         try d.check(d.api.cuMemsetD8_v2(e.pairs.ptr, 0, pair_bytes * held.total * pick_rows), "cuMemsetD8"); // each pair's padding stays zero
-        try held_shares.load(e, held, .{ .tiler = tiler, .checkpoint = checkpoint, .layers = layers, .mtp = o.mtp, .host_experts = host_experts });
+        try held_shares.load(e, held, .{ .tiler = tiler, .checkpoint = checkpoint, .layers = layers, .mtp = o.mtp, .host_experts = &host_experts });
         errdefer held_shares.deinit(e);
         if (host_experts.active() and rank == 0) {
             const u = cuda.usage(false);
             const gib: f64 = 1 << 30;
             std.log.info(
-                "glm: expert spillover resident: {d:.2} GiB HBM, {d:.2} GiB mapped host ({d} layers across {d} share{s})",
-                .{ @as(f64, @floatFromInt(u.device)) / gib, @as(f64, @floatFromInt(u.host)) / gib, host_experts.count(), held.count, if (held.count == 1) "" else "s" },
+                "glm: expert spillover resident: {d:.2} GiB HBM, {d:.2} GiB mapped host ({d} experts across {d} share{s})",
+                .{ @as(f64, @floatFromInt(u.device)) / gib, @as(f64, @floatFromInt(u.host)) / gib, host_experts.spilled_experts, held.count, if (held.count == 1) "" else "s" },
             );
         }
         try held_shares.fill(e);
@@ -265,6 +291,10 @@ pub const Engine = struct {
 
     pub fn deinit(e: *Engine) void {
         e.stream.synchronize() catch {};
+        if (e.m.expert_rec) |rc| {
+            rc.deinit();
+            e.m.expert_rec = null;
+        }
         if (e.shared_side) |*side| side.deinit();
         held_shares.deinit(e);
         e.gpa.free(e.packs.ptrs);

@@ -22,8 +22,8 @@ pub fn checked(p: Place) !Place {
 const host_experts = @import("cuda_host_experts.zig");
 
 /// Bytes this rank's HBM weights take at most: the checkpoint (TF_GLM_LAYERS: the tensors read)
-/// less any tail EXL3 trellises spilled to mapped host memory, times this rank's largest share.
-pub fn weightShare(a: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64, drafts: bool, rank: u32, world: u32) (host_experts.Error || error{InvalidEnvironment})!u64 {
+/// less any EXL3 trellises spilled to mapped host memory, times this rank's largest share.
+pub fn weightShare(a: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64, drafts: bool, rank: u32, world: u32) (host_experts.Error || error{ InvalidEnvironment, OutOfMemory })!u64 {
     const p = checked(.{ .rank = rank, .world = world }) catch return total;
     const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return total;
     const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 24)) catch return total;
@@ -32,8 +32,9 @@ pub fn weightShare(a: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64
     const layers_setting = ranks.environment("TF_GLM_LAYERS");
     const whole = @import("cuda_thin_bytes.zig").count(a, io, dir, total, layers_setting, c.layers, drafts and c.mtp > 0);
     const requested = try host_experts.parseRequested(ranks.environment(host_experts.env_layers));
-    const plan = try host_experts.planFor(&c, host_experts.loadedLayers(&c, layers_setting), requested);
-    const spilled = if (plan.active()) host_experts.spilledBytes(a, io, dir, &c, plan) catch 0 else 0;
+    var plan = try host_experts.planFromProfile(a, io, &c, host_experts.loadedLayers(&c, layers_setting), requested, ranks.environment(host_experts.env_profile));
+    defer plan.deinit(a);
+    const spilled = if (plan.active()) host_experts.spilledBytes(a, io, dir, &c, &plan) catch 0 else 0;
     const rank_spilled: u64 = @intCast(@as(u128, spilled) * f[0] / f[1]);
     try host_experts.checkHostHeadroom(a, io, rank_spilled);
     const resident = whole -| spilled;

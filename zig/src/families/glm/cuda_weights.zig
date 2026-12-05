@@ -99,7 +99,7 @@ const Loader = struct {
     staging: @import("cuda_load_pack.zig").Staging = .{}, // the packed experts' mapped pinned memory, piece to piece
     recipes: ?*const core.modelopt.Recipes = null, // MIXED_PRECISION's table; null: the tensors decide (NVFP4)
     prefix: []const u8 = "model.language_model.", // prefixOf the config
-    host_experts: @import("cuda_host_experts.zig").Plan = .{}, // tail EXL3 routed trellises mapped in pinned host RAM
+    host_experts: *const @import("cuda_host_experts.zig").Plan = &default_host_experts, // EXL3 trellises mapped in pinned host RAM
 
     pub fn get(L: *Loader, comptime fmt: []const u8, args: anytype) !Tensor {
         L.last = try std.fmt.bufPrint(&L.name_buf, "{s}" ++ fmt, .{L.prefix} ++ args);
@@ -168,11 +168,16 @@ const Loader = struct {
 
     /// The host bytes gathered so far placed in mapped pinned host memory and named `fmt`.
     pub fn putHost(L: *Loader, comptime fmt: []const u8, args: anytype) !u64 {
-        const buf = try cuda.HostBuffer.allocMapped(L.d, L.host.items.len);
-        @memcpy(buf.bytes, L.host.items);
-        const ptr = try @import("cuda_upload_owner.zig").keepHost(L, buf, fmt, args);
+        const ptr = try L.putHostSlice(L.host.items, fmt, args);
         L.host.clearRetainingCapacity();
         return ptr;
+    }
+
+    /// Arbitrary host bytes placed in mapped pinned host memory and named `fmt`.
+    pub fn putHostSlice(L: *Loader, bytes: []const u8, comptime fmt: []const u8, args: anytype) !u64 {
+        const buf = try cuda.HostBuffer.allocMapped(L.d, bytes.len);
+        @memcpy(buf.bytes, bytes);
+        return @import("cuda_upload_owner.zig").keepHost(L, buf, fmt, args);
     }
 
     /// Elements [lo, hi) of `t` flat as `to` (bf16 or fp32 from a bf16 or fp32 tensor; other dtypes only as stored).
@@ -495,8 +500,10 @@ fn recipeTable(r: *const core.modelopt.Recipes) ?*const core.modelopt.Recipes {
     return if (r.mixed) r else null;
 }
 
+const default_host_experts: @import("cuda_host_experts.zig").Plan = .{};
+
 /// weights.load without the MTP head: embedding, layers, final norm, the rank's head rows (bf16, MXFP8); `pack_dense`.
-pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, with_mtp: bool, host_experts: @import("cuda_host_experts.zig").Plan) !Weights {
+pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, with_mtp: bool, host_experts: *const @import("cuda_host_experts.zig").Plan) !Weights {
     if (@import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) {
         if (host_experts.active()) return error.ExpertHostNeedsExl3;
         return @import("cuda_tfq3.zig").loadWeights(gpa, io, d, stream, tools, dir, c, share, layers, with_mtp);

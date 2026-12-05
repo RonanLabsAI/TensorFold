@@ -523,6 +523,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.SharesKeepNoStates => "full GLM-5.3 at TF_GLM_WORLD 1 keeps no prompt states yet: serve with --prompt-cache-gib 0",
         error.ExpertHostNeedsExl3 => "TF_GLM_EXPERT_HOST_LAYERS spills EXL3 routed expert trellises only; this checkpoint is not EXL3",
         error.BadExpertHostLayers => "TF_GLM_EXPERT_HOST_LAYERS exceeds the checkpoint's loaded MoE layers",
+        error.BadExpertProfile => "TF_GLM_EXPERT_PROFILE is unreadable or does not match this checkpoint's layers and experts (expected TFEXP001)",
         error.InsufficientHostMemory => "TF_GLM_EXPERT_HOST_LAYERS needs more free host RAM (MemAvailable) than this machine has available",
         else => null,
     };

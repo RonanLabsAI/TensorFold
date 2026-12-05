@@ -82,11 +82,15 @@ const Mock = struct {
         return ptr;
     }
     pub fn putHost(m: *Mock, comptime fmt: []const u8, args: anytype) !u64 {
+        const ptr = try m.putHostSlice(m.host.items, fmt, args);
+        m.host.clearRetainingCapacity();
+        return ptr;
+    }
+    pub fn putHostSlice(m: *Mock, bytes: []const u8, comptime fmt: []const u8, args: anytype) !u64 {
         const a = m.arena.allocator();
         const ptr = m.next_host;
-        m.next_host += std.mem.alignForward(u64, m.host.items.len + 1, 1 << 20);
-        try m.puts.append(a, .{ .name = try std.fmt.allocPrint(a, fmt, args), .bytes = try a.dupe(u8, m.host.items), .ptr = ptr, .on_host = true });
-        m.host.clearRetainingCapacity();
+        m.next_host += std.mem.alignForward(u64, bytes.len + 1, 1 << 20);
+        try m.puts.append(a, .{ .name = try std.fmt.allocPrint(a, fmt, args), .bytes = try a.dupe(u8, bytes), .ptr = ptr, .on_host = true });
         return ptr;
     }
     fn add(m: *Mock, name: []const u8, dtype: core.checkpoint.DType, shape: []const usize, bytes: []const u8) !void {
@@ -418,4 +422,62 @@ test "GLM EXL3 host spillover routes only gt/ut/dt trellis slabs to putHost and 
     for ([_][]const u8{ "layers.3.moe.exl3.suh_g", "layers.3.moe.exl3.svh_g", "layers.3.moe.exl3.k2" }) |dev_name| {
         try testing.expect(!m.find(dev_name).?.on_host);
     }
+}
+
+test "GLM EXL3 partial hot/cold split places cold experts in host slab and hot experts in device slab with identical bytes" {
+    const gpa = testing.allocator;
+    const host_experts_mod = @import("cuda_host_experts.zig");
+    var prng = std.Random.DefaultPrng.init(123);
+    const count = 4;
+    const widths: [count]u32 = .{ 6, 8, 6, 8 }; // mixed 3-bit and 4-bit widths!
+
+    var ref = Mock.init(gpa);
+    defer ref.deinit();
+    try synth(&ref, prng.random(), 3, count, 256, 512, .{ &widths, &widths, &widths }, true);
+    _ = try x3.load(&ref, 3, count, 256, 512, .{ .lo = 0, .hi = 256 }, true);
+
+    var split = Mock.init(gpa);
+    defer split.deinit();
+    split.tensors = ref.tensors;
+    // Spill experts 1 (4-bit) and 2 (3-bit) to host; keep experts 0 (3-bit) and 3 (4-bit) on device.
+    var mask: [4 * count]u8 = @splat(0);
+    mask[3 * count + 1] = 1;
+    mask[3 * count + 2] = 1;
+    split.host_experts = .{
+        .requested = 1,
+        .first_layer = 3,
+        .last_layer = 4,
+        .experts = count,
+        .mask = &mask,
+        .spilled_experts = 2,
+        .total_moe_experts = 4,
+    };
+    _ = try x3.load(&split, 3, count, 256, 512, .{ .lo = 0, .hi = 256 }, true);
+
+    const kt: usize = 256 / 16;
+    const nt: usize = 256 / 16;
+    for ([_][]const u8{ "gt", "ut", "dt" }) |tw| {
+        const ref_slab = ref.find(try std.fmt.allocPrint(split.arena.allocator(), "layers.3.moe.exl3.{s}", .{tw})).?;
+        const dev_slab = split.find(try std.fmt.allocPrint(split.arena.allocator(), "layers.3.moe.exl3.{s}", .{tw})).?;
+        const host_slab = split.find(try std.fmt.allocPrint(split.arena.allocator(), "layers.3.moe.exl3.{s}_host", .{tw})).?;
+        const ptrs = split.find(try std.fmt.allocPrint(split.arena.allocator(), "layers.3.moe.exl3.{s}_ptrs", .{tw})).?;
+        try testing.expect(!dev_slab.on_host);
+        try testing.expect(host_slab.on_host);
+        try testing.expect(!ptrs.on_host);
+        try testing.expectEqual(ref_slab.bytes.len, dev_slab.bytes.len + host_slab.bytes.len);
+
+        var ref_off: usize = 0;
+        for (0..count) |e| {
+            const len = kt * nt * x3.tileBytes(widths[e]);
+            const got_ptr = std.mem.readInt(u64, ptrs.bytes[e * 8 ..][0..8], .little);
+            const expected_host = (e == 1 or e == 2);
+            const base = if (expected_host) host_slab.ptr else dev_slab.ptr;
+            const slab = if (expected_host) host_slab.bytes else dev_slab.bytes;
+            try testing.expect(got_ptr >= base and got_ptr + len <= base + slab.len);
+            const off: usize = @intCast(got_ptr - base);
+            try testing.expectEqualSlices(u8, ref_slab.bytes[ref_off..][0..len], slab[off..][0..len]);
+            ref_off += len;
+        }
+    }
+    _ = host_experts_mod;
 }

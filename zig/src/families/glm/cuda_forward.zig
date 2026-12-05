@@ -60,6 +60,7 @@ pub const Modules = struct {
     tfq3: ?cuda.tfq3.Kernels = null,
     tfq5: ?cuda.tfq5.Kernels = null,
     tfq5_prefill: cuda.tfq5.PrefillKind = .fp16,
+    expert_rec: ?*@import("cuda_host_experts.zig").Recorder = null, // TF_GLM_EXPERT_RECORD: router histogram recorder (Engine-owned)
 
     /// `block32`: a csf0_v1 checkpoint's block 32 experts' image too, for its codes' values (experts.wantsBlock32).
     pub fn load(d: *const cuda.Driver, ctx: *const cuda.Context, block32: ?cuda.experts32.Values, roped: bool, with_tfq3: bool) !Modules {
@@ -129,6 +130,7 @@ pub const Modules = struct {
         if (m.moe_direct) std.log.info("TF_GLM_MOE_DIRECT=1: a decode window's EXL3 experts read flat picks, one slot sum", .{});
         m.tiled = false;
         m.packs = null; // `m` starts undefined: the field default does not apply
+        m.expert_rec = null;
         return m;
     }
 
@@ -292,9 +294,14 @@ pub const Forward = struct {
                 if (out) |o| try mlp.fill(f.mlpKernels(), f.stream, m, b.dense, 0, rows, b.prefill, o);
             },
             .moe => |m| {
-                if (!b.prefill and out != null) if (f.shared_side) |side|
-                    return side.run(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, out.?);
+                const rec = if (r.w == f.ranks[0].w and l.index < c.layers) f.m.expert_rec else null;
+                if (!b.prefill and out != null) if (f.shared_side) |side| {
+                    try side.run(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, out.?);
+                    if (rec) |rc| try rc.record(f.d, f.stream, l.index, b.moe.pick, rows, m.top_k, m.top_k + 1, m.count);
+                    return;
+                };
                 try moe.body(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, b.prefill);
+                if (rec) |rc| try rc.record(f.d, f.stream, l.index, b.moe.pick, rows, m.top_k, m.top_k + 1, m.count);
                 if (out) |o| try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, 0, rows, b.prefill, o);
             },
         }

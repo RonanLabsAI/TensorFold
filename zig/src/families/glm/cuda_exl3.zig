@@ -139,10 +139,20 @@ pub fn load(L: anytype, i: u32, count: usize, dims: usize, inter: usize, cut: Sp
         .{ .k = inter, .n = dims, .by_cols = false },
     };
     var first_suh: ?[]const u8 = null;
+    const host_experts_mod = @import("cuda_host_experts.zig");
+    const has_plan = comptime @hasField(std.meta.Child(@TypeOf(L)), "host_experts");
+    const spill_mode: host_experts_mod.LayerMode = if (has_plan) L.host_experts.layerMode(i, count) else .none;
+    var spill_slab: std.ArrayList(u8) = .empty;
+    defer spill_slab.deinit(L.gpa);
+    const offs: []u64 = if (spill_mode == .partial) try L.gpa.alloc(u64, count) else &.{};
+    defer if (spill_mode == .partial) L.gpa.free(offs);
+    const on_host: []bool = if (spill_mode == .partial) try L.gpa.alloc(bool, count) else &.{};
+    defer if (spill_mode == .partial) L.gpa.free(on_host);
     inline for (mats, .{ "gate_proj", "up_proj", "down_proj" }, .{ "gt", "ut", "dt" }, .{ "suh_g", "suh_u", "suh_d" }, .{ "svh_g", "svh_u", "svh_d" }, 0..) |m, proj, tw, su, sv, pi| {
         const kt = (if (m.by_cols) m.k else width) / 16; // the rank's tiles
         const nt = (if (m.by_cols) width else m.n) / 16;
         const mine = k2s[pi * count ..][0..count];
+        spill_slab.clearRetainingCapacity();
         for (0..count, mine) |e, *k2| {
             const t = try L.get("layers.{d}.mlp.experts.{d}." ++ proj ++ ".trellis", .{ i, e });
             if (refusal(t, m.k, m.n)) |why| {
@@ -155,22 +165,38 @@ pub fn load(L: anytype, i: u32, count: usize, dims: usize, inter: usize, cut: Sp
             if (marker.dtype != .i32 or marker.numel() != 1 or marker.bytes.len != 4 or
                 std.mem.readInt(u32, marker.bytes[0..4], .little) != core.exl3_load.markers[0].value)
                 return error.UnreadableExl3;
+            const to_host = if (spill_mode == .partial and has_plan) L.host_experts.spillsExpert(i, @intCast(e)) else false;
+            const dst: *std.ArrayList(u8) = if (to_host) &spill_slab else &L.host;
+            if (spill_mode == .partial) {
+                on_host[e] = to_host;
+                offs[e] = dst.items.len;
+            }
             if (m.by_cols) { // every tile row, the rank's tile columns
                 const row = (m.n / 16) * tile;
-                for (0..kt) |r| try L.host.appendSlice(L.gpa, t.bytes[r * row + (cut.lo / 16) * tile ..][0 .. nt * tile]);
-            } else try L.host.appendSlice(L.gpa, t.bytes[(cut.lo / 16) * nt * tile ..][0 .. kt * nt * tile]); // its tile rows
+                for (0..kt) |r| try dst.appendSlice(L.gpa, t.bytes[r * row + (cut.lo / 16) * tile ..][0 .. nt * tile]);
+            } else try dst.appendSlice(L.gpa, t.bytes[(cut.lo / 16) * nt * tile ..][0 .. kt * nt * tile]); // its tile rows
             k2.* = @intCast(h);
         }
-        const base = if (comptime @hasField(std.meta.Child(@TypeOf(L)), "host_experts"))
-            if (L.host_experts.spills(i)) try L.putHost("layers.{d}.moe.exl3." ++ tw, .{i}) else try L.put("layers.{d}.moe.exl3." ++ tw, .{i})
-        else
-            try L.put("layers.{d}.moe.exl3." ++ tw, .{i});
-        var ptr: u64 = base;
-        for (mine) |k2| { // each expert's trellis follows the one before, at its own width
-            try L.host.appendSlice(L.gpa, std.mem.asBytes(&ptr));
-            ptr += kt * nt * tileBytes(@intCast(k2));
+        if (spill_mode == .partial and has_plan) {
+            const dev_base = try L.put("layers.{d}.moe.exl3." ++ tw, .{i});
+            const host_base = try L.putHostSlice(spill_slab.items, "layers.{d}.moe.exl3." ++ tw ++ "_host", .{i});
+            for (0..count) |e| {
+                const ptr: u64 = (if (on_host[e]) host_base else dev_base) + offs[e];
+                try L.host.appendSlice(L.gpa, std.mem.asBytes(&ptr));
+            }
+            @field(out, tw) = try L.put("layers.{d}.moe.exl3." ++ tw ++ "_ptrs", .{i});
+        } else {
+            const base = if (has_plan and spill_mode == .all)
+                try L.putHost("layers.{d}.moe.exl3." ++ tw, .{i})
+            else
+                try L.put("layers.{d}.moe.exl3." ++ tw, .{i});
+            var ptr: u64 = base;
+            for (mine) |k2| { // each expert's trellis follows the one before, at its own width
+                try L.host.appendSlice(L.gpa, std.mem.asBytes(&ptr));
+                ptr += kt * nt * tileBytes(@intCast(k2));
+            }
+            @field(out, tw) = try L.put("layers.{d}.moe.exl3." ++ tw ++ "_ptrs", .{i});
         }
-        @field(out, tw) = try L.put("layers.{d}.moe.exl3." ++ tw ++ "_ptrs", .{i});
         for (0..count) |e| { // suh: the input's scales (gate, up: every input; down: the rank's)
             const t = try L.get("layers.{d}.mlp.experts.{d}." ++ proj ++ ".suh", .{ i, e });
             if (t.dtype != .f16 or t.numel() != m.k) return error.UnreadableExl3;
