@@ -278,7 +278,7 @@ pub const Engine = struct {
         }
         try held_shares.fill(e);
         if (tail_spec) |sp| {
-            e.tail = try tail_mod.Tail.init(gpa, io, d, ctx, checkpoint, c, held, tail_layers, o.capacity, e.bp.rows, o.settings.tiled, o.settings.prompt_fixed_k, e.m.moe_direct, o.settings.kda_wide, o.settings.split, o.settings.ring, tg.rank, tg.world, o.settings.tp_direct, sp);
+            e.tail = try tail_mod.Tail.init(gpa, io, d, ctx, checkpoint, c, held, tail_layers, o.capacity, e.bp.rows, o.settings.tiled, o.settings.prompt_fixed_k, e.m.moe_direct, o.settings.kda_wide, o.settings.split, o.settings.ring, tg.rank, tg.world, o.settings.tp_direct, lib, comm, stream, sp);
             try e.tail.?.fill(e);
         }
         errdefer if (e.tail) |t| t.deinit();

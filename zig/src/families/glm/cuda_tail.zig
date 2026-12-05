@@ -225,6 +225,9 @@ pub const Tail = struct {
         rank: usize,
         world: usize,
         tp_direct: bool,
+        parent_lib: ?*const cuda.nccl.Library,
+        parent_comm: cuda.nccl.Comm,
+        parent_stream: cuda.Stream,
         spec: Spec,
     ) !*Tail {
         if (comptime builtin.os.tag != .linux) return error.TailIncompatible;
@@ -254,9 +257,7 @@ pub const Tail = struct {
         defer gpa.free(exe_path);
         var dev_env_buf: [64]u8 = undefined;
         const dev_env = std.fmt.bufPrint(&dev_env_buf, "CUDA_VISIBLE_DEVICES={d}", .{spec.device}) catch return error.BadTailConfig;
-        var comm_val_buf: [360]u8 = undefined;
-        var comm_env_buf: [384]u8 = undefined;
-        var argv_buf: [10][]const u8 = undefined;
+        var argv_buf: [12][]const u8 = undefined;
         var argc: usize = 0;
         argv_buf[argc] = "/usr/bin/env";
         argc += 1;
@@ -268,17 +269,16 @@ pub const Tail = struct {
         argc += 1;
         argv_buf[argc] = env_from;
         argc += 1;
+        if (world > 1) {
+            argv_buf[argc] = "-u";
+            argc += 1;
+            argv_buf[argc] = "NCCL_COMM_ID";
+            argc += 1;
+        }
         argv_buf[argc] = "CUDA_DEVICE_ORDER=PCI_BUS_ID";
         argc += 1;
         argv_buf[argc] = dev_env;
         argc += 1;
-        if (world > 1) {
-            const raw_id = if (std.c.getenv("NCCL_COMM_ID")) |p| std.mem.span(p) else return error.BadTailConfig;
-            const bumped = try bumpCommPort(raw_id, 100, &comm_val_buf);
-            const comm_env = std.fmt.bufPrint(&comm_env_buf, "NCCL_COMM_ID={s}", .{bumped}) catch return error.BadTailConfig;
-            argv_buf[argc] = comm_env;
-            argc += 1;
-        }
         argv_buf[argc] = exe_path;
         argc += 1;
         argv_buf[argc] = worker_arg;
@@ -321,6 +321,28 @@ pub const Tail = struct {
         try writeAllFd(req_fd, std.mem.asBytes(&init_req));
         try writeAllFd(req_fd, checkpoint);
         try writeAllFd(req_fd, shm_path);
+
+        if (world > 1) {
+            const plib = parent_lib orelse return error.BadTailConfig;
+            const pst = readStatus(rep_fd) catch return error.BadTailDevice;
+            switch (pst) {
+                .ok => {},
+                .bad_device => return error.BadTailDevice,
+                .same_device => return error.TailSameDevice,
+                .failed => return error.BadTailConfig,
+            }
+            var uid: cuda.nccl.UniqueId = .{ .internal = @splat(0) };
+            if (rank == 0) readExactFd(rep_fd, &uid.internal) catch return error.BadTailConfig;
+            var dev_uid = try cuda.DeviceBuffer.alloc(d, uid.internal.len);
+            defer dev_uid.free();
+            if (rank == 0) try dev_uid.upload(0, &uid.internal);
+            try plib.check(plib.api.ncclBroadcast(dev_uid.ptr, dev_uid.ptr, uid.internal.len, .u8, 0, parent_comm, parent_stream.handle), "tail ncclBroadcast");
+            try parent_stream.synchronize();
+            if (rank > 0) {
+                try dev_uid.download(0, &uid.internal);
+                try writeAllFd(req_fd, &uid.internal);
+            }
+        }
 
         var reply: InitReply = .{ .status = @intFromEnum(Status.failed) };
         readExactFd(rep_fd, std.mem.asBytes(&reply)) catch return error.BadTailDevice;
@@ -468,40 +490,46 @@ fn workerMain(gpa: std.mem.Allocator, io: std.Io) !void {
     defer gpa.free(shm_path);
     try readExactFd(req_fd, shm_path);
 
+    const sendStageErr = struct {
+        fn send(fd: std.c.fd_t, world: u32, st: Status) void {
+            if (world > 1) writeStatus(fd, st) else sendInitError(fd, st);
+        }
+    }.send;
+
     const shm_fd = std.c.open(shm_path.ptr, .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
     if (shm_fd < 0) {
-        sendInitError(rep_fd, .failed);
+        sendStageErr(rep_fd, req.world, .failed);
         return error.BadTailConfig;
     }
     const shm = std.posix.mmap(null, @intCast(req.hop_bytes), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, shm_fd, 0) catch |err| {
         _ = std.c.close(shm_fd);
-        sendInitError(rep_fd, .failed);
+        sendStageErr(rep_fd, req.world, .failed);
         return err;
     };
     _ = std.c.close(shm_fd);
     defer std.posix.munmap(shm);
 
     const d = cuda.Driver.open() catch |err| {
-        sendInitError(rep_fd, .bad_device);
+        sendStageErr(rep_fd, req.world, .bad_device);
         return err;
     };
     const count = d.deviceCount() catch {
-        sendInitError(rep_fd, .bad_device);
+        sendStageErr(rep_fd, req.world, .bad_device);
         return error.BadTailDevice;
     };
     if (count <= 0) {
-        sendInitError(rep_fd, .bad_device);
+        sendStageErr(rep_fd, req.world, .bad_device);
         return error.BadTailDevice;
     }
     var ctx = cuda.Context.init(&d, 0) catch |err| {
-        sendInitError(rep_fd, .bad_device);
+        sendStageErr(rep_fd, req.world, .bad_device);
         return err;
     };
     defer ctx.deinit();
 
     const tail_uuid = try ctx.uuid();
     if (std.mem.eql(u8, &tail_uuid, &req.primary_uuid)) {
-        sendInitError(rep_fd, .same_device);
+        sendStageErr(rep_fd, req.world, .same_device);
         return;
     }
 
@@ -515,14 +543,46 @@ fn workerMain(gpa: std.mem.Allocator, io: std.Io) !void {
         .{ req.device_ordinal, tail_name, tail_sm, @as(f64, @floatFromInt(mem0.free)) / gib, @as(f64, @floatFromInt(mem0.total)) / gib, req.from, req.last - 1 },
     );
 
-    var group: ?cuda.tp_group.Group = if (req.world > 1)
-        cuda.tp_group.Group.open(&d, req.rank, req.world) catch |err| {
+    var tail_lib: ?cuda.nccl.Library = null;
+    var tail_comm: cuda.nccl.Comm = null;
+    if (req.world > 1) {
+        var lib = cuda.nccl.Library.open() catch |err| {
+            writeStatus(rep_fd, .failed);
+            return err;
+        };
+        errdefer lib.close();
+        lib.requireSupportedVersion() catch |err| {
+            writeStatus(rep_fd, .failed);
+            return err;
+        };
+        var uid: cuda.nccl.UniqueId = undefined;
+        if (req.rank == 0) {
+            lib.check(lib.api.ncclGetUniqueId(&uid), "tail ncclGetUniqueId") catch |err| {
+                writeStatus(rep_fd, .failed);
+                return err;
+            };
+            writeStatus(rep_fd, .ok);
+            try writeAllFd(rep_fd, &uid.internal);
+        } else {
+            writeStatus(rep_fd, .ok);
+            readExactFd(req_fd, &uid.internal) catch |err| {
+                sendInitError(rep_fd, .failed);
+                return err;
+            };
+        }
+        var comm: cuda.nccl.Comm = null;
+        lib.check(lib.api.ncclCommInitRank(&comm, @intCast(req.world), uid, @intCast(req.rank)), "tail ncclCommInitRank") catch |err| {
             sendInitError(rep_fd, .failed);
             return err;
-        }
-    else
-        null;
-    defer if (group) |*g| g.close();
+        };
+        std.log.info("glm: tail worker rank {d}/{d} NCCL communicator initialized", .{ req.rank, req.world });
+        tail_lib = lib;
+        tail_comm = comm;
+    }
+    defer if (tail_lib) |*lib| {
+        if (tail_comm != null) _ = lib.api.ncclCommDestroy(tail_comm);
+        lib.close();
+    };
 
     const cfg_path = try std.fs.path.join(gpa, &.{ ck_path, "config.json" });
     defer gpa.free(cfg_path);
@@ -657,8 +717,8 @@ fn workerMain(gpa: std.mem.Allocator, io: std.Io) !void {
                     try d.check(d.api.cuMemcpyHtoDAsync_v2(buf.x, hop.bytes.ptr, bytes, stream.handle), "tail worker HtoD");
                     rank_buf[j] = .{ .w = &sh.w, .st = st, .b = buf };
                 }
-                const ex: fw.Exchange = if (group) |*g|
-                    .{ .nccl = .{ .lib = &g.lib, .comm = g.comm, .collective = null, .gather_post = null } }
+                const ex: fw.Exchange = if (tail_lib) |*lib|
+                    .{ .nccl = .{ .lib = lib, .comm = tail_comm, .collective = null, .gather_post = null } }
                 else
                     .local;
                 const tf: fw.Forward = .{
