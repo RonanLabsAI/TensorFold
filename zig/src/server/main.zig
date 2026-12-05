@@ -68,6 +68,7 @@ pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(a);
     if (comptime @import("builtin").os.tag != .windows) if (argv.len == 2 and std.mem.eql(u8, argv[1], pdf_worker.arg)) pdf_worker.serve();
+    if (comptime @hasDecl(@import("native_engines"), "glm_tail_worker_arg")) if (argv.len == 2 and std.mem.eql(u8, argv[1], @import("native_engines").glm_tail_worker_arg)) @import("native_engines").runGlmTailWorker(gpa, io);
     // These commands must work without a model, driver, GPU or checkout.
     if (argv.len == 2 and std.mem.eql(u8, argv[1], "--version")) {
         try std.Io.File.stdout().writeStreamingAll(io, "tensorfold-native " ++ @import("build_options").version ++ "\n");

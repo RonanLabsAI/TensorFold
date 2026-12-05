@@ -210,7 +210,7 @@ pub const Forward = struct {
 
     pub const TailRun = struct {
         t: *@import("cuda_tail.zig").Tail,
-        states: []State,
+        slot: u32,
         prefill: bool,
     };
 
@@ -455,7 +455,7 @@ pub const Forward = struct {
         const pieces = if (f.pieces) |p| (if (f.ranks[0].b.prefill) ranges(R, p.count, &cut) else 0) else 0;
         // overlap.Overlap.begin: pieced with two pieces or more, and split takes a chunk of one piece too
         if (pieces > 1 or (pieces == 1 and f.splits(R))) try f.pieced(f.pieces.?, R, cut[0..pieces]) else try f.whole(R);
-        if (f.tail) |tr| try tr.t.run(f, tr.states, tr.prefill, R);
+        if (f.tail) |tr| try tr.t.run(f, tr.slot, tr.prefill, R);
         try f.finish(R, head);
         if (f.prof) |p| p.mark(f.stream, .head);
     }
@@ -607,6 +607,6 @@ pub const Forward = struct {
             st.pending = 0;
             try st.setPos(f.stream, st.pos + keep);
         }
-        if (f.tail) |tr| try tr.t.commit(tr.states, keep);
+        if (f.tail) |tr| try tr.t.commitSlot(tr.slot, keep);
     }
 };

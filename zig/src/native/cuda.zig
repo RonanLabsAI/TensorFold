@@ -26,6 +26,10 @@ const cuda_families = @import("cuda_families.zig");
 const cuda_witness = @import("cuda_witness.zig");
 /// CUDA families provide metadata, open their lane backend and explain their refusals.
 pub const registry = cuda_families.registry;
+pub const glm_tail_worker_arg = @import("glm_cuda").tail.worker_arg;
+pub fn runGlmTailWorker(gpa: Allocator, io: std.Io) noreturn {
+    @import("glm_cuda").tail.runWorker(gpa, io);
+}
 pub const records = true; // --record opens here (engines.zig refuses it for a backend without this)
 pub const backends: []const []const u8 = &.{"cuda"};
 pub const serves: []const []const u8 = &.{ "--tp", "--mtp-drafts", "--mtp-confidence", "--embedding-residency", "--policy", "--checkpoint-slots", "--spill-gib" };

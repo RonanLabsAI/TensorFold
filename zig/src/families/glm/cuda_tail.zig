@@ -1,10 +1,17 @@
 //! Two-stage heterogeneous GPU layer pipeline (Stage 3c): runs tail backbone layers on a secondary GPU
-//! (e.g., RTX PRO 6000 sm_120) while the primary GPU (e.g., GB300 sm_103) holds embedding, head layers,
-//! final norm, lm_head, and the MTP head. Zero Grace spillover, 100% bit-exact share summation order.
+//! (e.g., RTX PRO 6000 sm_120) in a dedicated child worker process while the primary GPU (e.g., GB300 sm_103)
+//! holds embedding, head layers, final norm, lm_head, and the MTP head.
+//!
+//! Process isolation is required on DGX Station GB300 (driver-managed coherent memory / CDMM), where NVIDIA's
+//! CUDA driver refuses cuInit() if both a coherent C2C GB300 and a discrete PCIe RTX PRO 6000 are visible in
+//! the same OS process. Activations hop through POSIX shared memory (24 KiB decode, 24 MiB prefill) with
+//! pipe-synchronized RPC (~10 us overhead per forward pass). Zero Grace spillover, 100% bit-exact share order.
 const std = @import("std");
+const builtin = @import("builtin");
 const cuda = @import("cuda");
 const core = @import("core");
 const config = @import("config.zig");
+const config_dsa = @import("config_dsa.zig");
 const shard = @import("cuda_shard.zig");
 const weights = @import("cuda_weights.zig");
 const fw = @import("cuda_forward.zig");
@@ -15,6 +22,7 @@ const host_experts_mod = @import("cuda_host_experts.zig");
 
 pub const env_device = "TF_GLM_TAIL_DEVICE";
 pub const env_from = "TF_GLM_TAIL_FROM";
+pub const worker_arg = "--glm-tail-worker";
 
 pub const Spec = struct {
     device: u32,
@@ -73,21 +81,109 @@ fn matchesLayerRange(name: []const u8, layer_prefix: []const u8, from: u32, limi
     return idx >= from and idx < limit;
 }
 
-pub const Share = struct {
-    w: weights.Weights,
-    bp: fw.Buffers,
-    bd: fw.Buffers,
+const Op = enum(u8) {
+    alloc_slot = 1,
+    free_slot = 2,
+    reset_slot = 3,
+    run = 4,
+    commit = 5,
+    shutdown = 6,
 };
+
+const Status = enum(u8) {
+    ok = 0,
+    bad_device = 1,
+    same_device = 2,
+    failed = 3,
+};
+
+const InitReq = extern struct {
+    from: u32,
+    last: u32,
+    capacity: u32,
+    prompt_rows: u32,
+    held_first: u32,
+    held_count: u32,
+    held_total: u32,
+    hop_bytes: u64,
+    tiled: u8,
+    prompt_fixed_k: u8,
+    moe_direct: u8,
+    kda_wide: u8,
+    split: u8,
+    ring: u8,
+    _pad2: [2]u8 = .{ 0, 0 },
+    device_ordinal: u32,
+    primary_uuid: [16]u8,
+    checkpoint_len: u32,
+    shm_path_len: u32,
+};
+
+const InitReply = extern struct {
+    status: u8,
+    _pad: [3]u8 = .{ 0, 0, 0 },
+    sm: u32 = 0,
+    resident_bytes: u64 = 0,
+    name_len: u32 = 0,
+    name: [256]u8 = @splat(0),
+};
+
+const Cmd = extern struct {
+    op: u8,
+    flag: u8 = 0,
+    _pad: [2]u8 = .{ 0, 0 },
+    slot: u32 = 0,
+    arg0: u32 = 0,
+    arg1: u32 = 0,
+};
+
+fn writeAllFd(fd: std.c.fd_t, data: []const u8) !void {
+    if (comptime builtin.os.tag == .windows) return error.TailIncompatible;
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = std.c.write(fd, data.ptr + off, data.len - off);
+        if (rc < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.BrokenPipe;
+        }
+        if (rc == 0) return error.BrokenPipe;
+        off += @intCast(rc);
+    }
+}
+
+fn readExactFd(fd: std.c.fd_t, out: []u8) !void {
+    if (comptime builtin.os.tag == .windows) return error.TailIncompatible;
+    var off: usize = 0;
+    while (off < out.len) {
+        const rc = std.c.read(fd, out.ptr + off, out.len - off);
+        if (rc < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.EndOfStream;
+        }
+        if (rc == 0) return error.EndOfStream;
+        off += @intCast(rc);
+    }
+}
+
+fn readStatus(fd: std.c.fd_t) !Status {
+    var b: [1]u8 = .{0};
+    try readExactFd(fd, &b);
+    return std.enums.fromInt(Status, b[0]) orelse .failed;
+}
+
+fn writeStatus(fd: std.c.fd_t, s: Status) void {
+    const b = [1]u8{@intFromEnum(s)};
+    writeAllFd(fd, &b) catch {};
+}
 
 pub const Tail = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
     d: *const cuda.Driver,
-    primary_ctx: *const cuda.Context,
-    ctx: cuda.Context,
-    stream: cuda.Stream,
-    m: fw.Modules,
-    shares: []Share,
-    packs: mm_mod.Packed = .{},
+    child: std.process.Child,
+    req_fd: std.c.fd_t,
+    rep_fd: std.c.fd_t,
+    shm: []align(std.heap.page_size_min) u8,
     hop: cuda.HostBuffer,
     device_ordinal: u32,
     from: u32,
@@ -109,88 +205,115 @@ pub const Tail = struct {
         tiled: bool,
         prompt_fixed_k: bool,
         moe_direct: bool,
+        kda_wide: bool,
+        split: bool,
+        ring: bool,
         spec: Spec,
     ) !*Tail {
-        const count = try d.deviceCount();
-        if (spec.device >= @as(u32, @intCast(@max(count, 0)))) return error.BadTailDevice;
-        var tail_dev: cuda.abi.Device = 0;
-        try d.check(d.api.cuDeviceGet(&tail_dev, @intCast(spec.device)), "cuDeviceGet");
-        if (tail_dev == primary_ctx.device) return error.TailSameDevice;
-
-        // Allocate portable pinned hop buffer while primary context is current (accessible from both contexts).
+        if (comptime builtin.os.tag != .linux) return error.TailIncompatible;
+        const primary_uuid = try primary_ctx.uuid();
         const hop_bytes = prompt_rows * @as(usize, c.hidden) * 2;
+        if (hop_bytes == 0) return error.BadTailConfig;
+
         var hop = try cuda.HostBuffer.alloc(d, hop_bytes);
         errdefer hop.free();
 
-        const prev_slot = cuda.memory.setDeviceSlot(1);
-        defer _ = cuda.memory.setDeviceSlot(prev_slot);
-        defer primary_ctx.makeCurrent() catch {};
+        // Create shared memory file in /dev/shm (unlinked immediately after worker maps it).
+        var shm_path_buf: [128]u8 = @splat(0);
+        const pid = std.c.getpid();
+        const now: u64 = @truncate(@as(u96, @bitCast(std.Io.Clock.awake.now(io).toNanoseconds())));
+        const shm_path = std.fmt.bufPrint(shm_path_buf[0..127], "/dev/shm/tf-glm-tail-{d}-{x}.bin", .{ pid, now }) catch return error.BadTailConfig;
+        const shm_path_z: [*:0]const u8 = @ptrCast(shm_path.ptr);
+        const shm_fd = std.c.open(shm_path_z, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true }, @as(std.c.mode_t, 0o600));
+        if (shm_fd < 0) return error.BadTailConfig;
+        defer _ = std.c.close(shm_fd);
+        errdefer _ = std.c.unlink(shm_path_z);
 
-        var ctx = try cuda.Context.init(d, @intCast(spec.device));
-        errdefer ctx.deinit();
+        if (std.c.ftruncate(shm_fd, @intCast(hop_bytes)) != 0) return error.BadTailConfig;
+        const shm = try std.posix.mmap(null, hop_bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, shm_fd, 0);
+        errdefer std.posix.munmap(shm);
 
-        const tail_sm = try ctx.capability();
-        var name_buf: [256]u8 = undefined;
-        const tail_name = ctx.name(&name_buf) catch "GPU";
-        const mem0 = try ctx.memInfo();
+        const exe_path = try std.process.executablePathAlloc(io, gpa);
+        defer gpa.free(exe_path);
+        var dev_env_buf: [64]u8 = undefined;
+        const dev_env = std.fmt.bufPrint(&dev_env_buf, "CUDA_VISIBLE_DEVICES={d}", .{spec.device}) catch return error.BadTailConfig;
+        const argv = [_][]const u8{
+            "/usr/bin/env",
+            "-u",
+            env_device,
+            "-u",
+            env_from,
+            "CUDA_DEVICE_ORDER=PCI_BUS_ID",
+            dev_env,
+            exe_path,
+            worker_arg,
+        };
+        var child = try std.process.spawn(io, .{ .argv = &argv, .stdin = .pipe, .stdout = .pipe });
+        errdefer {
+            if (child.stdin) |f| f.close(io);
+            if (child.stdout) |f| f.close(io);
+            if (child.id) |cid| {
+                std.posix.kill(cid, .KILL) catch {};
+                _ = child.wait(io) catch {};
+            }
+        }
+        const req_fd = child.stdin.?.handle;
+        const rep_fd = child.stdout.?.handle;
+
+        const init_req: InitReq = .{
+            .from = tail_layers[0],
+            .last = tail_layers[tail_layers.len - 1] + 1,
+            .capacity = @intCast(capacity),
+            .prompt_rows = @intCast(prompt_rows),
+            .held_first = @intCast(held.first),
+            .held_count = @intCast(held.count),
+            .held_total = @intCast(held.total),
+            .hop_bytes = hop_bytes,
+            .tiled = @intFromBool(tiled),
+            .prompt_fixed_k = @intFromBool(prompt_fixed_k),
+            .moe_direct = @intFromBool(moe_direct),
+            .kda_wide = @intFromBool(kda_wide),
+            .split = @intFromBool(split),
+            .ring = @intFromBool(ring),
+            .device_ordinal = spec.device,
+            .primary_uuid = primary_uuid,
+            .checkpoint_len = @intCast(checkpoint.len),
+            .shm_path_len = @intCast(shm_path.len),
+        };
+        try writeAllFd(req_fd, std.mem.asBytes(&init_req));
+        try writeAllFd(req_fd, checkpoint);
+        try writeAllFd(req_fd, shm_path);
+
+        var reply: InitReply = .{ .status = @intFromEnum(Status.failed) };
+        readExactFd(rep_fd, std.mem.asBytes(&reply)) catch return error.BadTailDevice;
+        _ = std.c.unlink(shm_path_z); // both processes hold active mmaps now
+
+        const st = std.enums.fromInt(Status, reply.status) orelse .failed;
+        switch (st) {
+            .ok => {},
+            .bad_device => return error.BadTailDevice,
+            .same_device => return error.TailSameDevice,
+            .failed => return error.BadTailConfig,
+        }
+
         const gib: f64 = 1 << 30;
-        std.log.info(
-            "glm: opening tail pipeline stage on device {d} ({s}, sm_{d}, {d:.1}/{d:.1} GiB free) for layers {d}..{d}",
-            .{ spec.device, tail_name, tail_sm, @as(f64, @floatFromInt(mem0.free)) / gib, @as(f64, @floatFromInt(mem0.total)) / gib, tail_layers[0], tail_layers[tail_layers.len - 1] },
-        );
-
-        var stream = try cuda.Stream.init(d, false);
-        errdefer stream.deinit();
-
-        var m = try fw.Modules.load(d, &ctx, null, c.rope != 0, false);
-        errdefer m.deinit();
-        m.tiled = tiled;
-        m.mm.prompt_fixed_k = prompt_fixed_k;
-        m.moe_direct = moe_direct;
-
-        const shares = try gpa.alloc(Share, held.count);
-        var loaded: usize = 0;
-        errdefer {
-            for (shares[0..loaded]) |*s| deinitShare(s);
-            gpa.free(shares);
-        }
-        var packs: mm_mod.Packed = .{};
-        errdefer {
-            gpa.free(packs.ptrs);
-            gpa.free(packs.bits);
-        }
-        const no_spill: host_experts_mod.Plan = .{};
-        const tiler: tile.Tiler = .{ .gpa = gpa, .mk = &m.mm, .s = stream, .d = d, .enabled = tiled, .dense = 16, .head = 16, .packs = &packs };
-
-        for (shares, 0..) |*s, j| {
-            const sh = try shard.Share.of(&c, held.first + j, held.total);
-            const raw_w = try weights.load(gpa, io, d, stream, m.tools(), checkpoint, c, sh, tail_layers, false, &no_spill, .tail);
-            s.w = try @import("cuda_load_owner.zig").finish(raw_w, tiler, tile.Tiler.apply);
-            errdefer s.w.deinit();
-            s.bp = try fw.Buffers.init(d, &s.w, prompt_rows, true, capacity);
-            errdefer s.bp.deinit();
-            s.bd = try fw.Buffers.init(d, &s.w, fw.window_rows, false, capacity);
-            loaded += 1;
-        }
-        try stream.synchronize();
-
         const prim_gib = @as(f64, @floatFromInt(cuda.usage(false).device)) / gib;
-        const tail_gib = @as(f64, @floatFromInt(cuda.memory.secondaryDeviceBytes())) / gib;
+        const tail_gib = @as(f64, @floatFromInt(reply.resident_bytes)) / gib;
+        const tail_name = reply.name[0..@min(reply.name_len, reply.name.len)];
         std.log.info(
-            "glm: 2-stage pipeline resident: primary GPU (layers 0..{d} + head/MTP) {d:.2} GiB; tail device {d} ({s}, sm_{d}, layers {d}..{d}) {d:.2} GiB",
-            .{ spec.from - 1, prim_gib, spec.device, tail_name, tail_sm, tail_layers[0], tail_layers[tail_layers.len - 1], tail_gib },
+            "glm: 2-stage pipeline resident: primary GPU (layers 0..{d} + head/MTP) {d:.2} GiB; tail worker device {d} ({s}, sm_{d}, layers {d}..{d}) {d:.2} GiB",
+            .{ spec.from - 1, prim_gib, spec.device, tail_name, reply.sm, tail_layers[0], tail_layers[tail_layers.len - 1], tail_gib },
         );
 
         const t = try gpa.create(Tail);
         t.* = .{
             .gpa = gpa,
+            .io = io,
             .d = d,
-            .primary_ctx = primary_ctx,
-            .ctx = ctx,
-            .stream = stream,
-            .m = m,
-            .shares = shares,
-            .packs = packs,
+            .child = child,
+            .req_fd = req_fd,
+            .rep_fd = rep_fd,
+            .shm = shm,
             .hop = hop,
             .device_ordinal = spec.device,
             .from = spec.from,
@@ -198,144 +321,332 @@ pub const Tail = struct {
             .hidden = c.hidden,
             .max_rows = prompt_rows,
         };
-        if (tiled) t.m.packs = &t.packs;
         return t;
-    }
-
-    fn deinitShare(s: *Share) void {
-        s.bd.deinit();
-        s.bp.deinit();
-        s.w.deinit();
     }
 
     pub fn deinit(t: *Tail) void {
         const gpa = t.gpa;
-        const prev_slot = cuda.memory.setDeviceSlot(1);
-        t.ctx.makeCurrent() catch {};
-        t.stream.synchronize() catch {};
-        for (t.shares) |*s| deinitShare(s);
-        gpa.free(t.shares);
-        gpa.free(t.packs.ptrs);
-        gpa.free(t.packs.bits);
-        t.m.deinit();
-        t.stream.deinit();
-        t.ctx.deinit();
-        _ = cuda.memory.setDeviceSlot(prev_slot);
-        t.primary_ctx.makeCurrent() catch {};
+        const cmd: Cmd = .{ .op = @intFromEnum(Op.shutdown) };
+        writeAllFd(t.req_fd, std.mem.asBytes(&cmd)) catch {};
+        _ = readStatus(t.rep_fd) catch .ok;
+        if (t.child.stdin) |f| f.close(t.io);
+        if (t.child.stdout) |f| f.close(t.io);
+        if (t.child.id != null) _ = t.child.wait(t.io) catch {};
+        if (comptime builtin.os.tag == .linux) std.posix.munmap(t.shm);
         t.hop.free();
         gpa.destroy(t);
     }
 
-    /// Allocates one sequence's KV states for every tail share on the tail GPU (no MTP cache).
-    pub fn states(t: *Tail, gpa: std.mem.Allocator, capacity: usize, kv8: bool) ![]fw.State {
-        const prev_slot = cuda.memory.setDeviceSlot(1);
-        defer _ = cuda.memory.setDeviceSlot(prev_slot);
-        try t.ctx.makeCurrent();
-        defer t.primary_ctx.makeCurrent() catch {};
-
-        const out = try gpa.alloc(fw.State, t.shares.len);
-        var made: usize = 0;
-        errdefer {
-            for (out[0..made]) |*s| s.deinit();
-            gpa.free(out);
-        }
-        for (out, t.shares) |*st, *sh| {
-            st.* = try fw.State.initTail(gpa, t.d, &sh.w, capacity, kv8);
-            made += 1;
-        }
-        return out;
+    fn sendCmd(t: *Tail, cmd: Cmd) !void {
+        try writeAllFd(t.req_fd, std.mem.asBytes(&cmd));
+        const st = try readStatus(t.rep_fd);
+        if (st != .ok) return error.BadTailConfig;
     }
 
-    pub fn freeStates(t: *Tail, gpa: std.mem.Allocator, sts: []fw.State) void {
-        if (sts.len == 0) return;
-        const prev_slot = cuda.memory.setDeviceSlot(1);
-        t.ctx.makeCurrent() catch {};
-        cuda.completion.drain(t.d, t.stream, "GLM tail sequence release did not drain");
-        for (sts) |*s| s.deinit();
-        gpa.free(sts);
-        _ = cuda.memory.setDeviceSlot(prev_slot);
-        t.primary_ctx.makeCurrent() catch {};
+    /// Allocates one sequence's KV states for every tail share on the tail worker GPU (no MTP cache).
+    pub fn allocSlot(t: *Tail, slot: u32, capacity: usize, kv8: bool) !void {
+        try t.sendCmd(.{ .op = @intFromEnum(Op.alloc_slot), .flag = @intFromBool(kv8), .slot = slot, .arg0 = @intCast(capacity) });
     }
 
-    pub fn reset(t: *Tail, sts: []fw.State) !void {
-        if (sts.len == 0) return;
-        const prev_slot = cuda.memory.setDeviceSlot(1);
-        defer _ = cuda.memory.setDeviceSlot(prev_slot);
-        try t.ctx.makeCurrent();
-        defer t.primary_ctx.makeCurrent() catch {};
-        for (sts) |*st| try st.reset(t.stream);
-        try t.stream.synchronize();
+    pub fn freeSlot(t: *Tail, slot: u32) void {
+        t.sendCmd(.{ .op = @intFromEnum(Op.free_slot), .slot = slot }) catch {};
+    }
+
+    pub fn resetSlot(t: *Tail, slot: u32) !void {
+        try t.sendCmd(.{ .op = @intFromEnum(Op.reset_slot), .slot = slot });
     }
 
     /// Ensures every sequence created before Tail.init receives its tail KV states.
     pub fn fill(t: *Tail, e: anytype) !void {
-        for (e.seqs.items) |q| if (q) |x| if (x.tail.len < t.shares.len) {
-            x.tail = try t.states(e.gpa, e.capacity, e.settings.kv8);
+        for (e.seqs.items, 0..) |q, slot| if (q) |x| if (!x.has_tail) {
+            try t.allocSlot(@intCast(slot), e.capacity, e.settings.kv8);
+            x.has_tail = true;
         };
     }
 
-    /// Executes layers `from..last-1` on the tail GPU, hopping bf16 [R][hidden] through pinned host RAM.
-    pub fn run(t: *Tail, primary: *const fw.Forward, sts: []fw.State, prefill: bool, R: usize) !void {
+    /// Executes layers `from..last-1` on the tail worker GPU, hopping bf16 [R][hidden] through POSIX shared memory.
+    pub fn run(t: *Tail, primary: *const fw.Forward, slot: u32, prefill: bool, R: usize) !void {
         if (R == 0 or R > t.max_rows) return error.BadWindow;
-        if (sts.len != t.shares.len) return error.BadTailConfig;
         const bytes = R * @as(usize, t.hidden) * 2;
 
-        // 1. Primary GPU -> pinned host hop buffer.
+        // 1. Primary GPU -> pinned host hop buffer -> shared memory.
         try t.d.check(t.d.api.cuMemcpyDtoHAsync_v2(t.hop.bytes.ptr, primary.ranks[0].b.hidden, bytes, primary.stream.handle), "tail DtoH");
         try primary.stream.synchronize();
+        @memcpy(t.shm[0..bytes], t.hop.bytes[0..bytes]);
 
-        // 2. Switch to tail GPU, upload hidden -> x, run layers from..last-1, download hidden -> hop.
-        {
-            const prev_slot = cuda.memory.setDeviceSlot(1);
-            defer _ = cuda.memory.setDeviceSlot(prev_slot);
-            try t.ctx.makeCurrent();
-            defer t.primary_ctx.makeCurrent() catch {};
+        // 2. Worker runs layers `from..last-1` on tail GPU and writes output back to shared memory.
+        try t.sendCmd(.{ .op = @intFromEnum(Op.run), .flag = @intFromBool(prefill), .slot = slot, .arg0 = @intCast(R) });
 
-            var rank_buf: [held_shares.max_held]fw.Rank = undefined;
-            for (t.shares, sts, 0..) |*sh, *st, j| {
-                const buf = if (prefill) &sh.bp else &sh.bd;
-                try st.ready(t.stream, R);
-                st.pending = R;
-                st.prompt = prefill;
-                try t.d.check(t.d.api.cuMemcpyHtoDAsync_v2(buf.x, t.hop.bytes.ptr, bytes, t.stream.handle), "tail HtoD");
-                rank_buf[j] = .{ .w = &sh.w, .st = st, .b = buf };
-            }
-            const tf: fw.Forward = .{
-                .d = t.d,
-                .m = &t.m,
-                .stream = t.stream,
-                .ranks = rank_buf[0..t.shares.len],
-                .exchange = .local,
-                .kda_wide = primary.kda_wide,
-                .split = primary.split,
-                .ring = primary.ring,
-            };
-            try tf.whole(R);
-            try t.d.check(t.d.api.cuMemcpyDtoHAsync_v2(t.hop.bytes.ptr, rank_buf[0].b.hidden, bytes, t.stream.handle), "tail return DtoH");
-            try t.stream.synchronize();
-        }
-
-        // 3. Pinned host hop buffer -> every primary share's b.hidden (before primary runs finish/lm_head).
+        // 3. Shared memory -> pinned host hop buffer -> every primary share's b.hidden.
+        @memcpy(t.hop.bytes[0..bytes], t.shm[0..bytes]);
         for (primary.ranks) |r| {
             try t.d.check(t.d.api.cuMemcpyHtoDAsync_v2(r.b.hidden, t.hop.bytes.ptr, bytes, primary.stream.handle), "tail return HtoD");
         }
     }
 
     /// Commits `keep` rows on every tail share's KV state.
-    pub fn commit(t: *Tail, sts: []fw.State, keep: usize) !void {
-        if (sts.len == 0) return;
-        const prev_slot = cuda.memory.setDeviceSlot(1);
-        defer _ = cuda.memory.setDeviceSlot(prev_slot);
-        try t.ctx.makeCurrent();
-        defer t.primary_ctx.makeCurrent() catch {};
-        for (sts) |*st| {
-            if (keep == 0 or keep > st.pending or (st.prompt and keep != st.pending)) return error.BadCommit;
-            st.pending = 0;
-            try st.setPos(t.stream, st.pos + keep);
-        }
-        try t.stream.synchronize();
+    pub fn commitSlot(t: *Tail, slot: u32, keep: usize) !void {
+        try t.sendCmd(.{ .op = @intFromEnum(Op.commit), .slot = slot, .arg0 = @intCast(keep) });
     }
 };
+
+const WorkerShare = struct {
+    w: weights.Weights,
+    bp: fw.Buffers,
+    bd: fw.Buffers,
+};
+
+fn deinitWorkerShare(s: *WorkerShare) void {
+    s.bd.deinit();
+    s.bp.deinit();
+    s.w.deinit();
+}
+
+/// Entry point for the isolated tail-GPU child worker process (`--glm-tail-worker`).
+pub fn runWorker(gpa: std.mem.Allocator, io: std.Io) noreturn {
+    if (comptime builtin.os.tag != .linux) std.process.exit(1);
+    workerMain(gpa, io) catch |err| {
+        std.log.err("glm tail worker failed: {s}", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    std.process.exit(0);
+}
+
+fn sendInitError(rep_fd: std.c.fd_t, status: Status) void {
+    var reply: InitReply = .{ .status = @intFromEnum(status) };
+    writeAllFd(rep_fd, std.mem.asBytes(&reply)) catch {};
+}
+
+fn workerMain(gpa: std.mem.Allocator, io: std.Io) !void {
+    const req_fd: std.c.fd_t = std.c.STDIN_FILENO;
+    const rep_fd: std.c.fd_t = std.c.STDOUT_FILENO;
+
+    var req: InitReq = undefined;
+    readExactFd(req_fd, std.mem.asBytes(&req)) catch return;
+    const ck_path = try gpa.alloc(u8, req.checkpoint_len);
+    defer gpa.free(ck_path);
+    try readExactFd(req_fd, ck_path);
+    const shm_path = try gpa.allocSentinel(u8, req.shm_path_len, 0);
+    defer gpa.free(shm_path);
+    try readExactFd(req_fd, shm_path);
+
+    const shm_fd = std.c.open(shm_path.ptr, .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
+    if (shm_fd < 0) {
+        sendInitError(rep_fd, .failed);
+        return error.BadTailConfig;
+    }
+    const shm = std.posix.mmap(null, @intCast(req.hop_bytes), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, shm_fd, 0) catch |err| {
+        _ = std.c.close(shm_fd);
+        sendInitError(rep_fd, .failed);
+        return err;
+    };
+    _ = std.c.close(shm_fd);
+    defer std.posix.munmap(shm);
+
+    const d = cuda.Driver.open() catch |err| {
+        sendInitError(rep_fd, .bad_device);
+        return err;
+    };
+    const count = d.deviceCount() catch {
+        sendInitError(rep_fd, .bad_device);
+        return error.BadTailDevice;
+    };
+    if (count <= 0) {
+        sendInitError(rep_fd, .bad_device);
+        return error.BadTailDevice;
+    }
+    var ctx = cuda.Context.init(&d, 0) catch |err| {
+        sendInitError(rep_fd, .bad_device);
+        return err;
+    };
+    defer ctx.deinit();
+
+    const tail_uuid = try ctx.uuid();
+    if (std.mem.eql(u8, &tail_uuid, &req.primary_uuid)) {
+        sendInitError(rep_fd, .same_device);
+        return;
+    }
+
+    const tail_sm = try ctx.capability();
+    var name_buf: [256]u8 = undefined;
+    const tail_name = ctx.name(&name_buf) catch "GPU";
+    const mem0 = try ctx.memInfo();
+    const gib: f64 = 1 << 30;
+    std.log.info(
+        "glm: tail worker opened physical device {d} ({s}, sm_{d}, {d:.1}/{d:.1} GiB free) for layers {d}..{d}",
+        .{ req.device_ordinal, tail_name, tail_sm, @as(f64, @floatFromInt(mem0.free)) / gib, @as(f64, @floatFromInt(mem0.total)) / gib, req.from, req.last - 1 },
+    );
+
+    const cfg_path = try std.fs.path.join(gpa, &.{ ck_path, "config.json" });
+    defer gpa.free(cfg_path);
+    const cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 24));
+    defer gpa.free(cfg_text);
+    const c = try config_dsa.of(gpa, cfg_text);
+
+    var stream = try cuda.Stream.init(&d, false);
+    defer stream.deinit();
+
+    var m = try fw.Modules.load(&d, &ctx, null, c.rope != 0, false);
+    defer m.deinit();
+    m.tiled = req.tiled != 0;
+    m.mm.prompt_fixed_k = req.prompt_fixed_k != 0;
+    m.moe_direct = req.moe_direct != 0;
+
+    const tail_layers = try gpa.alloc(u32, req.last - req.from);
+    defer gpa.free(tail_layers);
+    for (tail_layers, 0..) |*l, i| l.* = req.from + @as(u32, @intCast(i));
+
+    const shares = try gpa.alloc(WorkerShare, req.held_count);
+    var loaded: usize = 0;
+    defer {
+        for (shares[0..loaded]) |*s| deinitWorkerShare(s);
+        gpa.free(shares);
+    }
+    var packs: mm_mod.Packed = .{};
+    defer {
+        gpa.free(packs.ptrs);
+        gpa.free(packs.bits);
+    }
+    const no_spill: host_experts_mod.Plan = .{};
+    const tiler: tile.Tiler = .{ .gpa = gpa, .mk = &m.mm, .s = stream, .d = &d, .enabled = m.tiled, .dense = 16, .head = 16, .packs = &packs };
+
+    for (shares, 0..) |*s, j| {
+        const sh = try shard.Share.of(&c, req.held_first + j, req.held_total);
+        const raw_w = try weights.load(gpa, io, &d, stream, m.tools(), ck_path, c, sh, tail_layers, false, &no_spill, .tail);
+        s.w = try @import("cuda_load_owner.zig").finish(raw_w, tiler, tile.Tiler.apply);
+        errdefer s.w.deinit();
+        s.bp = try fw.Buffers.init(&d, &s.w, req.prompt_rows, true, req.capacity);
+        errdefer s.bp.deinit();
+        s.bd = try fw.Buffers.init(&d, &s.w, fw.window_rows, false, req.capacity);
+        loaded += 1;
+    }
+    if (m.tiled) m.packs = &packs;
+    try stream.synchronize();
+
+    var hop = try cuda.HostBuffer.alloc(&d, @intCast(req.hop_bytes));
+    defer hop.free();
+
+    var slots: std.ArrayList(?[]fw.State) = .empty;
+    defer {
+        stream.synchronize() catch {};
+        for (slots.items) |maybe| if (maybe) |sts| {
+            for (sts) |*st| st.deinit();
+            gpa.free(sts);
+        };
+        slots.deinit(gpa);
+    }
+
+    var reply: InitReply = .{
+        .status = @intFromEnum(Status.ok),
+        .sm = tail_sm,
+        .resident_bytes = cuda.usage(false).device,
+        .name_len = @intCast(@min(tail_name.len, 256)),
+    };
+    @memcpy(reply.name[0..reply.name_len], tail_name[0..reply.name_len]);
+    try writeAllFd(rep_fd, std.mem.asBytes(&reply));
+
+    while (true) {
+        var cmd: Cmd = undefined;
+        readExactFd(req_fd, std.mem.asBytes(&cmd)) catch break;
+        const op = std.enums.fromInt(Op, cmd.op) orelse {
+            writeStatus(rep_fd, .failed);
+            break;
+        };
+        switch (op) {
+            .alloc_slot => {
+                if (cmd.slot >= slots.items.len) try slots.appendNTimes(gpa, null, cmd.slot + 1 - slots.items.len);
+                if (slots.items[cmd.slot] == null) {
+                    const out = try gpa.alloc(fw.State, shares.len);
+                    var made: usize = 0;
+                    errdefer {
+                        for (out[0..made]) |*s| s.deinit();
+                        gpa.free(out);
+                    }
+                    for (out, shares) |*st, *sh| {
+                        st.* = try fw.State.initTail(gpa, &d, &sh.w, cmd.arg0, cmd.flag != 0);
+                        made += 1;
+                    }
+                    slots.items[cmd.slot] = out;
+                }
+                writeStatus(rep_fd, .ok);
+            },
+            .free_slot => {
+                if (cmd.slot < slots.items.len) if (slots.items[cmd.slot]) |sts| {
+                    cuda.completion.drain(&d, stream, "GLM tail worker sequence release did not drain");
+                    for (sts) |*st| st.deinit();
+                    gpa.free(sts);
+                    slots.items[cmd.slot] = null;
+                };
+                writeStatus(rep_fd, .ok);
+            },
+            .reset_slot => {
+                if (cmd.slot >= slots.items.len or slots.items[cmd.slot] == null) {
+                    writeStatus(rep_fd, .failed);
+                    continue;
+                }
+                for (slots.items[cmd.slot].?) |*st| try st.reset(stream);
+                try stream.synchronize();
+                writeStatus(rep_fd, .ok);
+            },
+            .run => {
+                if (cmd.slot >= slots.items.len or slots.items[cmd.slot] == null) {
+                    writeStatus(rep_fd, .failed);
+                    continue;
+                }
+                const sts = slots.items[cmd.slot].?;
+                const R: usize = cmd.arg0;
+                const prefill = cmd.flag != 0;
+                const bytes = R * @as(usize, c.hidden) * 2;
+                @memcpy(hop.bytes[0..bytes], shm[0..bytes]);
+                var rank_buf: [held_shares.max_held]fw.Rank = undefined;
+                for (shares, sts, 0..) |*sh, *st, j| {
+                    const buf = if (prefill) &sh.bp else &sh.bd;
+                    try st.ready(stream, R);
+                    st.pending = R;
+                    st.prompt = prefill;
+                    try d.check(d.api.cuMemcpyHtoDAsync_v2(buf.x, hop.bytes.ptr, bytes, stream.handle), "tail worker HtoD");
+                    rank_buf[j] = .{ .w = &sh.w, .st = st, .b = buf };
+                }
+                const tf: fw.Forward = .{
+                    .d = &d,
+                    .m = &m,
+                    .stream = stream,
+                    .ranks = rank_buf[0..shares.len],
+                    .exchange = .local,
+                    .kda_wide = req.kda_wide != 0,
+                    .split = req.split != 0,
+                    .ring = req.ring != 0,
+                };
+                try tf.whole(R);
+                try d.check(d.api.cuMemcpyDtoHAsync_v2(hop.bytes.ptr, rank_buf[0].b.hidden, bytes, stream.handle), "tail worker DtoH");
+                try stream.synchronize();
+                @memcpy(shm[0..bytes], hop.bytes[0..bytes]);
+                writeStatus(rep_fd, .ok);
+            },
+            .commit => {
+                if (cmd.slot >= slots.items.len or slots.items[cmd.slot] == null) {
+                    writeStatus(rep_fd, .failed);
+                    continue;
+                }
+                const keep: usize = cmd.arg0;
+                for (slots.items[cmd.slot].?) |*st| {
+                    if (keep == 0 or keep > st.pending or (st.prompt and keep != st.pending)) {
+                        writeStatus(rep_fd, .failed);
+                        return error.BadCommit;
+                    }
+                    st.pending = 0;
+                    try st.setPos(stream, st.pos + keep);
+                }
+                try stream.synchronize();
+                writeStatus(rep_fd, .ok);
+            },
+            .shutdown => {
+                writeStatus(rep_fd, .ok);
+                break;
+            },
+        }
+    }
+}
 
 test "tail pipeline spec parser requires both TF_GLM_TAIL_DEVICE and TF_GLM_TAIL_FROM together" {
     try std.testing.expectEqual(@as(?Spec, null), try parseSpec(null, null));
@@ -348,10 +659,9 @@ test "tail pipeline spec parser requires both TF_GLM_TAIL_DEVICE and TF_GLM_TAIL
 
 test "tail pipeline validator enforces full GLM-5.3 TP=1 and non-shared sparse-indexer boundaries" {
     const a = std.testing.allocator;
-    const dsa_mod = @import("config_dsa.zig");
-    const json = try dsa_mod.dsaConfig(a, 78, 3, 256, 154880);
+    const json = try config_dsa.dsaConfig(a, 78, 3, 256, 154880);
     defer a.free(json);
-    const c = try dsa_mod.parse(a, json);
+    const c = try config_dsa.parse(a, json);
 
     // Valid indexer-computing boundaries: 58, 62, 66, 70, 74
     for ([_]u32{ 6, 58, 62, 66, 70, 74 }) |from| {
@@ -370,10 +680,9 @@ test "tail pipeline validator enforces full GLM-5.3 TP=1 and non-shared sparse-i
 
 test "cache Shape.ofLayers maps tail layers 62..77 to pooled keys at offsets 0, 4, 8, 12" {
     const a = std.testing.allocator;
-    const dsa_mod = @import("config_dsa.zig");
-    const json = try dsa_mod.dsaConfig(a, 78, 3, 256, 154880);
+    const json = try config_dsa.dsaConfig(a, 78, 3, 256, 154880);
     defer a.free(json);
-    const c = try dsa_mod.parse(a, json);
+    const c = try config_dsa.parse(a, json);
 
     const FakeLayer = struct { index: u32, mixer: config.Kind };
     var tail: [16]FakeLayer = undefined;
@@ -452,10 +761,10 @@ test "cuda.memory per-device slot separates secondary GPU DeviceBuffers from pri
     {
         const prev = cuda.memory.setDeviceSlot(1);
         defer _ = cuda.memory.setDeviceSlot(prev);
-        var tail = try cuda.DeviceBuffer.alloc(&d, 4096);
+        var sec = try cuda.DeviceBuffer.alloc(&d, 4096);
+        defer sec.free();
         try std.testing.expectEqual(usage0.device + 1024, cuda.usage(false).device);
         try std.testing.expectEqual(sec0 + 4096, cuda.memory.secondaryDeviceBytes());
-        tail.free();
     }
     try std.testing.expectEqual(sec0, cuda.memory.secondaryDeviceBytes());
 }

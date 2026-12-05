@@ -277,7 +277,7 @@ pub const Engine = struct {
         }
         try held_shares.fill(e);
         if (tail_spec) |sp| {
-            e.tail = try tail_mod.Tail.init(gpa, io, d, ctx, checkpoint, c, held, tail_layers, o.capacity, e.bp.rows, o.settings.tiled, o.settings.prompt_fixed_k, e.m.moe_direct, sp);
+            e.tail = try tail_mod.Tail.init(gpa, io, d, ctx, checkpoint, c, held, tail_layers, o.capacity, e.bp.rows, o.settings.tiled, o.settings.prompt_fixed_k, e.m.moe_direct, o.settings.kda_wide, o.settings.split, o.settings.ring, sp);
             try e.tail.?.fill(e);
         }
         errdefer if (e.tail) |t| t.deinit();
@@ -374,7 +374,7 @@ pub const Engine = struct {
     pub fn view(e: *Engine, b: *fw.Buffers, out: *[1]fw.Rank) fw.Forward {
         out.* = .{.{ .w = &e.w, .st = &e.cur.st, .b = b }};
         const im: ?fw.ImageRows = if (e.images) |v| .{ .v = v, .slot = e.slot } else null;
-        const tail_run: ?fw.Forward.TailRun = if (e.tail) |t| .{ .t = t, .states = e.cur.tail, .prefill = b == &e.bp } else null;
+        const tail_run: ?fw.Forward.TailRun = if (e.tail) |t| .{ .t = t, .slot = e.slot, .prefill = b == &e.bp } else null;
         return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = if (e.local.len > 0) held_shares.ranks(e, b) else out, .exchange = e.exchange(), .pieces = prompt_pair.piecesOf(e, b), .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .images = im, .taps = if (e.drafter) |dr| dr.taps(b == &e.bp) else null, .shared_side = if (e.shared_side) |*side| side else null, .l2pf = if (e.l2pf) |*p| p else null, .pair_experts = e.pair != null and e.settings.pair_experts, .tail = tail_run };
     }
 
@@ -399,7 +399,10 @@ pub const Engine = struct {
                 q.st.deinit();
                 held_shares.freeStates(e.gpa, q.more);
             }
-            if (e.tail) |t| q.tail = try t.states(e.gpa, e.capacity, e.settings.kv8);
+            if (e.tail) |t| {
+                try t.allocSlot(slot, e.capacity, e.settings.kv8);
+                q.has_tail = true;
+            }
             e.seqs.items[slot] = q;
         }
         e.cur = e.seqs.items[slot].?;
@@ -426,7 +429,7 @@ pub const Engine = struct {
         cuda.completion.drain(e.d, e.stream, "GLM sequence release did not drain");
         q.st.deinit();
         held_shares.freeStates(e.gpa, q.more);
-        if (e.tail) |t| t.freeStates(e.gpa, q.tail);
+        if (e.tail) |t| if (q.has_tail) t.freeSlot(@intCast(slot));
         q.cuts.deinit(e.gpa);
         e.gpa.destroy(q);
         e.seqs.items[slot] = null;
@@ -454,7 +457,7 @@ pub const Engine = struct {
         e.cur.in_head = 0;
         e.cur.cuts.clearRetainingCapacity(); // a request without starts cuts on the grid alone
         try held_shares.reset(e);
-        if (e.tail) |t| try t.reset(e.cur.tail);
+        if (e.tail) |t| try t.resetSlot(e.slot);
         if (e.drafter) |dr| try dr.restart(e.slot, 0);
     }
 
