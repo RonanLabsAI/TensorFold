@@ -51,13 +51,16 @@ pub const Weights = struct {
     rope_inv: u64 = 0, // full GLM-5.3's roped dims' fp32 frequencies, every layer's (cuda_dsa_load)
     tfq3: ?*@import("cuda_tfq3.zig").Store = null,
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
+    host_buffers: std.ArrayList(cuda.HostBuffer) = .empty,
     named: std.ArrayList(Named) = .empty,
 
     pub fn deinit(w: *Weights) void {
         if (w.tfq3) |t| t.deinit(w.gpa);
         for (w.buffers.items) |*b| b.free();
+        for (w.host_buffers.items) |*b| b.free();
         for (w.named.items) |n| w.gpa.free(n.name);
         w.buffers.deinit(w.gpa);
+        w.host_buffers.deinit(w.gpa);
         w.named.deinit(w.gpa);
         w.gpa.free(w.layers);
         w.* = undefined;
@@ -96,6 +99,7 @@ const Loader = struct {
     staging: @import("cuda_load_pack.zig").Staging = .{}, // the packed experts' mapped pinned memory, piece to piece
     recipes: ?*const core.modelopt.Recipes = null, // MIXED_PRECISION's table; null: the tensors decide (NVFP4)
     prefix: []const u8 = "model.language_model.", // prefixOf the config
+    host_experts: @import("cuda_host_experts.zig").Plan = .{}, // tail EXL3 routed trellises mapped in pinned host RAM
 
     pub fn get(L: *Loader, comptime fmt: []const u8, args: anytype) !Tensor {
         L.last = try std.fmt.bufPrint(&L.name_buf, "{s}" ++ fmt, .{L.prefix} ++ args);
@@ -158,6 +162,15 @@ const Loader = struct {
     /// The host bytes gathered so far uploaded as one tensor named `fmt`.
     pub fn put(L: *Loader, comptime fmt: []const u8, args: anytype) !u64 {
         const ptr = try @import("cuda_upload_owner.zig").keep(L, try cuda.DeviceBuffer.fromHost(L.d, L.host.items), fmt, args);
+        L.host.clearRetainingCapacity();
+        return ptr;
+    }
+
+    /// The host bytes gathered so far placed in mapped pinned host memory and named `fmt`.
+    pub fn putHost(L: *Loader, comptime fmt: []const u8, args: anytype) !u64 {
+        const buf = try cuda.HostBuffer.allocMapped(L.d, L.host.items.len);
+        @memcpy(buf.bytes, L.host.items);
+        const ptr = try @import("cuda_upload_owner.zig").keepHost(L, buf, fmt, args);
         L.host.clearRetainingCapacity();
         return ptr;
     }
@@ -483,8 +496,11 @@ fn recipeTable(r: *const core.modelopt.Recipes) ?*const core.modelopt.Recipes {
 }
 
 /// weights.load without the MTP head: embedding, layers, final norm, the rank's head rows (bf16, MXFP8); `pack_dense`.
-pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, with_mtp: bool) !Weights {
-    if (@import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) return @import("cuda_tfq3.zig").loadWeights(gpa, io, d, stream, tools, dir, c, share, layers, with_mtp);
+pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, with_mtp: bool, host_experts: @import("cuda_host_experts.zig").Plan) !Weights {
+    if (@import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) {
+        if (host_experts.active()) return error.ExpertHostNeedsExl3;
+        return @import("cuda_tfq3.zig").loadWeights(gpa, io, d, stream, tools, dir, c, share, layers, with_mtp);
+    }
     var w: Weights = .{ .gpa = gpa, .config = c, .share = share };
     errdefer w.deinit();
     const prefix = prefixOf(&c);
@@ -493,7 +509,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
     var head_ck = try core.Checkpoint.openModelPrefix(gpa, io, dir, "lm_head.");
     defer core.checkpoint.cache.close(&head_ck);
     try @import("cuda_dfloat11.zig").attach(gpa, io, dir, &c, &.{ &ck, &head_ck });
-    var L: Loader = .{ .gpa = gpa, .d = d, .stream = stream, .pack_dense = tools.pack_dense, .tools = tools, .w = &w, .ck = &ck, .prefix = prefix };
+    var L: Loader = .{ .gpa = gpa, .d = d, .stream = stream, .pack_dense = tools.pack_dense, .tools = tools, .w = &w, .ck = &ck, .prefix = prefix, .host_experts = host_experts };
     defer L.host.deinit(gpa);
     defer L.staging.deinit();
     var recipes = try formats.readRecipes(gpa, io, dir);

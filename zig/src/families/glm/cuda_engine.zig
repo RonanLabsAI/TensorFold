@@ -182,8 +182,13 @@ pub const Engine = struct {
         const has_packs = o.settings.dense_bits != 16 or o.settings.head_bits != 16;
         if (has_packs and !o.settings.tiled) return error.PackedNeedsGlmMm;
         if (held.count > 1) try held_shares.refused(&o, o.drafter, o.vision != null or has_packs);
+        const host_experts = try @import("cuda_host_experts.zig").planFor(&c, @intCast(layers.len), o.settings.expert_host_layers);
+        if (host_experts.active() and rank == 0) std.log.info(
+            "glm: spilling EXL3 routed expert trellises for layers {d}..{d} ({d} layers) into mapped pinned host memory",
+            .{ host_experts.first_layer, host_experts.last_layer - 1, host_experts.count() },
+        );
         const tiler: tile.Tiler = .{ .gpa = gpa, .mk = &e.m.mm, .s = stream, .d = d, .enabled = o.settings.tiled, .dense = o.settings.dense_bits, .head = o.settings.head_bits, .packs = &e.packs };
-        e.w = try @import("cuda_load_owner.zig").finish(try weights.load(gpa, io, d, stream, e.m.tools(), checkpoint, c, share, layers, o.mtp), tiler, tile.Tiler.apply);
+        e.w = try @import("cuda_load_owner.zig").finish(try weights.load(gpa, io, d, stream, e.m.tools(), checkpoint, c, share, layers, o.mtp, host_experts), tiler, tile.Tiler.apply);
         errdefer e.w.deinit();
         errdefer {
             gpa.free(e.packs.ptrs);
@@ -214,8 +219,16 @@ pub const Engine = struct {
         e.pairs = try cuda.DeviceBuffer.alloc(d, pair_bytes * held.total * pick_rows);
         errdefer e.pairs.free();
         try d.check(d.api.cuMemsetD8_v2(e.pairs.ptr, 0, pair_bytes * held.total * pick_rows), "cuMemsetD8"); // each pair's padding stays zero
-        try held_shares.load(e, held, .{ .tiler = tiler, .checkpoint = checkpoint, .layers = layers, .mtp = o.mtp });
+        try held_shares.load(e, held, .{ .tiler = tiler, .checkpoint = checkpoint, .layers = layers, .mtp = o.mtp, .host_experts = host_experts });
         errdefer held_shares.deinit(e);
+        if (host_experts.active() and rank == 0) {
+            const u = cuda.usage(false);
+            const gib: f64 = 1 << 30;
+            std.log.info(
+                "glm: expert spillover resident: {d:.2} GiB HBM, {d:.2} GiB mapped host ({d} layers across {d} share{s})",
+                .{ @as(f64, @floatFromInt(u.device)) / gib, @as(f64, @floatFromInt(u.host)) / gib, host_experts.count(), held.count, if (held.count == 1) "" else "s" },
+            );
+        }
         try held_shares.fill(e);
         e.smp = try sampler.Sampler.init(d, c.vocab, fw.window_rows);
         errdefer e.smp.deinit();

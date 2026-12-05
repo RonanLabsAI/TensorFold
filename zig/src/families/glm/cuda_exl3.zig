@@ -161,7 +161,10 @@ pub fn load(L: anytype, i: u32, count: usize, dims: usize, inter: usize, cut: Sp
             } else try L.host.appendSlice(L.gpa, t.bytes[(cut.lo / 16) * nt * tile ..][0 .. kt * nt * tile]); // its tile rows
             k2.* = @intCast(h);
         }
-        const base = try L.put("layers.{d}.moe.exl3." ++ tw, .{i});
+        const base = if (comptime @hasField(std.meta.Child(@TypeOf(L)), "host_experts"))
+            if (L.host_experts.spills(i)) try L.putHost("layers.{d}.moe.exl3." ++ tw, .{i}) else try L.put("layers.{d}.moe.exl3." ++ tw, .{i})
+        else
+            try L.put("layers.{d}.moe.exl3." ++ tw, .{i});
         var ptr: u64 = base;
         for (mine) |k2| { // each expert's trellis follows the one before, at its own width
             try L.host.appendSlice(L.gpa, std.mem.asBytes(&ptr));

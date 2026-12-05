@@ -26,6 +26,7 @@ pub const Settings = struct {
     index_split: u32 = 2048, // TF_GLM_INDEX_SPLIT: from this position on, rank 0 splits a prompt chunk's indexer rows (0: never)
     heat: ?heat.Bands = null, // TF_HEAT_HIGH and TF_HEAT_LOW (upstream's names): a prompt chunk waits on every rank's hottest zone
     layers: u32 = 0, // TF_GLM_LAYERS: the first this many layers only, a thin model for one-GPU checks (0: all)
+    expert_host_layers: u32 = 0, // TF_GLM_EXPERT_HOST_LAYERS: tail MoE layers whose EXL3 trellises spill to mapped host memory (0: none)
     dense_bits: u8 = 16, // TF_GLM_DENSE_BITS: the dense linears packed at load to 4, 6 or 8 bits (16: bf16)
     head_bits: u8 = 16, // TF_GLM_HEAD_BITS: the head, likewise
     roce_multi: bool = false, // TF_GLM_ROCE_MULTI: 1 (three ranks or more: small all-gathers on fabric/tp's multirank RoCE beside NCCL) or 0
@@ -149,6 +150,10 @@ pub const Settings = struct {
                 return error.BadSetting;
             }
         }
+        s.expert_host_layers = @import("sys").environment.value(u32, "TF_GLM_EXPERT_HOST_LAYERS", get("TF_GLM_EXPERT_HOST_LAYERS"), 0) catch {
+            problem.* = "TF_GLM_EXPERT_HOST_LAYERS: a whole layer count from 0";
+            return error.BadSetting;
+        };
         inline for (.{ .{ "TF_GLM_DENSE_BITS", "dense_bits" }, .{ "TF_GLM_HEAD_BITS", "head_bits" } }) |e| if (get(e[0])) |v| {
             const b = std.fmt.parseInt(u8, v, 10) catch {
                 problem.* = e[0] ++ ": 4, 6, 8 or 16";

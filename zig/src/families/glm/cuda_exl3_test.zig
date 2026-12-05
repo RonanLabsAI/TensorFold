@@ -57,8 +57,10 @@ const Mock = struct {
     name_buf: [192]u8 = undefined,
     last: []const u8 = "",
     next: u64 = 0x7f00_0000_0000,
+    next_host: u64 = 0x5500_0000_0000,
+    host_experts: @import("cuda_host_experts.zig").Plan = .{},
 
-    const Put = struct { name: []const u8, bytes: []const u8, ptr: u64 };
+    const Put = struct { name: []const u8, bytes: []const u8, ptr: u64, on_host: bool = false };
 
     fn init(gpa: std.mem.Allocator) Mock {
         return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -75,7 +77,15 @@ const Mock = struct {
         const a = m.arena.allocator();
         const ptr = m.next;
         m.next += std.mem.alignForward(u64, m.host.items.len + 1, 1 << 20);
-        try m.puts.append(a, .{ .name = try std.fmt.allocPrint(a, fmt, args), .bytes = try a.dupe(u8, m.host.items), .ptr = ptr });
+        try m.puts.append(a, .{ .name = try std.fmt.allocPrint(a, fmt, args), .bytes = try a.dupe(u8, m.host.items), .ptr = ptr, .on_host = false });
+        m.host.clearRetainingCapacity();
+        return ptr;
+    }
+    pub fn putHost(m: *Mock, comptime fmt: []const u8, args: anytype) !u64 {
+        const a = m.arena.allocator();
+        const ptr = m.next_host;
+        m.next_host += std.mem.alignForward(u64, m.host.items.len + 1, 1 << 20);
+        try m.puts.append(a, .{ .name = try std.fmt.allocPrint(a, fmt, args), .bytes = try a.dupe(u8, m.host.items), .ptr = ptr, .on_host = true });
         m.host.clearRetainingCapacity();
         return ptr;
     }
@@ -380,5 +390,32 @@ test "GLM EXL3: scratch covers the path each layer takes: the prompt kernels' wh
         x3.mostScratch(&most, rows, dims, width, true, any);
         try testing.expectEqual(@max(x3.scratchFor(rows, dims, width, true, four)[0], x3.scratchFor(rows, dims, width, true, any)[0]), most[0]);
         try testing.expectEqual([3]usize{ 4, 4, 4 }, most[1..4].*);
+    }
+}
+
+test "GLM EXL3 host spillover routes only gt/ut/dt trellis slabs to putHost and keeps pointer tables, scales and k2 on device" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(99);
+    const count = 4;
+    const widths: [count]u32 = .{ 6, 8, 6, 8 };
+    var m = Mock.init(gpa);
+    defer m.deinit();
+    m.host_experts = .{ .requested = 1, .first_layer = 3, .last_layer = 4 };
+    try synth(&m, prng.random(), 3, count, 256, 512, .{ &widths, &widths, &widths }, true);
+    _ = try x3.load(&m, 3, count, 256, 512, .{ .lo = 0, .hi = 256 }, true);
+
+    for ([_][]const u8{ "layers.3.moe.exl3.gt", "layers.3.moe.exl3.ut", "layers.3.moe.exl3.dt" }) |slab_name| {
+        const slab = m.find(slab_name).?;
+        try testing.expect(slab.on_host);
+        try testing.expect(slab.ptr >= 0x5500_0000_0000 and slab.ptr < 0x7f00_0000_0000);
+        const ptrs_name = try std.fmt.allocPrint(gpa, "{s}_ptrs", .{slab_name});
+        defer gpa.free(ptrs_name);
+        const ptrs = m.find(ptrs_name).?;
+        try testing.expect(!ptrs.on_host);
+        const first_ptr = std.mem.readInt(u64, ptrs.bytes[0..8], .little);
+        try testing.expectEqual(slab.ptr, first_ptr);
+    }
+    for ([_][]const u8{ "layers.3.moe.exl3.suh_g", "layers.3.moe.exl3.svh_g", "layers.3.moe.exl3.k2" }) |dev_name| {
+        try testing.expect(!m.find(dev_name).?.on_host);
     }
 }

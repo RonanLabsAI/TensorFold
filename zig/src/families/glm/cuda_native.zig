@@ -521,6 +521,9 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.SharesNotOnRanks => "full GLM-5.3 sums in three shares: serve it at TF_GLM_WORLD 1 (all three on one GPU) or 3",
         error.SharesOneRankEach => "full GLM-5.3 at TF_GLM_WORLD 1 runs its three shares in one process: serve without --drafter, --vision, --mtp-confidence, KV pages, packed linears, prompt logprobs or structured output",
         error.SharesKeepNoStates => "full GLM-5.3 at TF_GLM_WORLD 1 keeps no prompt states yet: serve with --prompt-cache-gib 0",
+        error.ExpertHostNeedsExl3 => "TF_GLM_EXPERT_HOST_LAYERS spills EXL3 routed expert trellises only; this checkpoint is not EXL3",
+        error.BadExpertHostLayers => "TF_GLM_EXPERT_HOST_LAYERS exceeds the checkpoint's loaded MoE layers",
+        error.InsufficientHostMemory => "TF_GLM_EXPERT_HOST_LAYERS needs more free host RAM (MemAvailable) than this machine has available",
         else => null,
     };
 }
