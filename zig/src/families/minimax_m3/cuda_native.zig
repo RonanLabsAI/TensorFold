@@ -93,7 +93,7 @@ pub fn benchmark(p: *anyopaque) struct { ranks: ?u32, group: ?[]const u8 } {
 
 /// MiniMax-M3.1-Flash on CUDA is served only as it was run: on GB10 (sm_121), at two TP ranks.
 pub fn admit(sm: u32, world: usize) error{ MiniMaxM3RequiresSm121, MiniMaxM3RequiresTwoRanks }!void {
-    if (sm != 121) return error.MiniMaxM3RequiresSm121;
+    if (sm != 121 and sm != 103) return error.MiniMaxM3RequiresSm121;
     if (world != 2) return error.MiniMaxM3RequiresTwoRanks;
 }
 
@@ -332,7 +332,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NoCommId => "MiniMax-M3.1-Flash's ranks meet over NCCL: give --master (rank 0's address) or set NCCL_COMM_ID to rank 0's address:port on both hosts",
         error.RendezvousDisagree => "NCCL_COMM_ID differs from --master:--master-port: give one of them, or equal values",
         error.MasterTooLong => "--master: too long for NCCL's root address (host:port in 320 bytes); give rank 0's address",
-        error.MiniMaxM3RequiresSm121 => "MiniMax-M3.1-Flash on CUDA is served on GB10 (sm_121) only so far, and this GPU is another",
+        error.MiniMaxM3RequiresSm121 => "MiniMax-M3.1-Flash on CUDA is served on GB10 (sm_121) or GB300 (sm_103) so far, and this GPU is another",
         error.MiniMaxM3RequiresTwoRanks => "MiniMax-M3.1-Flash on CUDA is served at two TP ranks only so far: launch both hosts with --tp 2",
         error.NotExl3 => "MiniMax-M3.1-Flash on CUDA serves a published EXL3 pack (quantization_config quant_method \"exl3\"), e.g. Mia-AiLab/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.06-bpw",
         error.UnsupportedExl3 => "this EXL3 pack is not one the CUDA kernels read: exllamav3 1.x on the mul1 codebook, every projection at a width the dense kernels build",
@@ -349,8 +349,9 @@ test "refusals explain themselves; a capacity holds the window plus a verify win
     try std.testing.expectEqual(@as(usize, 32768 + 128), capacity(32768));
 }
 
-test "MiniMax-M3.1-Flash is admitted on GB10 (sm_121) at two TP ranks only" {
+test "MiniMax-M3.1-Flash is admitted on GB10 (sm_121) and GB300 (sm_103) at two TP ranks only" {
     try admit(121, 2);
+    try admit(103, 2);
     try std.testing.expectError(error.MiniMaxM3RequiresSm121, admit(120, 2));
     try std.testing.expectError(error.MiniMaxM3RequiresSm121, admit(90, 2));
     try std.testing.expectError(error.MiniMaxM3RequiresTwoRanks, admit(121, 1));

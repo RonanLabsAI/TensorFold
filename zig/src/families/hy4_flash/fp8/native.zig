@@ -71,7 +71,7 @@ const Owned = struct {
 };
 
 pub fn admit(sm: u32, world: usize, rank: usize) !void {
-    if (sm != 121) return error.Hy4RequiresSm121;
+    if (sm != 121 and sm != 103) return error.Hy4RequiresSm121;
     if (world != 1 and world != 2 and world != 4) return error.Hy4UnsupportedWorld;
     if (rank >= world) return error.BadRank;
 }
@@ -272,7 +272,7 @@ pub fn snap_reuses(ptr: *anyopaque, at: u32) bool {
 
 pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.Hy4RequiresSm121 => "Hy4-flash on CUDA targets GB10 (sm_121) only",
+        error.Hy4RequiresSm121 => "Hy4-flash on CUDA targets GB10 (sm_121) or GB300 (sm_103)",
         error.Hy4UnsupportedWorld => "--tp: Hy4-flash on CUDA supports 1, 2 or 4 tensor-parallel ranks (--tp 2 or --tp 4)",
         error.MissingEngramPackDir => "Hy4-flash requires packed Engram files (engram_layer{1,11,21,31}.hy4e): build with zig build hy4-engram-pack, run tf-hy4-engram-pack pack, and set TF_HY4_ENGRAM_DIR",
         error.BadCheckpointDigest => "TENSORFOLD_CHECKPOINT_SHA256 must be a 64-character hex SHA-256 digest",
@@ -291,9 +291,11 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     };
 }
 
-test "admit enforces sm_121 and world in {1, 2, 4}" {
+test "admit enforces sm_121/sm_103 and world in {1, 2, 4}" {
     try admit(121, 1, 0);
+    try admit(103, 1, 0);
     try admit(121, 2, 1);
+    try admit(103, 2, 1);
     try admit(121, 4, 3);
     try std.testing.expectError(error.Hy4RequiresSm121, admit(86, 2, 0));
     try std.testing.expectError(error.Hy4UnsupportedWorld, admit(121, 3, 0));

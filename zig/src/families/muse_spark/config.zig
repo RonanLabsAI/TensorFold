@@ -139,7 +139,7 @@ pub const Config = struct {
 
 /// Muse Spark is served only as it was gated: on GB10 (sm_121), at two TP ranks.
 pub fn admit(sm: u32, world: usize) error{ MuseSparkRequiresSm121, MuseSparkRequiresTwoRanks }!void {
-    if (sm != 121) return error.MuseSparkRequiresSm121;
+    if (sm != 121 and sm != 103) return error.MuseSparkRequiresSm121;
     if (world != 2) return error.MuseSparkRequiresTwoRanks;
 }
 
@@ -259,8 +259,9 @@ test "Config.parse reads the 2-layer pack as exllamav3's MuseSparkConfig does" {
     try std.testing.expectEqual(@as(usize, 4096), r.latent);
 }
 
-test "Muse Spark is admitted on GB10 (sm_121) at two TP ranks only" {
+test "Muse Spark is admitted on GB10 (sm_121) and GB300 (sm_103) at two TP ranks only" {
     try admit(121, 2);
+    try admit(103, 2);
     try std.testing.expectError(error.MuseSparkRequiresSm121, admit(120, 2));
     try std.testing.expectError(error.MuseSparkRequiresSm121, admit(90, 2));
     try std.testing.expectError(error.MuseSparkRequiresTwoRanks, admit(121, 1));

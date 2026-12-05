@@ -507,7 +507,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.PromptTooLong => "the prompt and its reply exceed this server's context window: shorten it or lower max_tokens",
         error.NoFreeSlot => "every stream slot is busy: retry once another request ends",
         error.BadSetting => "a TF_TP_* setting is malformed or out of range (TF_TP_WORLD, TF_TP_RANK below it, TF_TP_PORT): Muse Spark serves at TF_TP_WORLD=2",
-        error.MuseSparkRequiresSm121 => "Muse Spark is served on GB10 (sm_121) only so far, and this GPU is another",
+        error.MuseSparkRequiresSm121 => "Muse Spark is served on GB10 (sm_121) or GB300 (sm_103) so far, and this GPU is another",
         error.MuseSparkRequiresTwoRanks => "Muse Spark is served at two TP ranks only so far: TF_TP_WORLD=2 and TF_TP_RANK=0 here, `tf-muse follow` on rank 1",
         error.FollowerServes => "TF_TP_RANK is not 0: rank 0 serves, the other ranks run `tf-muse follow`",
         error.MuseSparkTpPlatform => "Muse Spark is served at two TP ranks, and tensor parallelism across ranks runs on Linux only: serve it from a Linux build",
