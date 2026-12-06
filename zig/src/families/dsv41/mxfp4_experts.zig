@@ -39,6 +39,17 @@ pub const Kernels = struct {
     sh_gu_r4: cuda.Function,
     combine: cuda.Function,
     swiglu_bf16: cuda.Function,
+    // swap-AB decode kernels (bit-identical outputs; TF_DS_MXFP4_SC=0 keeps gu/dn_m8/m16 and their split forms)
+    gu_sc1: cuda.Function,
+    gu_sc2: cuda.Function,
+    dn_sc1: cuda.Function,
+    dn_sc2: cuda.Function,
+    gu_sc1_split: cuda.Function,
+    gu_sc2_split: cuda.Function,
+    dn_sc1_split: cuda.Function,
+    dn_sc2_split: cuda.Function,
+    count: cuda.Function,
+    sc: bool,
 
     pub fn load(d: *const cuda.Driver, fatbin: []const u8) !Kernels {
         var mod = try cuda.Module.load(d, fatbin);
@@ -72,6 +83,16 @@ pub const Kernels = struct {
             .sh_gu_r4 = try mod.function("tf_dsv41_shared_fp8_gu_r4"),
             .combine = try mod.function("tf_dsv41_mxfp4_combine"),
             .swiglu_bf16 = try mod.function("tf_dsv41_swiglu_bf16"),
+            .gu_sc1 = try mod.function("tf_dsv41_mxfp4_gu_sc1"),
+            .gu_sc2 = try mod.function("tf_dsv41_mxfp4_gu_sc2"),
+            .dn_sc1 = try mod.function("tf_dsv41_mxfp4_dn_sc1"),
+            .dn_sc2 = try mod.function("tf_dsv41_mxfp4_dn_sc2"),
+            .gu_sc1_split = try mod.function("tf_dsv41_mxfp4_gu_sc1_split"),
+            .gu_sc2_split = try mod.function("tf_dsv41_mxfp4_gu_sc2_split"),
+            .dn_sc1_split = try mod.function("tf_dsv41_mxfp4_dn_sc1_split"),
+            .dn_sc2_split = try mod.function("tf_dsv41_mxfp4_dn_sc2_split"),
+            .count = try mod.function("tf_dsv41_mxfp4_count"),
+            .sc = scEnabled(),
         };
     }
 
@@ -80,6 +101,20 @@ pub const Kernels = struct {
         k.* = undefined;
     }
 };
+
+/// Set while prompt() runs a prefill chunk through decode(): TF_DS_DUMP_EXPERT_COUNTS counts decode launches only.
+var in_prompt: bool = false;
+
+/// TF_DS_MXFP4_SC=0 turns the swap-AB decode kernels off (default on).
+fn scEnabled() bool {
+    const v = std.c.getenv("TF_DS_MXFP4_SC") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(v), "0");
+}
+
+/// The swap-AB kernels' tiling: 16-column warps in 64-column CTAs (R > 8) and K in 128-element chunks.
+fn scFits(k: *const Kernels, d: usize, i: usize) bool {
+    return k.sc and d % 64 == 0 and i % 64 == 0 and d % 128 == 0 and i % 128 == 0;
+}
 
 pub const Scratch = struct {
     max_rows: usize = 0,
@@ -217,7 +252,8 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         for ([_]usize{ mx.hbm_e, d, i }) |v| i32a(&a, v);
         a.add(limit);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.xd }) |v| a.add(v);
-        const gu_fn = if (r <= 8) k.gu_m8_split else k.gu_m16_split;
+        const use_sc = scFits(k, d, i);
+        const gu_fn = if (use_sc) (if (r <= 8) k.gu_sc1_split else k.gu_sc2_split) else if (r <= 8) k.gu_m8_split else k.gu_m16_split;
         try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
 
         // 3. Unified split HBM3e + Grace NVLink-C2C 512B-coalesced SMEM down
@@ -226,7 +262,7 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         for ([_]u64{ mx.w2_codes, mx.w2_scales, mx.host_w2_codes, mx.host_w2_scales }) |v| a.add(v);
         for ([_]usize{ mx.hbm_e, i, d }) |v| i32a(&a, v);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
-        const dn_fn = if (r <= 8) k.dn_m8_split else k.dn_m16_split;
+        const dn_fn = if (use_sc) (if (r <= 8) k.dn_sc1_split else k.dn_sc2_split) else if (r <= 8) k.dn_m8_split else k.dn_m16_split;
         try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
     } else {
         // 1. Parallel single-CTA deterministic grouping (supports P <= 512)
@@ -245,8 +281,11 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         for ([_]usize{ d, i }) |v| i32a(&a, v);
         a.add(limit);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.xd }) |v| a.add(v);
-        const gu_fn = if (r <= 8) k.gu_m8 else k.gu_m16;
-        try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+        // swap-AB: R <= 8 one 16-column warp a CTA, else four (64 columns); same arguments, bit-identical outputs
+        const use_sc = scFits(k, d, i);
+        const gu_fn = if (use_sc) (if (r <= 8) k.gu_sc1 else k.gu_sc2) else if (r <= 8) k.gu_m8 else k.gu_m16;
+        const gu_cols: usize = if (use_sc) (if (r <= 8) 16 else 64) else bn_dec;
+        try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(i / gu_cols) }, .block = .{ .x = @intCast(if (use_sc) 2 * gu_cols else 128) }, .pdl = true }, s, &a);
 
         // 3. Routed MXFP4 down: BN=32 FP32 MMA (42-reg dn_m8 for R<=8, single-pass dn_m16 for R>8 Zipfian hot experts)
         a = .{};
@@ -255,8 +294,8 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         a.add(mx.w2_scales);
         for ([_]usize{ i, d }) |v| i32a(&a, v);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
-        const dn_fn = if (r <= 8) k.dn_m8 else k.dn_m16;
-        try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+        const dn_fn = if (use_sc) (if (r <= 8) k.dn_sc1 else k.dn_sc2) else if (r <= 8) k.dn_m8 else k.dn_m16;
+        try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / gu_cols) }, .block = .{ .x = @intCast(if (use_sc) 2 * gu_cols else 128) }, .pdl = true }, s, &a);
     }
 
     // 4. Shared sequential fallback when no parallel stream is attached (e.g., DSpark draft pass or small prompt chunks)
@@ -298,6 +337,15 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
     for ([_]usize{ r, d, slots, top_k }) |v| i32a(&a, v);
     const cblocks = @min((r * (d / 4) + 255) / 256, 65535);
     try cuda.launch.launch(k.combine, .{ .grid = .{ .x = @intCast(cblocks) }, .block = .{ .x = 256 }, .pdl = true }, s, &a);
+
+    // 6. TF_DS_DUMP_EXPERT_COUNTS: this launch's routed experts into the layer's Grace-mapped counters
+    if (mx.count_buf != 0 and !in_prompt and e <= 512) {
+        a = .{};
+        a.add(pick);
+        for ([_]usize{ r, slots, top_k, e }) |v| i32a(&a, v);
+        a.add(mx.count_buf);
+        try cuda.launch.launch(k.count, .{ .grid = .{ .x = 1 }, .block = .{ .x = 512 }, .pdl = true }, s, &a);
+    }
 }
 
 /// Prompt MoE (arbitrary R <= sc.max_rows): multi-CTA grouping + MXFP4 r2 + cuBLAS shared FP8 + combine.
@@ -306,6 +354,8 @@ pub fn prompt(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: *const c
     const top_k = slots - 1;
     const p = r * top_k;
     if (r <= 128 and p <= 768) {
+        in_prompt = true;
+        defer in_prompt = false;
         return decode(k, fp8k, blas, null, s, null, null, null, ex, sc, x, x_stride, pick, wts, out, r, slots, limit);
     }
     if (r > sc.max_rows) return error.ChunkTooLong;

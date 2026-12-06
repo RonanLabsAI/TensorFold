@@ -21,7 +21,17 @@ pub const mxfp4_expert_bytes_w1: u64 = mxfp4_layer_bytes_w1 / 384;
 /// Embedding table size (`embed.weight`, [129280, 5120] bf16 = 1.233 GiB).
 pub const embed_bytes_w1: u64 = 129_280 * 5_120 * 2;
 
-pub const HostExpertPolicy = enum { tail, bias_hi, bias_lo };
+/// Which routed experts go to Grace when a layer splits: `tail` (highest ids), `bias_hi` (highest gate.bias),
+/// `bias_lo`, or `profile` (the default: fewest measured decode activations, from TF_DS_HOST_EXPERT_PROFILE or the
+/// embedded DeepSeek-V4.1-Flash profile; bias_hi breaks ties and stands in where no profile fits the checkpoint).
+/// Out of sample the embedded profile sends 3.0% of decode expert fetches to Grace at 70/384 host experts, against
+/// 13.7% for bias_hi (18.2% uniform); on a multilingual set, 8.8% against 12.4%.
+pub const HostExpertPolicy = enum { tail, bias_hi, bias_lo, profile };
+
+/// The embedded activation profile (expert_profile_v41_flash.txt) and the checkpoint shape it was measured on.
+pub const default_profile = @embedFile("expert_profile_v41_flash.txt");
+pub const default_profile_layers: usize = 40;
+pub const default_profile_experts: usize = 384;
 
 pub const HostPlan = struct {
     whole_layers: usize = 0,
@@ -65,21 +75,181 @@ pub fn hostPlan(world: u32, quant: @import("config.zig").QuantFormat, layers: us
     return .{ .host_embed = host_embed };
 }
 
+/// Single-station 1x GB300 TP=1 (fp8-mxfp4) lane core round costs by rows (TF_DS_ROUND_MS unset): forward ms of a
+/// round of 1..64 rows, measured on the served model (swap-AB MXFP4 experts, profile Grace placement, 60-70/384 Grace
+/// experts a layer, ROUND_ROWS 64): 9.45 ms at 1 row, 23.0 at 16, ~62 at 64 (rounds over 16 rows are drafts at C4-C16,
+/// so the core now prices them instead of seeing rows 25..64 as free under the 24-row served table).
+pub const tp1_round_ms = [_]f64{
+    9.4, 10.4, 11.1, 11.8, 12.8, 13.7, 14.6, 15.6,
+    16.5, 17.4, 18.4, 19.3, 20.2, 21.1, 22.1, 23.0,
+    23.7, 24.4, 25.1, 25.8, 26.4, 27.1, 27.8, 28.5,
+    29.2, 29.9, 30.6, 31.3, 31.9, 32.6, 33.3, 34.0,
+    34.7, 35.6, 36.5, 37.4, 38.3, 39.2, 40.1, 41.0,
+    41.8, 42.7, 43.6, 44.5, 45.4, 46.3, 47.2, 48.1,
+    49.0, 49.9, 50.8, 51.7, 52.6, 53.5, 54.4, 55.3,
+    56.1, 57.0, 57.9, 58.8, 59.7, 60.6, 61.5, 62.4,
+};
+/// Its per-step DSpark draft cost (TF_DS_DRAFT_MS unset): the sweep's best (1.0 / 2.0 / 3.5 / 6.0 ms) over C1..C16.
+pub const tp1_draft_ms: f64 = 2.0;
+
 pub fn hostExpertPolicy() HostExpertPolicy {
     if (std.c.getenv("TF_DS_HOST_EXPERT_POLICY")) |v| {
         const s = std.mem.span(v);
         if (std.mem.eql(u8, s, "tail")) return .tail;
         if (std.mem.eql(u8, s, "bias_lo")) return .bias_lo;
         if (std.mem.eql(u8, s, "bias_hi")) return .bias_hi;
+        if (std.mem.eql(u8, s, "profile")) return .profile;
     }
-    return .bias_hi;
+    return .profile;
 }
 
+/// Measured routed-expert activations by layer (TF_DS_HOST_EXPERT_PROFILE, written by TF_DS_DUMP_EXPERT_COUNTS):
+/// `u <layer> <count> * experts` lines (decode launches that used the expert; `t` lines, its tokens, stand in when a
+/// layer has no `u` line). Other lines are ignored.
+pub const ExpertProfile = struct {
+    layers: usize,
+    experts: usize,
+    hits: []u64, // [layers][experts]
+    have: []bool, // [layers]: a line for the layer was read
+
+    pub fn layer(p: *const ExpertProfile, i: usize) ?[]const u64 {
+        if (i >= p.layers or !p.have[i]) return null;
+        return p.hits[i * p.experts ..][0..p.experts];
+    }
+
+    pub fn deinit(p: *ExpertProfile, gpa: std.mem.Allocator) void {
+        gpa.free(p.hits);
+        gpa.free(p.have);
+    }
+
+    pub fn parse(gpa: std.mem.Allocator, text: []const u8, layers: usize, experts: usize) !ExpertProfile {
+        const hits = try gpa.alloc(u64, layers * experts);
+        errdefer gpa.free(hits);
+        @memset(hits, 0);
+        const have = try gpa.alloc(bool, layers);
+        errdefer gpa.free(have);
+        @memset(have, false);
+        const from_u = try gpa.alloc(bool, layers);
+        defer gpa.free(from_u);
+        @memset(from_u, false);
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            var it = std.mem.tokenizeAny(u8, line, " \t\r");
+            const kind = it.next() orelse continue;
+            const is_u = std.mem.eql(u8, kind, "u");
+            if (!is_u and !std.mem.eql(u8, kind, "t")) continue;
+            const li = std.fmt.parseInt(usize, it.next() orelse return error.BadExpertProfile, 10) catch return error.BadExpertProfile;
+            if (li >= layers) continue;
+            if (!is_u and from_u[li]) continue;
+            const row = hits[li * experts ..][0..experts];
+            for (row) |*h| h.* = std.fmt.parseInt(u64, it.next() orelse return error.BadExpertProfile, 10) catch return error.BadExpertProfile;
+            have[li] = true;
+            if (is_u) from_u[li] = true;
+        }
+        return .{ .layers = layers, .experts = experts, .hits = hits, .have = have };
+    }
+};
+
+/// The whole file at `path` (gpa-owned), or null when it cannot be opened.
+fn readFileC(gpa: std.mem.Allocator, path: [:0]const u8) !?[]u8 {
+    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(gpa);
+    var chunk: [1 << 16]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fd, &chunk, chunk.len);
+        if (n < 0) return error.BadExpertProfile;
+        if (n == 0) break;
+        try buf.appendSlice(gpa, chunk[0..@intCast(n)]);
+    }
+    return try buf.toOwnedSlice(gpa);
+}
+
+/// TF_DS_DUMP_EXPERT_COUNTS=<path>: every routed MXFP4 decode launch of the target layers adds, in Grace-mapped
+/// counters, 1 to each expert it used (`u`) and its token count (`t`); a detached thread rewrites `path` every 2 s as
+/// text (`u`/`t`/`s` lines a layer, `s` the expert -> slot map, slots >= hbm_e in Grace), the format
+/// TF_DS_HOST_EXPERT_PROFILE reads. Counting never changes a result (its own kernel, integer atomics).
+pub const CountDump = struct {
+    path: [:0]u8,
+    counts: [*]volatile u32, // [layers][experts][2]: uniq, tokens
+    layers: usize,
+    experts: usize,
+    slots: []u16, // [layers][experts]
+    hbm_e: []u32, // [layers]
+
+    fn run(cd: *const CountDump) void {
+        const gpa = std.heap.page_allocator;
+        const cap = cd.layers * (3 * cd.experts * 12 + 64) + 256;
+        const buf = gpa.alloc(u8, cap) catch return;
+        defer gpa.free(buf);
+        var tmp_buf: [1100]u8 = undefined;
+        const tmp = std.fmt.bufPrintSentinel(&tmp_buf, "{s}.part", .{cd.path}, 0) catch return;
+        while (true) {
+            const ts: std.c.timespec = .{ .sec = 2, .nsec = 0 };
+            _ = std.c.nanosleep(&ts, null);
+            const text = cd.format(buf) catch continue;
+            const fd = std.c.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            if (fd < 0) continue;
+            var done: usize = 0;
+            while (done < text.len) {
+                const n = std.c.write(fd, text.ptr + done, text.len - done);
+                if (n <= 0) break;
+                done += @intCast(n);
+            }
+            _ = std.c.close(fd);
+            if (done == text.len) _ = std.c.rename(tmp, cd.path);
+        }
+    }
+
+    fn format(cd: *const CountDump, buf: []u8) ![]u8 {
+        var at: usize = 0;
+        at += (try std.fmt.bufPrint(buf[at..], "# dsv41 routed expert counts v1: layers {d} experts {d}\n", .{ cd.layers, cd.experts })).len;
+        for (0..cd.layers) |li| {
+            for ([_]u8{ 'u', 't', 's' }) |kind| {
+                at += (try std.fmt.bufPrint(buf[at..], "{c} {d}", .{ kind, li })).len;
+                for (0..cd.experts) |e| {
+                    const v: u64 = switch (kind) {
+                        'u' => cd.counts[(li * cd.experts + e) * 2],
+                        't' => cd.counts[(li * cd.experts + e) * 2 + 1],
+                        else => cd.slots[li * cd.experts + e],
+                    };
+                    at += (try std.fmt.bufPrint(buf[at..], " {d}", .{v})).len;
+                }
+                if (kind == 's') at += (try std.fmt.bufPrint(buf[at..], " hbm_e {d}", .{cd.hbm_e[li]})).len;
+                at += (try std.fmt.bufPrint(buf[at..], "\n", .{})).len;
+            }
+        }
+        return buf[0..at];
+    }
+};
+
 /// Maps logical expert id `e in [0, n)` to physical slot: `slot < hbm_e` -> HBM3e[slot], `slot >= hbm_e` -> Host[slot - hbm_e].
-pub fn buildExpertSlots(gpa: std.mem.Allocator, n: usize, host_e: usize, gate_b: ?[]const f32, policy: HostExpertPolicy) ![]u16 {
+/// `.profile` orders by `hits` (most -> HBM [0..hbm_e), fewest -> Host), ties by bias_hi order; without `hits` of
+/// length n it is bias_hi.
+pub fn buildExpertSlots(gpa: std.mem.Allocator, n: usize, host_e: usize, gate_b: ?[]const f32, hits: ?[]const u64, policy: HostExpertPolicy) ![]u16 {
     const slots = try gpa.alloc(u16, n);
     errdefer gpa.free(slots);
     const hbm_e = n - host_e;
+    if (policy == .profile and host_e > 0 and hbm_e > 0 and hits != null and hits.?.len == n) {
+        const order = try gpa.alloc(u16, n);
+        defer gpa.free(order);
+        for (0..n) |e| order[e] = @intCast(e);
+        const PCtx = struct {
+            h: []const u64,
+            b: ?[]const f32,
+            fn lessThan(ctx: @This(), a: u16, c: u16) bool {
+                if (ctx.h[a] != ctx.h[c]) return ctx.h[a] > ctx.h[c];
+                if (ctx.b) |b| if (b[a] != b[c]) return b[a] < b[c];
+                return a < c;
+            }
+        };
+        const gb: ?[]const f32 = if (gate_b != null and gate_b.?.len == n) gate_b.? else null;
+        std.mem.sort(u16, order, PCtx{ .h = hits.?, .b = gb }, PCtx.lessThan);
+        for (order, 0..) |e, slot| slots[e] = @intCast(slot);
+        return slots;
+    }
     if (policy == .tail or host_e == 0 or hbm_e == 0 or gate_b == null or gate_b.?.len != n) {
         for (0..n) |e| slots[e] = @intCast(e);
         return slots;
@@ -99,7 +269,7 @@ pub fn buildExpertSlots(gpa: std.mem.Allocator, n: usize, host_e: usize, gate_b:
     };
     // bias_hi: lowest gate_b (hottest during aux-loss-free balancing) -> HBM [0..hbm_e); highest gate_b (coldest) -> Host [hbm_e..n)
     // bias_lo: highest gate_b -> HBM [0..hbm_e); lowest gate_b -> Host [hbm_e..n)
-    std.mem.sort(u16, order, Ctx{ .b = gate_b.?, .asc = (policy == .bias_hi) }, Ctx.lessThan);
+    std.mem.sort(u16, order, Ctx{ .b = gate_b.?, .asc = (policy != .bias_lo) }, Ctx.lessThan);
     for (order, 0..) |e, slot| slots[e] = @intCast(slot);
     return slots;
 }
@@ -125,6 +295,7 @@ pub const Mxfp4Experts = struct {
     expert_slot: u64 = 0, // [e_routed] u16: slot < hbm_e -> HBM[slot], slot >= hbm_e -> Host[slot - hbm_e]
     hbm_e: u32 = 0,
     host_e: u32 = 0,
+    count_buf: u64 = 0, // TF_DS_DUMP_EXPERT_COUNTS: u32 [e_routed][2] (launches, tokens) Grace-mapped counters, else 0
     sh_w1: Linear, // FP8 [I, D]
     sh_w3: Linear, // FP8 [I, D]
     sh_w2: Linear, // FP8 [D, I]
@@ -300,6 +471,10 @@ const Loader = struct {
     direct: ?dio.File = null, // the cache reopened for direct reads (no page cache to fill and then reclaim)
     span_bytes: u64 = 0, // bytes read as spans and the time they took, for the load's log line
     span_ns: u64 = 0,
+    profile: ?*const ExpertProfile = null, // TF_DS_HOST_EXPERT_PROFILE
+    slot_log: ?[]u16 = null, // TF_DS_DUMP_EXPERT_COUNTS: each target layer's expert -> slot map
+    hbm_log: ?[]u32 = null,
+    cur_layer: usize = 0,
 
     fn deinit(L: *Loader) void {
         L.host.deinit(L.gpa);
@@ -531,8 +706,13 @@ const Loader = struct {
         const hbm_lay = Layout.compute(hbm_e, w1c_one, w1s_one, w2c_one, w2s_one);
         const host_lay = Layout.compute(host_e, w1c_one, w1s_one, w2c_one, w2s_one);
 
-        const slots_u16 = try buildExpertSlots(L.gpa, n, host_e, gate_b, policy);
+        const hits: ?[]const u64 = if (policy == .profile and L.profile != null) L.profile.?.layer(L.cur_layer) else null;
+        const slots_u16 = try buildExpertSlots(L.gpa, n, host_e, gate_b, hits, policy);
         defer L.gpa.free(slots_u16);
+        if (L.slot_log) |log| if (L.hbm_log != null and n * L.hbm_log.?.len == log.len and L.cur_layer < L.hbm_log.?.len) {
+            @memcpy(log[L.cur_layer * n ..][0..n], slots_u16);
+            L.hbm_log.?[L.cur_layer] = @intCast(hbm_e);
+        };
         const slot_dev: u64 = if (host_e > 0)
             try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.experts.slot", .{p}), std.mem.sliceAsBytes(slots_u16))
         else
@@ -926,6 +1106,7 @@ const Loader = struct {
             }
         }
         const xp = s.expertParts(c);
+        L.cur_layer = i;
         lay.experts = if (is_fp8) try L.expertsMxfp4(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, host_e, gate_b_cpu, policy) else try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, xp.rest, s.pair);
         if (c.engram_layers.has(i)) {
             lay.engram_wkv = if (is_fp8) try L.linearFp8(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), true) else try L.linear(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
@@ -954,7 +1135,36 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
     var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w };
     defer L.deinit();
     const hp = hostPlan(s.world, c.quant, c.layers, c.experts, dspark and c.dspark_block > 0);
-    const policy = hostExpertPolicy();
+    var policy = hostExpertPolicy();
+    var profile: ?ExpertProfile = null;
+    defer if (profile) |*pr| pr.deinit(gpa);
+    if (policy == .profile and hp.per_layer > 0) {
+        const path: [:0]const u8 = if (std.c.getenv("TF_DS_HOST_EXPERT_PROFILE")) |v| std.mem.span(v) else "";
+        if (path.len > 0) {
+            const text = try readFileC(gpa, path);
+            if (text) |t| {
+                defer gpa.free(t);
+                profile = try ExpertProfile.parse(gpa, t, c.layers, c.experts);
+            } else std.log.warn("dsv41: TF_DS_HOST_EXPERT_PROFILE {s} unreadable: placing Grace experts by bias_hi", .{path});
+        } else if (c.layers == default_profile_layers and c.experts == default_profile_experts) {
+            profile = try ExpertProfile.parse(gpa, default_profile, c.layers, c.experts);
+        }
+        if (profile) |*pr| L.profile = pr else policy = .bias_hi;
+    }
+    const dump_path = if (std.c.getenv("TF_DS_DUMP_EXPERT_COUNTS")) |v| std.mem.span(v) else "";
+    const dumping = dump_path.len > 0 and c.quant == .fp8_mxfp4;
+    var slot_log: []u16 = &.{};
+    var hbm_log: []u32 = &.{};
+    if (dumping) {
+        slot_log = try std.heap.page_allocator.alloc(u16, c.layers * c.experts);
+        hbm_log = try std.heap.page_allocator.alloc(u32, c.layers);
+        for (0..c.layers) |li| {
+            for (0..c.experts) |e| slot_log[li * c.experts + e] = @intCast(e);
+            hbm_log[li] = @intCast(c.experts);
+        }
+        L.slot_log = slot_log;
+        L.hbm_log = hbm_log;
+    }
     w.embed = if (hp.host_embed) try L.plainHost("embed.weight", null) else try L.plain("embed.weight", null);
     w.norm = try L.plain("norm.weight", null);
     const vr = s.headCols(c);
@@ -965,6 +1175,24 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
     w.layers = try gpa.alloc(Layer, c.layers);
     var nb: [64]u8 = undefined;
     for (0..c.layers) |i| w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts, hp.hostExpertsForLayer(i, c.layers, c.experts), policy);
+    L.slot_log = null;
+    L.hbm_log = null;
+    if (dumping) {
+        const per = c.experts * 2 * @sizeOf(u32);
+        var cb = try cuda.DeviceBuffer.allocHostMapped(d, c.layers * per);
+        errdefer cb.free();
+        const hp_counts: [*]volatile u32 = @ptrCast(@alignCast(cb.host_ptr.?));
+        for (0..c.layers * c.experts * 2) |k| hp_counts[k] = 0;
+        try w.buffers.append(gpa, cb);
+        for (w.layers, 0..) |*lay, li| {
+            if (lay.experts.mxfp4) |*mx| mx.count_buf = cb.ptr + li * per;
+        }
+        const cd = try std.heap.page_allocator.create(CountDump);
+        cd.* = .{ .path = try std.heap.page_allocator.dupeSentinel(u8, dump_path, 0), .counts = hp_counts, .layers = c.layers, .experts = c.experts, .slots = slot_log, .hbm_e = hbm_log };
+        const th = try std.Thread.spawn(.{}, CountDump.run, .{cd});
+        th.detach();
+        std.log.info("dsv41: counting routed expert activations into {s} (every 2 s)", .{dump_path});
+    }
     if (dspark and c.dspark_block > 0) {
         const blocks = try gpa.alloc(Layer, c.draft_layers);
         errdefer gpa.free(blocks);
@@ -1071,21 +1299,32 @@ test "buildExpertSlots places tail, highest-bias, or lowest-bias experts in Grac
     const a = std.testing.allocator;
     const bias = [_]f32{ 10.5, 9.2, 11.1, 10.0, 9.8, 12.0 };
     // tail: experts 4, 5 -> host slots [4, 5]
-    const s_tail = try buildExpertSlots(a, 6, 2, &bias, .tail);
+    const s_tail = try buildExpertSlots(a, 6, 2, &bias, null, .tail);
     defer a.free(s_tail);
     try std.testing.expectEqualSlices(u16, &.{ 0, 1, 2, 3, 4, 5 }, s_tail);
 
     // bias_hi: two highest biases are e=2 (11.1) and e=5 (12.0) -> slots >= 4
-    const s_hi = try buildExpertSlots(a, 6, 2, &bias, .bias_hi);
+    const s_hi = try buildExpertSlots(a, 6, 2, &bias, null, .bias_hi);
     defer a.free(s_hi);
     try std.testing.expect(s_hi[2] >= 4 and s_hi[5] >= 4);
     for ([_]usize{ 0, 1, 3, 4 }) |e| try std.testing.expect(s_hi[e] < 4);
 
     // bias_lo: two lowest biases are e=1 (9.2) and e=4 (9.8) -> slots >= 4
-    const s_lo = try buildExpertSlots(a, 6, 2, &bias, .bias_lo);
+    const s_lo = try buildExpertSlots(a, 6, 2, &bias, null, .bias_lo);
     defer a.free(s_lo);
     try std.testing.expect(s_lo[1] >= 4 and s_lo[4] >= 4);
     for ([_]usize{ 0, 2, 3, 5 }) |e| try std.testing.expect(s_lo[e] < 4);
+
+    // profile: the two least-used experts (e=0: 1 hit, e=3 and e=4 tie at 2 -> bias_hi order keeps e=4 (9.8) in HBM)
+    const hits = [_]u64{ 1, 50, 9, 2, 2, 40 };
+    const s_pr = try buildExpertSlots(a, 6, 2, &bias, &hits, .profile);
+    defer a.free(s_pr);
+    try std.testing.expect(s_pr[0] >= 4 and s_pr[3] >= 4);
+    for ([_]usize{ 1, 2, 4, 5 }) |e| try std.testing.expect(s_pr[e] < 4);
+    // profile without hits falls back to bias_hi
+    const s_pf = try buildExpertSlots(a, 6, 2, &bias, null, .profile);
+    defer a.free(s_pf);
+    try std.testing.expectEqualSlices(u16, s_hi, s_pf);
 
     // HostPlan overflow accounting & TP=1/TP=2 defaults
     const hp: HostPlan = .{ .per_layer = 70, .host_embed = true };
@@ -1095,4 +1334,39 @@ test "buildExpertSlots places tail, highest-bias, or lowest-bias experts in Grac
     try std.testing.expectEqual(@as(usize, 0), hp_w2.per_layer);
     try std.testing.expectEqual(@as(usize, 0), hp_w2.whole_layers);
     try std.testing.expect(!hp_w2.host_embed);
+}
+
+test "ExpertProfile parses u lines, falls back to t lines, and skips other lines" {
+    const a = std.testing.allocator;
+    const text =
+        \\# dsv41 routed expert counts v1: layers 2 experts 3
+        \\u 0 5 0 7
+        \\t 0 50 0 70
+        \\s 0 0 1 2 hbm_e 3
+        \\t 1 4 4 1
+        \\u 9 1 1 1
+    ;
+    var p = try ExpertProfile.parse(a, text, 2, 3);
+    defer p.deinit(a);
+    try std.testing.expectEqualSlices(u64, &.{ 5, 0, 7 }, p.layer(0).?);
+    try std.testing.expectEqualSlices(u64, &.{ 4, 4, 1 }, p.layer(1).?);
+    try std.testing.expect(p.layer(2) == null);
+    try std.testing.expectError(error.BadExpertProfile, ExpertProfile.parse(a, "u 0 1 2", 1, 3));
+}
+
+test "the embedded expert profile covers every layer of the checkpoint it was measured on" {
+    const a = std.testing.allocator;
+    var p = try ExpertProfile.parse(a, default_profile, default_profile_layers, default_profile_experts);
+    defer p.deinit(a);
+    for (0..default_profile_layers) |li| {
+        const row = p.layer(li).?;
+        var total: u64 = 0;
+        for (row) |h| total += h;
+        try std.testing.expect(total > 0);
+    }
+}
+
+test "the TP=1 round table covers 64-row rounds and rises with rows" {
+    try std.testing.expectEqual(@as(usize, 64), tp1_round_ms.len);
+    for (1..tp1_round_ms.len) |i| try std.testing.expect(tp1_round_ms[i] > tp1_round_ms[i - 1]);
 }
