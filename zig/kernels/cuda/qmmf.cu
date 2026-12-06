@@ -38,6 +38,58 @@ __device__ __forceinline__ float e4m3f(uint8_t b) {
     return __half2float(__half(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3)));
 }
 
+// The sm_103 forms (qmmf_fast, TF_SM103_QMMF): Blackwell's cvt of e2m1 and e4m3 pairs where the image is arch-specific
+// (sm_100a / sm_103a / sm_120a), fma.rn.f32x2 from sm_100; each the bits of the forms above (cvt of a non-NaN code).
+#if defined(__CUDA_ARCH__) && ((defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ >= 1000) || \
+                               (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000))
+#define TF_QMMF_HW 1
+#else
+#define TF_QMMF_HW 0
+#endif
+
+// fp4pair(w, 8h) and fp4pair(w, 8h + 4) for both halves h.
+__device__ __forceinline__ void fp4quad(uint32_t w, uint32_t (&b)[2][2]) {
+#if TF_QMMF_HW
+    constexpr uint32_t LO = 0x0F0F0F0Fu;
+    const uint32_t q = (w & LO) | ((w >> 12) & ~LO), r = ((w >> 4) & LO) | ((w >> 16) & ~LO);
+    asm("{ .reg .b8 a0, a1, a2, a3; mov.b32 {a0, a1, a2, a3}, %4; cvt.rn.bf16x2.e2m1x2 %0, a0; cvt.rn.bf16x2.e2m1x2 %1, a1;"
+        " mov.b32 {a0, a1, a2, a3}, %5; cvt.rn.bf16x2.e2m1x2 %2, a0; cvt.rn.bf16x2.e2m1x2 %3, a1; }"
+        : "=r"(b[0][0]), "=r"(b[1][0]), "=r"(b[0][1]), "=r"(b[1][1])
+        : "r"(q), "r"(r));
+#else
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        b[h][0] = fp4pair(w, 8 * h);
+        b[h][1] = fp4pair(w, 8 * h + 4);
+    }
+#endif
+}
+
+// fp8pair(w & 0xFFFF) and fp8pair(w >> 16).
+__device__ __forceinline__ void fp8pairs(uint32_t w, uint32_t& lo, uint32_t& hi) {
+#if TF_QMMF_HW
+    asm("{ .reg .b16 l, h; mov.b32 {l, h}, %2; cvt.rn.bf16x2.e4m3x2 %0, l; cvt.rn.bf16x2.e4m3x2 %1, h; }"
+        : "=r"(lo), "=r"(hi)
+        : "r"(w));
+#else
+    lo = fp8pair(w & 0xFFFFu);
+    hi = fp8pair(w >> 16);
+#endif
+}
+
+// a[i] = __fmaf_rn(d[i], s[i], a[i]) for i 0, 1.
+__device__ __forceinline__ void fma2(float& a0, float& a1, float d0, float d1, float s0, float s1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm("{ .reg .b64 a, d, s; mov.b64 a, {%0, %1}; mov.b64 d, {%2, %3}; mov.b64 s, {%4, %5}; fma.rn.f32x2 a, d, s, a;"
+        " mov.b64 {%0, %1}, a; }"
+        : "+f"(a0), "+f"(a1)
+        : "f"(d0), "f"(d1), "f"(s0), "f"(s1));
+#else
+    a0 = __fmaf_rn(d0, s0, a0);
+    a1 = __fmaf_rn(d1, s1, a1);
+#endif
+}
+
 template <int MODE, int BM, int BN, int WM, int WN, int STAGES>
 struct Tile {
     static constexpr int THREADS = WM * WN * 32;
@@ -53,8 +105,8 @@ struct Tile {
     static constexpr int SMEM = STAGES * STAGE > PARTIALS ? STAGES * STAGE : PARTIALS;
 };
 
-template <int MODE, int BM, int BN, int WM, int WN, int STAGES, bool F32, bool CLUSTER, bool FUSE = false>
-__global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
+template <int MODE, int BM, int BN, int WM, int WN, int STAGES, bool F32, bool CLUSTER, bool FUSE, bool HW>
+__device__ __forceinline__ void qmmf_body(
         const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
         float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
         int group) {
@@ -147,6 +199,14 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
                 wq[j] = reinterpret_cast<const uint4*>(pw)[jj * 32 + lane];
             }
         }
+        uint32_t q4[HW && MODE == FP4 ? T::NT : 1][2][2][2];  // [j][word x / y][h][pair]: the stage's codes, once
+        if constexpr (HW && MODE == FP4) {
+#pragma unroll
+            for (int j = 0; j < T::NT; ++j) {
+                fp4quad(wq[j].x, q4[j][0]);
+                fp4quad(wq[j].y, q4[j][1]);
+            }
+        }
 #pragma unroll
         for (int kt = 0; kt < GS / 16; ++kt) {
             uint32_t a[T::MT][4];
@@ -160,13 +220,20 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
             for (int j = 0; j < T::NT; ++j) {
                 uint32_t b0, b1;
                 if constexpr (MODE == FP4) {
-                    const uint32_t word = kt < 2 ? wq[j].x : wq[j].y;
-                    b0 = fp4pair(word, (kt & 1) * 8);
-                    b1 = fp4pair(word, (kt & 1) * 8 + 4);
+                    if constexpr (HW) {
+                        b0 = q4[j][kt >> 1][kt & 1][0];
+                        b1 = q4[j][kt >> 1][kt & 1][1];
+                    } else {
+                        const uint32_t word = kt < 2 ? wq[j].x : wq[j].y;
+                        b0 = fp4pair(word, (kt & 1) * 8);
+                        b1 = fp4pair(word, (kt & 1) * 8 + 4);
+                    }
                 } else if constexpr (MODE == BF16) {
                     const uint2 v = reinterpret_cast<const uint2*>(pw)[((wn * T::NT + j) * 4 + kt) * 32 + lane];
                     b0 = v.x;
                     b1 = v.y;
+                } else if constexpr (HW) {
+                    fp8pairs(comp(wq[j], kt), b0, b1);
                 } else {
                     const uint32_t word = comp(wq[j], kt);
                     b0 = fp8pair(word & 0xFFFFu);
@@ -197,9 +264,15 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
                             s1 = __int_as_float(static_cast<int>((sq[j][1] >> (8 * blk)) & 0xFFu) << 23);
                         }
 #pragma unroll
-                        for (int i = 0; i < T::MT; ++i)
+                        for (int i = 0; i < T::MT; ++i) {
+                            if constexpr (HW) {
+                                fma2(acc[i][j][0], acc[i][j][1], d[i][j][0], d[i][j][1], s0, s1);
+                                fma2(acc[i][j][2], acc[i][j][3], d[i][j][2], d[i][j][3], s0, s1);
+                            } else {
 #pragma unroll
-                            for (int e = 0; e < 4; ++e) acc[i][j][e] = __fmaf_rn(d[i][j][e], (e & 1) ? s1 : s0, acc[i][j][e]);
+                                for (int e = 0; e < 4; ++e) acc[i][j][e] = __fmaf_rn(d[i][j][e], (e & 1) ? s1 : s0, acc[i][j][e]);
+                            }
+                        }
                     }
                 }
             }
@@ -281,6 +354,24 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
         }
 }
 
+// The lane matmul's instances (their names unchanged), and the sm_103 forms beside them: ST stages, the cvt and f32x2 math.
+template <int MODE, int BM, int BN, int WM, int WN, int STAGES, bool F32, bool CLUSTER, bool FUSE = false>
+__global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+        float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
+        int group) {
+    qmmf_body<MODE, BM, BN, WM, WN, STAGES, F32, CLUSTER, FUSE, false>(x, w, bs, scale, out, part, M, N, K, SK, npad, ldx,
+                                                                       group);
+}
+
+template <int MODE, int BM, int ST, bool F32, bool CLUSTER, bool FUSE>
+__global__ void __launch_bounds__(128) qmmf_fast(
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+        float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
+        int group) {
+    qmmf_body<MODE, BM, 64, 1, 4, ST, F32, CLUSTER, FUSE, true>(x, w, bs, scale, out, part, M, N, K, SK, npad, ldx, group);
+}
+
 template <bool F32>
 __global__ void reduce_kernel(const float* __restrict__ part, void* __restrict__ out, long long total, int SK,
                               float scale) {
@@ -343,6 +434,42 @@ template __global__ void qmmf_kernel<BF16, 32, 64, 1, 4, 4, false, true, false>(
 template __global__ void qmmf_kernel<BF16, 64, 64, 1, 4, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
 template __global__ void qmmf_kernel<BF16, 64, 64, 1, 4, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
 template __global__ void qmmf_kernel<BF16, 64, 64, 1, 4, 4, false, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+// The sm_103 forms (TF_SM103_QMMF): 8 stages at the 16-row tile, 4 at 32 and 64 rows; the same set as above.
+template __global__ void qmmf_fast<FP8G, 16, 8, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP8G, 16, 8, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP8G, 32, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP8G, 32, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP8G, 64, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP8G, 64, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP8G, 64, 4, false, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP4, 16, 8, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP4, 16, 8, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP4, 32, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP4, 32, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP4, 64, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP4, 64, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP4, 64, 4, false, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP8, 16, 8, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP8, 16, 8, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP8, 32, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP8, 32, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP8, 64, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP8, 64, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP8, 64, 4, false, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<BF16, 16, 8, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<BF16, 16, 8, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<BF16, 32, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<BF16, 32, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<BF16, 64, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<BF16, 64, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<BF16, 64, 4, false, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP4, 16, 8, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP4, 16, 8, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP4, 32, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP4, 32, 4, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP4, 64, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP4, 64, 4, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast<FP4, 64, 4, true, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
 template __global__ void reduce_kernel<false>(const float* __restrict__, void* __restrict__, long long, int, float);
 template __global__ void reduce_kernel<true>(const float* __restrict__, void* __restrict__, long long, int, float);
 }

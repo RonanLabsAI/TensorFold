@@ -38,6 +38,45 @@ __device__ __forceinline__ uint32_t mul2(uint32_t a, uint32_t b) {
 
 __device__ __forceinline__ uint32_t comp(const uint4& v, int c) { return c == 0 ? v.x : c == 1 ? v.y : c == 2 ? v.z : v.w; }
 
+// The sm_103 forms (prompt_fast, TF_SM103_QMMF): Blackwell's cvt of e2m1 and e4m3 pairs where the image is
+// arch-specific (sm_100a / sm_103a / sm_120a); each the bits of the forms above (cvt of a non-NaN code).
+#if defined(__CUDA_ARCH__) && ((defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ >= 1000) || \
+                               (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000))
+#define TF_PROMPT16_HW 1
+#else
+#define TF_PROMPT16_HW 0
+#endif
+
+// fp4pair(w, 8h) and fp4pair(w, 8h + 4) for both halves h.
+__device__ __forceinline__ void fp4quad(uint32_t w, uint32_t (&b)[2][2]) {
+#if TF_PROMPT16_HW
+    constexpr uint32_t LO = 0x0F0F0F0Fu;
+    const uint32_t q = (w & LO) | ((w >> 12) & ~LO), r = ((w >> 4) & LO) | ((w >> 16) & ~LO);
+    asm("{ .reg .b8 a0, a1, a2, a3; mov.b32 {a0, a1, a2, a3}, %4; cvt.rn.bf16x2.e2m1x2 %0, a0; cvt.rn.bf16x2.e2m1x2 %1, a1;"
+        " mov.b32 {a0, a1, a2, a3}, %5; cvt.rn.bf16x2.e2m1x2 %2, a0; cvt.rn.bf16x2.e2m1x2 %3, a1; }"
+        : "=r"(b[0][0]), "=r"(b[1][0]), "=r"(b[0][1]), "=r"(b[1][1])
+        : "r"(q), "r"(r));
+#else
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        b[h][0] = fp4pair(w, 8 * h);
+        b[h][1] = fp4pair(w, 8 * h + 4);
+    }
+#endif
+}
+
+// fp8pair(w & 0xFFFF, 0x7B807B80) and fp8pair(w >> 16, 0x7B807B80): e4m3 pairs at unit scale.
+__device__ __forceinline__ void fp8pairs(uint32_t w, uint32_t& lo, uint32_t& hi) {
+#if TF_PROMPT16_HW
+    asm("{ .reg .b16 l, h; mov.b32 {l, h}, %2; cvt.rn.bf16x2.e4m3x2 %0, l; cvt.rn.bf16x2.e4m3x2 %1, h; }"
+        : "=r"(lo), "=r"(hi)
+        : "r"(w));
+#else
+    lo = fp8pair(w & 0xFFFFu, 0x7B807B80u);
+    hi = fp8pair(w >> 16, 0x7B807B80u);
+#endif
+}
+
 template <int MODE, int BM, int BN, int WM, int WN, int STAGES>
 struct Tile {
     static constexpr int THREADS = WM * WN * 32;
@@ -52,8 +91,8 @@ struct Tile {
     static constexpr int SMEM = STAGES * STAGE;
 };
 
-template <int MODE, int BM, int BN, int WM, int WN, int STAGES, bool F32>
-__global__ void __launch_bounds__(WM * WN * 32) prompt_kernel(
+template <int MODE, int BM, int BN, int WM, int WN, int STAGES, bool F32, bool HW>
+__device__ __forceinline__ void prompt_body(
         const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
         float scale, void* __restrict__ out, int M, int N, int K, int npad, int ldx, int group) {
     using T = Tile<MODE, BM, BN, WM, WN, STAGES>;
@@ -120,9 +159,17 @@ __global__ void __launch_bounds__(WM * WN * 32) prompt_kernel(
                 const uint2 u = reinterpret_cast<const uint2*>(pw)[jj * 32 + lane];
                 wq[j] = make_uint4(u.x, u.y, 0u, 0u);
                 const uint32_t b4 = *reinterpret_cast<const uint32_t*>(ps + (jj >> 3) * 256 + col * 4);
+                if constexpr (HW) {  // each scale in both halves: the e4m3 pair (s, s)
+                    uint32_t lo, hi;
+                    fp8pairs(__byte_perm(b4, 0u, 0x1100u), lo, hi);
+                    sv[j][0] = lo, sv[j][1] = hi;
+                    fp8pairs(__byte_perm(b4, 0u, 0x3322u), lo, hi);
+                    sv[j][2] = lo, sv[j][3] = hi;
+                } else {
 #pragma unroll
-                for (int blk = 0; blk < 4; ++blk)
-                    sv[j][blk] = fp8pair(((b4 >> (8 * blk)) & 0xFFu) * 0x101u, 0x7B807B80u);
+                    for (int blk = 0; blk < 4; ++blk)
+                        sv[j][blk] = fp8pair(((b4 >> (8 * blk)) & 0xFFu) * 0x101u, 0x7B807B80u);
+                }
             } else {
                 wq[j] = reinterpret_cast<const uint4*>(pw)[jj * 32 + lane];
                 if constexpr (MODE == MXFP8) {
@@ -133,6 +180,14 @@ __global__ void __launch_bounds__(WM * WN * 32) prompt_kernel(
                         sv[j][h] = u | (u << 16);
                     }
                 }
+            }
+        }
+        uint32_t q4[HW && MODE == FP4 ? T::NT : 1][2][2][2];  // [j][word x / y][h][pair]: the stage's codes, once
+        if constexpr (HW && MODE == FP4) {
+#pragma unroll
+            for (int j = 0; j < T::NT; ++j) {
+                fp4quad(wq[j].x, q4[j][0]);
+                fp4quad(wq[j].y, q4[j][1]);
             }
         }
 #pragma unroll
@@ -147,10 +202,15 @@ __global__ void __launch_bounds__(WM * WN * 32) prompt_kernel(
 #pragma unroll
             for (int j = 0; j < T::NT; ++j) {
                 uint32_t b0, b1;
-                if constexpr (MODE == FP4) {
+                if constexpr (MODE == FP4 && HW) {
+                    b0 = mul2(q4[j][kt >> 1][kt & 1][0], sv[j][kt]);
+                    b1 = mul2(q4[j][kt >> 1][kt & 1][1], sv[j][kt]);
+                } else if constexpr (MODE == FP4) {
                     const uint32_t word = kt < 2 ? wq[j].x : wq[j].y;
                     b0 = mul2(fp4pair(word, (kt & 1) * 8), sv[j][kt]);
                     b1 = mul2(fp4pair(word, (kt & 1) * 8 + 4), sv[j][kt]);
+                } else if constexpr (MODE == FP8 && HW) {
+                    fp8pairs(comp(wq[j], kt), b0, b1);
                 } else {
                     const uint32_t word = comp(wq[j], kt);
                     const uint32_t unit = MODE == MXFP8 ? sv[j][kt >> 1] : 0x7B807B80u;
@@ -190,10 +250,28 @@ __global__ void __launch_bounds__(WM * WN * 32) prompt_kernel(
         }
 }
 
+// The prompt GEMM's instances (their names unchanged), and the sm_103 forms beside them (prompt_fast).
+template <int MODE, int BM, int BN, int WM, int WN, int STAGES, bool F32>
+__global__ void __launch_bounds__(WM * WN * 32) prompt_kernel(
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+        float scale, void* __restrict__ out, int M, int N, int K, int npad, int ldx, int group) {
+    prompt_body<MODE, BM, BN, WM, WN, STAGES, F32, false>(x, w, bs, scale, out, M, N, K, npad, ldx, group);
+}
+
+template <int MODE, bool F32>
+__global__ void __launch_bounds__(128) prompt_fast(
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+        float scale, void* __restrict__ out, int M, int N, int K, int npad, int ldx, int group) {
+    prompt_body<MODE, 128, 128, 2, 2, 2, F32, true>(x, w, bs, scale, out, M, N, K, npad, ldx, group);
+}
+
 // The instance the Zig launcher loads by name (PROMPT_TILE 4 in linear.py).
 template __global__ void prompt_kernel<FP4, 128, 128, 2, 2, 2, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, int, int, int, int, int, int);
 template __global__ void prompt_kernel<FP4, 128, 128, 2, 2, 2, true>(
     const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float,
     void* __restrict__, int, int, int, int, int, int);
 template __global__ void prompt_kernel<FP8, 128, 128, 2, 2, 2, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, int, int, int, int, int, int);
+template __global__ void prompt_fast<FP4, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, int, int, int, int, int, int);
+template __global__ void prompt_fast<FP4, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, int, int, int, int, int, int);
+template __global__ void prompt_fast<FP8, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, int, int, int, int, int, int);
 }

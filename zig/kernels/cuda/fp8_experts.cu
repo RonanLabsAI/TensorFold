@@ -26,6 +26,49 @@ __device__ __forceinline__ uint32_t fp8pair(uint32_t v) {
   return r;
 }
 
+// The sm_103 forms (fp8_expert_fast, fp8_expert_prompt_fast; TF_SM103_EXPERTS): Blackwell's cvt of e4m3 pairs where
+// the image is arch-specific (sm_100a / sm_103a / sm_120a) and fma.rn.f32x2 from sm_100; each the bits of the forms
+// above (cvt of a non-NaN code is exact, f32x2 is two fmaf).
+#if defined(__CUDA_ARCH__) && ((defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ >= 1000) || \
+                               (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000))
+#define TF_FP8_EXPERTS_HW 1
+#else
+#define TF_FP8_EXPERTS_HW 0
+#endif
+
+// fp8pair(w) and fp8pair(w >> 16).
+template <bool HW>
+__device__ __forceinline__ void fp8pairs(uint32_t w, uint32_t& lo, uint32_t& hi) {
+#if TF_FP8_EXPERTS_HW
+  if constexpr (HW) {
+    asm("{ .reg .b16 l, h; mov.b32 {l, h}, %2; cvt.rn.bf16x2.e4m3x2 %0, l; cvt.rn.bf16x2.e4m3x2 %1, h; }"
+        : "=r"(lo), "=r"(hi)
+        : "r"(w));
+    return;
+  }
+#endif
+  lo = fp8pair(w);
+  hi = fp8pair(w >> 16);
+}
+
+// a[q] = fmaf(p[q], s, a[q]) for q 0 .. 3.
+template <bool HW>
+__device__ __forceinline__ void fma4(float (&a)[4], const float (&p)[4], float s) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  if constexpr (HW) {
+#pragma unroll
+    for (int q = 0; q < 4; q += 2)
+      asm("{ .reg .b64 a, p, s; mov.b64 a, {%0, %1}; mov.b64 p, {%2, %3}; mov.b64 s, {%4, %4}; fma.rn.f32x2 a, p, s, a;"
+          " mov.b64 {%0, %1}, a; }"
+          : "+f"(a[q]), "+f"(a[q + 1])
+          : "f"(p[q]), "f"(p[q + 1]), "f"(s));
+    return;
+  }
+#endif
+#pragma unroll
+  for (int q = 0; q < 4; ++q) a[q] = fmaf(p[q], s, a[q]);
+}
+
 template <int M>
 struct Stage {
   uint4 w[M][LANE4];
@@ -49,7 +92,7 @@ __device__ __forceinline__ void load_stage(Stage<M>& st, const uint4* blk, int g
   }
 }
 
-template <int M>
+template <int M, bool HW>
 __device__ __forceinline__ void compute_stage(float (&part)[M][NTW][4], const Stage<M>& st) {
 #pragma unroll
   for (int m = 0; m < M; ++m)
@@ -58,13 +101,14 @@ __device__ __forceinline__ void compute_stage(float (&part)[M][NTW][4], const St
       const uint32_t a0 = st.xa[h].x, a2 = st.xa[h].y, a1 = st.xb[h].x, a3 = st.xb[h].y;
 #pragma unroll
       for (int j = 0; j < NTW; ++j) {
-        const uint32_t word = comp(st.w[m][h], j);
-        mma(part[m][j], a0, a1, a2, a3, fp8pair(word), fp8pair(word >> 16));
+        uint32_t b0, b1;
+        fp8pairs<HW>(comp(st.w[m][h], j), b0, b1);
+        mma(part[m][j], a0, a1, a2, a3, b0, b1);
       }
     }
 }
 
-template <int M>
+template <int M, bool HW>
 __device__ __forceinline__ void k_loop(float (&acc)[M][1][NTW][4], const uint4* blk, const float* sc, int KG,
                                        int lane, int t, const __nv_bfloat16* x0, const __nv_bfloat16* x1, bool v0,
                                        bool v1, int sstride) {
@@ -85,7 +129,7 @@ __device__ __forceinline__ void k_loop(float (&acc)[M][1][NTW][4], const uint4* 
 #pragma unroll
             for (int j = 0; j < NTW; ++j) part[m][j][0] = part[m][j][1] = part[m][j][2] = part[m][j][3] = 0.f;
         }
-        compute_stage<M>(part, st[d]);
+        compute_stage<M, HW>(part, st[d]);
         if (g + D < KG) load_stage<M>(st[d], blk, g + D, lane, t, x0, x1, v0, v1);
         if (g % PER_SCALE == PER_SCALE - 1) {
           const int sg = g / PER_SCALE;
@@ -93,9 +137,7 @@ __device__ __forceinline__ void k_loop(float (&acc)[M][1][NTW][4], const uint4* 
           for (int m = 0; m < M; ++m) {
             const float s = __ldg(sc + m * sstride + sg);
 #pragma unroll
-            for (int j = 0; j < NTW; ++j)
-#pragma unroll
-              for (int q = 0; q < 4; ++q) acc[m][0][j][q] = fmaf(part[m][j][q], s, acc[m][0][j][q]);
+            for (int j = 0; j < NTW; ++j) fma4<HW>(acc[m][0][j], part[m][j], s);
           }
         }
       }
@@ -103,12 +145,12 @@ __device__ __forceinline__ void k_loop(float (&acc)[M][1][NTW][4], const uint4* 
   }
 }
 
-template <int M, int EPI, int WARPS>
-__global__ void __launch_bounds__(WARPS * 32)
-    fp8_expert_kernel(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
-                      const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
-                      const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
-                      float limit, int skip) {
+template <int M, int EPI, int WARPS, bool HW>
+__device__ __forceinline__ void decode_body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+                                            const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
+                                            int NB, const int* __restrict__ items, const int* __restrict__ counts,
+                                            const int* __restrict__ members, void* __restrict__ out, int N,
+                                            float limit, int skip) {
   const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
   const int units = __ldg(counts) * NB;
   const int SG = KG / PER_SCALE, NR = (NB * COLS) / 128;
@@ -130,10 +172,28 @@ __global__ void __launch_bounds__(WARPS * 32)
       for (int m = 0; m < M; ++m)
 #pragma unroll
         for (int j = 0; j < NTW; ++j) acc[m][0][j][0] = acc[m][0][j][1] = acc[m][0][j][2] = acc[m][0][j][3] = 0.f;
-      k_loop<M>(acc, blk, sc, KG, lane, t, x0, x1, v0, v1, NR * SG);
+      k_loop<M, HW>(acc, blk, sc, KG, lane, t, x0, x1, v0, v1, NR * SG);
       epilogue<EPI, M, 1>(acc, 0, out, N, cb * COLS + 2 * t, pr0, pr1, v0, v1, limit);
     }
   }
+}
+
+template <int M, int EPI, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+    fp8_expert_kernel(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                      const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                      const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
+                      float limit, int skip) {
+  decode_body<M, EPI, WARPS, false>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N, limit, skip);
+}
+
+template <int M, int EPI, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+    fp8_expert_fast(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                    const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                    const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
+                    float limit, int skip) {
+  decode_body<M, EPI, WARPS, true>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N, limit, skip);
 }
 
 constexpr int PWARPS = 4, PSTAGES = 4, PMIN = 1;
@@ -144,12 +204,12 @@ struct PromptCfg {
   static_assert(RW * RT * 16 == 64, "a prompt item holds 64 pairs");
 };
 
-template <int M, int EPI, int RT, int CW>
-__global__ void __launch_bounds__(PWARPS * 32, PMIN)
-    fp8_expert_prompt_kernel(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
-                             const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB,
-                             const int* __restrict__ items, const int* __restrict__ counts,
-                             const int* __restrict__ members, void* __restrict__ out, int N, float limit, int skip) {
+template <int M, int EPI, int RT, int CW, bool HW>
+__device__ __forceinline__ void prompt_body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+                                            const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
+                                            int NB, const int* __restrict__ items, const int* __restrict__ counts,
+                                            const int* __restrict__ members, void* __restrict__ out, int N,
+                                            float limit, int skip) {
   constexpr int RW = PromptCfg<M, RT, CW>::RW;
   __shared__ uint4 sw[PSTAGES][CW][M][LANE4][32];
   __shared__ uint4 sx[PSTAGES][64][4];
@@ -238,8 +298,8 @@ __global__ void __launch_bounds__(PWARPS * 32, PMIN)
           const uint4 wv = sw[g % PSTAGES][cw][m][h][lane];
 #pragma unroll
           for (int j = 0; j < NTW; ++j) {
-            const uint32_t word = comp(wv, j);
-            const uint32_t b0 = fp8pair(word), b1 = fp8pair(word >> 16);
+            uint32_t b0, b1;
+            fp8pairs<HW>(comp(wv, j), b0, b1);
 #pragma unroll
             for (int r = 0; r < RT; ++r) mma(part[m][r][j], xa[r].x, xb[r].x, xa[r].y, xb[r].y, b0, b1);
           }
@@ -252,9 +312,7 @@ __global__ void __launch_bounds__(PWARPS * 32, PMIN)
 #pragma unroll
           for (int r = 0; r < RT; ++r)
 #pragma unroll
-            for (int j = 0; j < NTW; ++j)
-#pragma unroll
-              for (int q = 0; q < 4; ++q) acc[m][r][j][q] = fmaf(part[m][r][j][q], s, acc[m][r][j][q]);
+            for (int j = 0; j < NTW; ++j) fma4<HW>(acc[m][r][j], part[m][r][j], s);
         }
       }
     }
@@ -267,6 +325,24 @@ __global__ void __launch_bounds__(PWARPS * 32, PMIN)
   }
 }
 
+template <int M, int EPI, int RT, int CW>
+__global__ void __launch_bounds__(PWARPS * 32, PMIN)
+    fp8_expert_prompt_kernel(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+                             const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB,
+                             const int* __restrict__ items, const int* __restrict__ counts,
+                             const int* __restrict__ members, void* __restrict__ out, int N, float limit, int skip) {
+  prompt_body<M, EPI, RT, CW, false>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N, limit, skip);
+}
+
+template <int M, int EPI, int RT, int CW>
+__global__ void __launch_bounds__(PWARPS * 32, PMIN)
+    fp8_expert_prompt_fast(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+                           const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB,
+                           const int* __restrict__ items, const int* __restrict__ counts,
+                           const int* __restrict__ members, void* __restrict__ out, int N, float limit, int skip) {
+  prompt_body<M, EPI, RT, CW, true>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N, limit, skip);
+}
+
 // The instances fp8_experts_cuda and fp8_experts_prompt_cuda launch: SwiGLU gate-up, fp32 and bf16 down.
 template __global__ void fp8_expert_kernel<2, 2, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void fp8_expert_kernel<1, 0, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
@@ -274,4 +350,11 @@ template __global__ void fp8_expert_kernel<1, 3, 4>(const __nv_bfloat16* __restr
 template __global__ void fp8_expert_prompt_kernel<2, 2, 2, 2>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void fp8_expert_prompt_kernel<1, 0, 4, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void fp8_expert_prompt_kernel<1, 3, 4, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
+// The sm_103 forms of the same six.
+template __global__ void fp8_expert_fast<2, 2, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
+template __global__ void fp8_expert_fast<1, 0, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
+template __global__ void fp8_expert_fast<1, 3, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
+template __global__ void fp8_expert_prompt_fast<2, 2, 2, 2>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
+template __global__ void fp8_expert_prompt_fast<1, 0, 4, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
+template __global__ void fp8_expert_prompt_fast<1, 3, 4, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 }

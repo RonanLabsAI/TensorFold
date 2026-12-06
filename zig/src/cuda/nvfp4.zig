@@ -65,6 +65,7 @@ pub const Prompt = struct {
     fp4: Function,
     fp8: Function,
     fp4_f32: Function, // FP4 writing the fp32 sums unrounded
+    fast: ?[3]Function = null, // prompt_fast in symbols' order: sm_103's e2m1 / e4m3 cvt, the same bits (TF_SM103_QMMF)
 
     const bm = 128;
     const bn = 128;
@@ -76,6 +77,24 @@ pub const Prompt = struct {
         std.fmt.comptimePrint(name, .{ 1, 0 }),
         std.fmt.comptimePrint(name, .{ 0, 1 }),
     };
+
+    /// prompt16.cu's sm_103 forms of the three instances: the same tile, stages and sums.
+    pub const fast_symbols = [3][:0]const u8{
+        "_ZN11tf_prompt1611prompt_fastILi0ELb0EEEvPK13__nv_bfloat16PKhS5_fPviiiiii",
+        "_ZN11tf_prompt1611prompt_fastILi1ELb0EEEvPK13__nv_bfloat16PKhS5_fPviiiiii",
+        "_ZN11tf_prompt1611prompt_fastILi0ELb1EEEvPK13__nv_bfloat16PKhS5_fPviiiiii",
+    };
+
+    fn resolveFast(mod: Module) ![3]Function {
+        var f: [3]Function = undefined;
+        for (&f, fast_symbols, [3]qmmf.Mode{ .fp4, .fp8, .fp4 }) |*x, sym, mode| {
+            x.* = try mod.function(sym);
+            const sass = try x.attribute(.binary_version);
+            if (sass < 100 or sass > 109) return error.NotDatacenterBlackwell;
+            try x.allowDynamicShared(sharedBytes(mode));
+        }
+        return f;
+    }
 
     /// prompt16.cu Tile<MODE, 128, 128, 2, 2, 2>::SMEM.
     pub fn sharedBytes(mode: qmmf.Mode) u32 {
@@ -94,7 +113,8 @@ pub const Prompt = struct {
         try fp8.allowDynamicShared(sharedBytes(.fp8));
         const fp4_f32 = try mod.function(symbols[2]);
         try fp4_f32.allowDynamicShared(sharedBytes(.fp4));
-        return .{ .mod = mod, .fp4 = fp4, .fp8 = fp8, .fp4_f32 = fp4_f32 };
+        const fast: ?[3]Function = if (qmmf.sm103Enabled()) resolveFast(mod) catch null else null;
+        return .{ .mod = mod, .fp4 = fp4, .fp8 = fp8, .fp4_f32 = fp4_f32, .fast = fast };
     }
 
     pub fn unload(p: *Prompt) void {
@@ -108,11 +128,12 @@ pub const Prompt = struct {
 
     /// matmul() writing y as `out` says: bf16, or fp32 (FP4 only).
     pub fn matmulOut(p: Prompt, s: Stream, x: u64, ldx: usize, m: usize, w: qmmf.Weight, y: u64, out: qmmf.Out) !void {
-        const f = switch (w.mode) {
-            .fp4 => if (out == .f32) p.fp4_f32 else p.fp4,
-            .fp8 => if (out == .f32) return error.EpilogueNotBuilt else p.fp8,
+        const i: usize = switch (w.mode) {
+            .fp4 => if (out == .f32) 2 else 0,
+            .fp8 => if (out == .f32) return error.EpilogueNotBuilt else 1,
             else => return error.FormatMismatch,
         };
+        const f = if (p.fast) |fast| fast[i] else ([3]Function{ p.fp4, p.fp8, p.fp4_f32 })[i];
         const rows_t = (m + bm - 1) / bm;
         const band = @max(1, @min(rows_t, (12 << 20) / (@as(usize, bm) * w.k * 2)));
         var args: launch_.Args = .{};
@@ -143,6 +164,10 @@ test "the prompt tile's shared bytes and instance names" {
         "_ZN11tf_prompt1613prompt_kernelILi0ELi128ELi128ELi2ELi2ELi2ELb1EEEvPK13__nv_bfloat16PKhS5_fPviiiiii",
         Prompt.symbols[2],
     );
+}
+
+test "the sm_103 prompt forms' names" {
+    try std.testing.expectEqualStrings("_ZN11tf_prompt1611prompt_fastILi1ELb0EEEvPK13__nv_bfloat16PKhS5_fPviiiiii", Prompt.fast_symbols[1]);
 }
 
 test "word tiling reads each nibble where qmm.pack puts it" {

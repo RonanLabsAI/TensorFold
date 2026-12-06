@@ -166,8 +166,49 @@ __device__ __forceinline__ uint32_t mul2(uint32_t a, uint32_t b) {
   return r;
 }
 
+// Blackwell's cvt of e2m1 and e4m3 pairs (the sm_103 forms below, TF_SM103_EXPERTS) where the image is arch-specific
+// (sm_100a / sm_103a / sm_120a); each the bits of the software forms above (cvt of a non-NaN code is exact).
+#if defined(__CUDA_ARCH__) && ((defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ >= 1000) || \
+                               (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000))
+#define TF_NVFP4_HW 1
+#else
+#define TF_NVFP4_HW 0
+#endif
+
+// fp4pair(w, 8h) and fp4pair(w, 8h + 4) for both halves h: nibble pairs (2h, 2h + 4) and (2h + 1, 2h + 5).
+__device__ __forceinline__ void fp4quad(uint32_t w, uint32_t (&b)[2][2]) {
+#if TF_NVFP4_HW
+  // bytes 0 and 1 of q hold nibbles (0, 4) and (2, 6), of r (1, 5) and (3, 7), the first in the low nibble
+  constexpr uint32_t LO = 0x0F0F0F0Fu;
+  const uint32_t q = (w & LO) | ((w >> 12) & ~LO), r = ((w >> 4) & LO) | ((w >> 16) & ~LO);
+  asm("{ .reg .b8 a0, a1, a2, a3; mov.b32 {a0, a1, a2, a3}, %4; cvt.rn.bf16x2.e2m1x2 %0, a0; cvt.rn.bf16x2.e2m1x2 %1, a1;"
+      " mov.b32 {a0, a1, a2, a3}, %5; cvt.rn.bf16x2.e2m1x2 %2, a0; cvt.rn.bf16x2.e2m1x2 %3, a1; }"
+      : "=r"(b[0][0]), "=r"(b[1][0]), "=r"(b[0][1]), "=r"(b[1][1])
+      : "r"(q), "r"(r));
+#else
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    b[h][0] = fp4pair(w, 8 * h);
+    b[h][1] = fp4pair(w, 8 * h + 4);
+  }
+#endif
+}
+
+// e4m3x2(x) of bytes 0 and 2 of x (the others zero): the scale in both bf16 halves.
+template <bool HW>
+__device__ __forceinline__ uint32_t e4m3dup(uint32_t x) {
+#if TF_NVFP4_HW
+  if constexpr (HW) {
+    uint32_t r;
+    asm("{ .reg .b16 lo, hi; mov.b32 {lo, hi}, %1; cvt.rn.bf16x2.e4m3x2 %0, lo; }" : "=r"(r) : "r"(__byte_perm(x, 0u, 0x20u)));
+    return r;
+  }
+#endif
+  return e4m3x2(x);
+}
+
 // Prompt rows, 64 inputs a stage, one fp32 sum over K; NT (row tiles a warp) is constant so no branch splits mma.
-template <int M, int EPI, int RT, int WM, int WN, int NT>
+template <int M, int EPI, int RT, int WM, int WN, int NT, bool HW>
 __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
                                              const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
                                              int NB, const int* __restrict__ members, void* __restrict__ out, int N,
@@ -256,8 +297,15 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
 #pragma unroll
           for (int j = 0; j < NTW; ++j) {
             const uint32_t word = comp(wv[m], j);
-            const uint32_t sv = e4m3x2(__byte_perm(j < 2 ? sc[m][h].x : sc[m][h].y, 0u, pick[j & 1]));
-            const uint32_t b0 = mul2(fp4pair(word, 8 * h), sv), b1 = mul2(fp4pair(word, 8 * h + 4), sv);
+            const uint32_t sv = e4m3dup<HW>(__byte_perm(j < 2 ? sc[m][h].x : sc[m][h].y, 0u, pick[j & 1]));
+            uint32_t b0, b1;
+            if constexpr (HW) {
+              uint32_t q[2][2];
+              fp4quad(word, q);
+              b0 = mul2(q[h][0], sv), b1 = mul2(q[h][1], sv);
+            } else {
+              b0 = mul2(fp4pair(word, 8 * h), sv), b1 = mul2(fp4pair(word, 8 * h + 4), sv);
+            }
 #pragma unroll
             for (int r = 0; r < NT; ++r) mma(acc[m][r][j], xa[r].x, xb[r].x, xa[r].y, xb[r].y, b0, b1);
           }
@@ -286,7 +334,7 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
   }
 }
 
-template <int M, int EPI, int RT, int WM, int WN>
+template <int M, int EPI, int RT, int WM, int WN, bool HW = false>
 __device__ __forceinline__ void prompt_body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
                                             const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
                                             int NB, const int* __restrict__ items, const int* __restrict__ counts,
@@ -299,7 +347,7 @@ __device__ __forceinline__ void prompt_body(const __nv_bfloat16* __restrict__ X,
   if (e == skip) return;  // an expert the family computes itself, left alone as the decode form does
   const int nt = max(0, min(RT, (cnt - 16 * RT * ((threadIdx.x >> 5) / WN) + 15) >> 4));
 #define TF_TILES(NT) \
-  prompt_tiles<M, EPI, RT, WM, WN, NT>(X, x_stride, slots, W, scale, KG, NB, members, out, N, limit, cbt, e, first, cnt)
+  prompt_tiles<M, EPI, RT, WM, WN, NT, HW>(X, x_stride, slots, W, scale, KG, NB, members, out, N, limit, cbt, e, first, cnt)
   switch (nt) {
     case 4: TF_TILES(4); break;
     case 3: TF_TILES(3); break;
@@ -330,6 +378,19 @@ TF_NVFP4_PROMPT(tf_nvfp4_prompt_relu2, 1, 1, 8)
 TF_NVFP4_PROMPT(tf_nvfp4_prompt_swiglu, 2, 2, 4)
 TF_NVFP4_PROMPT(tf_nvfp4_prompt_down, 1, 3, 8)
 
+// Their sm_103 forms (TF_SM103_EXPERTS): the e2m1 and e4m3 cvt, the same tiles and bits.
+#define TF_NVFP4_PROMPT_FAST(NAME, M, EPI, WN)                                                                         \
+  extern "C" __global__ void __launch_bounds__(WN * 32) NAME(                                                        \
+      const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,                     \
+      const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items, const int* __restrict__ counts, \
+      const int* __restrict__ members, void* __restrict__ out, int N, float limit, int skip) {                       \
+    tf_nvfp4_experts::prompt_body<M, EPI, 4, 1, WN, true>(X, x_stride, slots, W, scale, KG, NB, items, counts,      \
+                                                          members, out, N, limit, skip);                             \
+  }
+TF_NVFP4_PROMPT_FAST(tf_nvfp4_prompt_relu2_fast, 1, 1, 8)
+TF_NVFP4_PROMPT_FAST(tf_nvfp4_prompt_swiglu_fast, 2, 2, 4)
+TF_NVFP4_PROMPT_FAST(tf_nvfp4_prompt_down_fast, 1, 3, 8)
+
 // sm_103 decode rows (TF_SM103_EXPERTS, default on). Swap-AB: the weights are the mma's A (two 8-column tiles of a
 // block a call) and up to 8 rows its B, so a decode row costs half the mma of the form above. Each warp streams its
 // (unit, row tile, k32 group) sequence, unit boundaries included, through its own ring of ST cp.async stages (codes,
@@ -337,35 +398,12 @@ TF_NVFP4_PROMPT(tf_nvfp4_prompt_down, 1, 3, 8)
 // arch-specific (sm_100a / sm_103a / sm_120a), fp4pair and e4m3f elsewhere. Every output's fp32 chain is the decode
 // form's: the same k16 products from zero in one mma, fmaf by its column's scale, h 0 before h 1, groups in order, the
 // global scale last, then the same epilogue arithmetic; so its bits are too (fma.rn.f32x2 is two fmaf).
-#if defined(__CUDA_ARCH__) && ((defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ >= 1000) || \
-                               (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000))
-#define TF_NVFP4_HW 1
-#else
-#define TF_NVFP4_HW 0
-#endif
 
 namespace tf_nvfp4_sm103 {
 
 using tf_nvfp4_experts::BLOCK4;
 
-// fp4pair(w, 8h) and fp4pair(w, 8h + 4) for both halves h: nibble pairs (2h, 2h + 4) and (2h + 1, 2h + 5).
-__device__ __forceinline__ void fp4quad(uint32_t w, uint32_t (&b)[2][2]) {
-#if TF_NVFP4_HW
-  // bytes 0 and 1 of q hold nibbles (0, 4) and (2, 6), of r (1, 5) and (3, 7), the first in the low nibble
-  constexpr uint32_t LO = 0x0F0F0F0Fu;
-  const uint32_t q = (w & LO) | ((w >> 12) & ~LO), r = ((w >> 4) & LO) | ((w >> 16) & ~LO);
-  asm("{ .reg .b8 a0, a1, a2, a3; mov.b32 {a0, a1, a2, a3}, %4; cvt.rn.bf16x2.e2m1x2 %0, a0; cvt.rn.bf16x2.e2m1x2 %1, a1;"
-      " mov.b32 {a0, a1, a2, a3}, %5; cvt.rn.bf16x2.e2m1x2 %2, a0; cvt.rn.bf16x2.e2m1x2 %3, a1; }"
-      : "=r"(b[0][0]), "=r"(b[1][0]), "=r"(b[0][1]), "=r"(b[1][1])
-      : "r"(q), "r"(r));
-#else
-#pragma unroll
-  for (int h = 0; h < 2; ++h) {
-    b[h][0] = tf_nvfp4_experts::fp4pair(w, 8 * h);
-    b[h][1] = tf_nvfp4_experts::fp4pair(w, 8 * h + 4);
-  }
-#endif
-}
+using tf_nvfp4_experts::fp4quad;
 
 // e4m3f of bytes c and c + 2 of x (c 0 or 1).
 __device__ __forceinline__ float2 e4m3gap(uint32_t x, int c) {
@@ -445,8 +483,8 @@ __device__ __forceinline__ void stage(float (&acc)[M][2][JN][4], const uint4* st
           p[rn][0] = p[rn][1] = p[rn][2] = p[rn][3] = 0.f;
           mma(p[rn], b[2 * jp][h][0], b[2 * jp + 1][h][0], b[2 * jp][h][1], b[2 * jp + 1][h][1], x[rn].x, x[rn].y);
         }
-        // column 2 J * 8 + gq's scale of 16-block h is byte (2 (J & 1) + c) of word 2h + J / 2 ... of uint4 gq / 2,
-        // with J = jp0 + jp the tile pair: word 2h + J holds tiles 2J and 2J + 1 as bytes c and c + 2
+        // tile pair J = jp0 + jp: word 2h + J of uint4 gq / 2 holds the 16-block h scales of columns 2J * 8 + gq and
+        // (2J + 1) * 8 + gq as bytes c and c + 2 (packPart's ((t * 2 + h) * 4 + j) * 2 + c, t = gq / 2)
         const float2 s = e4m3gap(comp(sv, 2 * h + jp0 + jp), c);
 #pragma unroll
         for (int rn = 0; rn < RN; ++rn) {

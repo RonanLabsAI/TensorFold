@@ -76,6 +76,21 @@ pub const Grouped = struct {
     }
 };
 
+/// TF_SM103_EXPERTS=0 keeps the plain NVFP4 and FP8 expert kernels on every GPU; unset or anything else lets an
+/// sm_100 / sm_103 image run their sm_103 forms (the same bits).
+pub fn sm103Enabled() bool {
+    const v = std.c.getenv("TF_SM103_EXPERTS") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(v), "0");
+}
+
+/// An entry of the module when its SASS is datacenter Blackwell's (sm_100 .. sm_109), else an error.
+fn sm103Function(mod: Module, name: [:0]const u8) !Function {
+    const f = try mod.function(name);
+    const sass = try f.attribute(.binary_version);
+    if (sass < 100 or sass > 109) return error.NotDatacenterBlackwell;
+    return f;
+}
+
 /// Pairs a prompt item holds, per format (the Python engines' prompt tiles).
 pub fn promptTile(f: Format) usize {
     return switch (f) {
@@ -179,6 +194,9 @@ pub const Fp8Experts = struct {
     mod: Module,
     fns: [2][3]Function, // decode, prompt; by Epi
     resident: [2][3]usize, // blocks the grid may hold: per SM times SMs
+    fast: ?Fast = null, // the sm_103 forms of fns (TF_SM103_EXPERTS): the e4m3 cvt and f32x2 fma, the same bits
+
+    pub const Fast = struct { fns: [2][3]Function, resident: [2][3]usize };
 
     pub const cols = 32; // output columns a warp
     pub const block = 128; // the checkpoint's scale block, both ways
@@ -190,7 +208,25 @@ pub const Fp8Experts = struct {
         pub const p_gate_up = "_ZN14tf_fp8_experts24fp8_expert_prompt_kernelILi2ELi2ELi2ELi2EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi";
         pub const p_down_f32 = "_ZN14tf_fp8_experts24fp8_expert_prompt_kernelILi1ELi0ELi4ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi";
         pub const p_down_bf16 = "_ZN14tf_fp8_experts24fp8_expert_prompt_kernelILi1ELi3ELi4ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi";
+        pub const fast = [2][3][:0]const u8{ .{
+            "_ZN14tf_fp8_experts15fp8_expert_fastILi2ELi2ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
+            "_ZN14tf_fp8_experts15fp8_expert_fastILi1ELi0ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
+            "_ZN14tf_fp8_experts15fp8_expert_fastILi1ELi3ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
+        }, .{
+            "_ZN14tf_fp8_experts22fp8_expert_prompt_fastILi2ELi2ELi2ELi2EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
+            "_ZN14tf_fp8_experts22fp8_expert_prompt_fastILi1ELi0ELi4ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
+            "_ZN14tf_fp8_experts22fp8_expert_prompt_fastILi1ELi3ELi4ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
+        } };
     };
+
+    fn resolveFast(mod: Module, sms: usize) !Fast {
+        var x: Fast = .{ .fns = undefined, .resident = undefined };
+        for (symbols.fast, 0..) |set, i| for (set, 0..) |name, j| {
+            x.fns[i][j] = try sm103Function(mod, name);
+            x.resident[i][j] = @max(1, try x.fns[i][j].occupancy(128, 0)) * sms;
+        };
+        return x;
+    }
 
     pub fn load(d: *const Driver, sms: usize) !Fp8Experts {
         if (!kernels.available) return error.BuiltWithoutKernels;
@@ -202,6 +238,7 @@ pub const Fp8Experts = struct {
             e.fns[i][j] = try mod.function(name);
             e.resident[i][j] = @max(1, try e.fns[i][j].occupancy(128, 0)) * sms;
         };
+        if (sm103Enabled()) e.fast = resolveFast(mod, sms) catch null;
         return e;
     }
 
@@ -217,10 +254,11 @@ pub const Fp8Experts = struct {
         const n = if (gate) l.width else l.dims;
         const pi: usize = @intFromBool(prompt);
         const ei: usize = @backingInt(epi);
+        const resident = if (e.fast) |x| x.resident[pi][ei] else e.resident[pi][ei];
         const grid: usize = if (prompt) blk: {
             const cw: usize = if (gate) 2 else 4;
-            break :blk @min(items * (nb / cw), e.resident[pi][ei]);
-        } else @min((items * nb + 3) / 4, e.resident[pi][ei]);
+            break :blk @min(items * (nb / cw), resident);
+        } else @min((items * nb + 3) / 4, resident);
         if (grid < 1) return;
         var a: launch_.Args = .{};
         a.add(in.x);
@@ -234,7 +272,8 @@ pub const Fp8Experts = struct {
         a.add(@as(i32, @intCast(n)));
         a.add(if (gate) l.limit else @as(f32, 0.0));
         a.add(skip);
-        try launch_.launch(e.fns[pi][ei], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+        const f = if (e.fast) |x| x.fns[pi][ei] else e.fns[pi][ei];
+        try launch_.launch(f, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
     }
 
     /// e4m3 [n, k] of one expert as int32 [n/32][k/32][32][2][4]: lane (gq, t)'s half h, tile j (fp8/experts.py pack).
@@ -274,6 +313,7 @@ pub const Nvfp4Experts = struct {
     resident: [4]usize, // blocks the grid may hold: per SM times SMs
     prompt_fns: [3]Function, // relu^2 up, SwiGLU gate-up, bf16 sums down
     sm103: ?Sm103 = null, // the sm_103 decode entries, when the image has them for this GPU (TF_SM103_EXPERTS)
+    prompt_fast: ?[3]Function = null, // prompt_fns' sm_103 forms (the e2m1 / e4m3 cvt), the same bits
 
     pub const cols = 32; // output columns a block
     pub const words = 144; // int32 a (32 columns, 32 inputs) block: 128 code words, then 16 of e4m3 scales
@@ -284,6 +324,7 @@ pub const Nvfp4Experts = struct {
         pub const down_bf16 = "_ZN16tf_nvfp4_experts19nvfp4_expert_kernelILi1ELi3ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi";
         pub const up_relu2 = "_ZN16tf_nvfp4_experts19nvfp4_expert_kernelILi1ELi1ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi";
         pub const prompt = [3][:0]const u8{ "tf_nvfp4_prompt_relu2", "tf_nvfp4_prompt_swiglu", "tf_nvfp4_prompt_down" };
+        pub const prompt_fast = [3][:0]const u8{ "tf_nvfp4_prompt_relu2_fast", "tf_nvfp4_prompt_swiglu_fast", "tf_nvfp4_prompt_down_fast" };
     };
 
     /// The prompt entries' warps (32-column blocks) a CTA: relu^2 up, SwiGLU gate-up, down (GB10's fastest tiles).
@@ -309,8 +350,20 @@ pub const Nvfp4Experts = struct {
             f.* = try mod.function(name);
             try f.allowDynamicShared(promptSmem(parts, wn));
         }
-        if (sm103Enabled()) e.sm103 = Sm103.resolve(mod, sms) catch null;
+        if (sm103Enabled()) {
+            e.sm103 = Sm103.resolve(mod, sms) catch null;
+            e.prompt_fast = resolvePromptFast(mod) catch null;
+        }
         return e;
+    }
+
+    fn resolvePromptFast(mod: Module) ![3]Function {
+        var f: [3]Function = undefined;
+        for (symbols.prompt_fast, &f, [3]usize{ 1, 2, 1 }, prompt_wn) |name, *x, parts, wn| {
+            x.* = try sm103Function(mod, name);
+            try x.allowDynamicShared(promptSmem(parts, wn));
+        }
+        return f;
     }
 
     /// nvfp4_experts.cu's sm_103 decode rows: Swap-AB mma (the weights' columns its rows, 8 decode rows its columns),
@@ -337,9 +390,7 @@ pub const Nvfp4Experts = struct {
         fn resolve(mod: Module, sms: usize) !Sm103 {
             var x: Sm103 = .{ .fns = undefined, .resident = undefined, .sms = sms };
             for (entries, 0..) |set, v| for (set, 0..) |name, i| {
-                const f = try mod.function(name);
-                const sass = try f.attribute(.binary_version);
-                if (sass < 100 or sass > 109) return error.NotDatacenterBlackwell;
+                const f = try sm103Function(mod, name);
                 const need = smem(if (i == 0) 2 else 1, v);
                 try f.allowDynamicShared(need);
                 x.fns[v][i] = f;
@@ -348,12 +399,6 @@ pub const Nvfp4Experts = struct {
             return x;
         }
     };
-
-    /// TF_SM103_EXPERTS=0 keeps the decode form above on every GPU; unset or anything else lets sm_103 use Sm103.
-    pub fn sm103Enabled() bool {
-        const v = std.c.getenv("TF_SM103_EXPERTS") orelse return true;
-        return !std.mem.eql(u8, std.mem.span(v), "0");
-    }
 
     pub fn unload(e: *Nvfp4Experts) void {
         e.mod.unload();
@@ -413,7 +458,7 @@ pub const Nvfp4Experts = struct {
         a.add(skip);
         const fi: usize = if (!gate) 2 else if (l.relu2) 0 else 1;
         const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + prompt_wn[fi] - 1) / prompt_wn[fi])), .y = 1, .z = 1 }, .block = .{ .x = @intCast(prompt_wn[fi] * 32), .y = 1, .z = 1 }, .shared = promptSmem(parts, prompt_wn[fi]) };
-        try launch_.launch(e.prompt_fns[fi], cfg, s, &a);
+        try launch_.launch(if (e.prompt_fast) |x| x[fi] else e.prompt_fns[fi], cfg, s, &a);
     }
 
     /// Bytes of `count` experts' blocks for n outputs from k inputs: [E][n/32][k/32][parts][144] int32.
