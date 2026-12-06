@@ -48,6 +48,11 @@ pub const Kernels = struct {
     gu_sc2_split: cuda.Function,
     dn_sc1_split: cuda.Function,
     dn_sc2_split: cuda.Function,
+    // V12 token-tile swap-AB kernels (bit-identical outputs; TF_DS_MXFP4_V12=0 keeps the V11 swap-AB dispatch)
+    gu_tk: cuda.Function,
+    dn_tk: cuda.Function,
+    gu_tk_split: cuda.Function,
+    dn_tk_split: cuda.Function,
     count: cuda.Function,
     // TF_DS_HOT_SWAP variants of the split grouping and the combine (weights.HotSwap)
     group_decode_split_hot: cuda.Function,
@@ -58,6 +63,7 @@ pub const Kernels = struct {
     tc_gu: [5]cuda.Function,
     tc_dn: [5]cuda.Function,
     sc: bool,
+    v12: bool,
     tc: bool,
 
     pub fn load(d: *const cuda.Driver, fatbin: []const u8) !Kernels {
@@ -100,6 +106,10 @@ pub const Kernels = struct {
             .gu_sc2_split = try mod.function("tf_dsv41_mxfp4_gu_sc2_split"),
             .dn_sc1_split = try mod.function("tf_dsv41_mxfp4_dn_sc1_split"),
             .dn_sc2_split = try mod.function("tf_dsv41_mxfp4_dn_sc2_split"),
+            .gu_tk = try mod.function("tf_dsv41_mxfp4_gu_tk"),
+            .dn_tk = try mod.function("tf_dsv41_mxfp4_dn_tk"),
+            .gu_tk_split = try mod.function("tf_dsv41_mxfp4_gu_tk_split"),
+            .dn_tk_split = try mod.function("tf_dsv41_mxfp4_dn_tk_split"),
             .count = try mod.function("tf_dsv41_mxfp4_count"),
             .group_decode_split_hot = try mod.function("tf_dsv41_mxfp4_group_decode_split_hot"),
             .group_prefix_split_hot = try mod.function("tf_dsv41_mxfp4_group_prefix_split_hot"),
@@ -108,6 +118,7 @@ pub const Kernels = struct {
             .tc_gu = .{ try mod.function("tf_dsv41_mxfp4_tc_gu8"), try mod.function("tf_dsv41_mxfp4_tc_gu16"), try mod.function("tf_dsv41_mxfp4_tc_gu32"), try mod.function("tf_dsv41_mxfp4_tc_gu64"), try mod.function("tf_dsv41_mxfp4_tc_gu128") },
             .tc_dn = .{ try mod.function("tf_dsv41_mxfp4_tc_dn8"), try mod.function("tf_dsv41_mxfp4_tc_dn16"), try mod.function("tf_dsv41_mxfp4_tc_dn32"), try mod.function("tf_dsv41_mxfp4_tc_dn64"), try mod.function("tf_dsv41_mxfp4_tc_dn128") },
             .sc = scEnabled(),
+            .v12 = v12Enabled(),
             .tc = false,
         };
         k.enableTc(d);
@@ -166,6 +177,32 @@ fn scEnabled() bool {
 /// The swap-AB kernels' tiling: 16-column warps in 64-column CTAs (R > 8) and K in 128-element chunks.
 fn scFits(k: *const Kernels, d: usize, i: usize) bool {
     return k.sc and d % 64 == 0 and i % 64 == 0 and d % 128 == 0 and i % 128 == 0;
+}
+
+/// TF_DS_MXFP4_V12=0 turns the V12 token-tile swap-AB kernels off (default on; needs the swap-AB kernels).
+fn v12Enabled() bool {
+    const v = std.c.getenv("TF_DS_MXFP4_V12") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(v), "0");
+}
+
+/// The V12 kernels add 4-chunk gate/up scale blocks (D / 32 a multiple of 16 bytes) and a per-warp down scale
+/// block of at most 72 bytes a row (I <= 2304) to the swap-AB tiling.
+fn tkFits(k: *const Kernels, d: usize, i: usize) bool {
+    return k.v12 and scFits(k, d, i) and d % 512 == 0 and i / 32 <= tk_dn_kg;
+}
+
+const tk_dn_kg: usize = 72; // dsv41_mxfp4::TK_DN_KG
+const tk_tokens: usize = 8; // dsv41_mxfp4::TK_T
+
+/// V12 work tiles: one per (expert, 8 tokens), at most P (a tile has a member) and maxu + ceil(P / 8).
+fn tkTiles(p: usize, maxu: usize) usize {
+    return @min(p, maxu + (p + tk_tokens - 1) / tk_tokens);
+}
+
+/// Gate/up on the V12 kernels from 5 rows (2 with Grace experts): below that the one-warp gu_sc1 CTAs spread the
+/// few experts over more SMs. Down runs V12 at every R.
+fn tkGateUp(r: usize, split: bool) bool {
+    return r >= if (split) @as(usize, 2) else 5;
 }
 
 pub const Scratch = struct {
@@ -373,8 +410,11 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         a.add(limit);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.xd }) |v| a.add(v);
         const use_sc = scFits(k, d, i);
-        const gu_fn = if (use_sc) (if (r <= 8) k.gu_sc1_split else k.gu_sc2_split) else if (r <= 8) k.gu_m8_split else k.gu_m16_split;
-        try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+        const use_tk = tkFits(k, d, i);
+        const tk_gu = use_tk and tkGateUp(r, true);
+        const gu_fn = if (tk_gu) k.gu_tk_split else if (use_sc) (if (r <= 8) k.gu_sc1_split else k.gu_sc2_split) else if (r <= 8) k.gu_m8_split else k.gu_m16_split;
+        const gu_x: usize = if (tk_gu) tkTiles(p, maxu) else maxu;
+        try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(gu_x), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
 
         // 3. Unified split HBM3e + Grace NVLink-C2C 512B-coalesced SMEM down
         a = .{};
@@ -382,8 +422,9 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         for ([_]u64{ mx.w2_codes, mx.w2_scales, mx.host_w2_codes, mx.host_w2_scales }) |v| a.add(v);
         for ([_]usize{ mx.hbm_e, i, d }) |v| i32a(&a, v);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
-        const dn_fn = if (use_sc) (if (r <= 8) k.dn_sc1_split else k.dn_sc2_split) else if (r <= 8) k.dn_m8_split else k.dn_m16_split;
-        try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+        const dn_fn = if (use_tk) k.dn_tk_split else if (use_sc) (if (r <= 8) k.dn_sc1_split else k.dn_sc2_split) else if (r <= 8) k.dn_m8_split else k.dn_m16_split;
+        const dn_x: usize = if (use_tk) tkTiles(p, maxu) else maxu;
+        try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(dn_x), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
     } else {
         // 2. Routed MXFP4 gate+up+SwiGLU: BN=32 FP32 MMA (72-reg gu_m8 for R<=8, single-pass gu_m16 for R>8 Zipfian hot experts)
         a = .{};
@@ -395,10 +436,14 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         a.add(limit);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.xd }) |v| a.add(v);
         // swap-AB: R <= 8 one 16-column warp a CTA, else four (64 columns); same arguments, bit-identical outputs
+        // V12 (tkFits): one 64-column CTA per (expert, 8-token tile), grid x over the tiles; bit-identical outputs
         const use_sc = scFits(k, d, i);
-        const gu_fn = if (use_sc) (if (r <= 8) k.gu_sc1 else k.gu_sc2) else if (r <= 8) k.gu_m8 else k.gu_m16;
-        const gu_cols: usize = if (use_sc) (if (r <= 8) 16 else 64) else bn_dec;
-        try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(i / gu_cols) }, .block = .{ .x = @intCast(if (use_sc) 2 * gu_cols else 128) }, .pdl = true }, s, &a);
+        const use_tk = tkFits(k, d, i);
+        const tk_gu = use_tk and tkGateUp(r, false);
+        const gu_fn = if (tk_gu) k.gu_tk else if (use_sc) (if (r <= 8) k.gu_sc1 else k.gu_sc2) else if (r <= 8) k.gu_m8 else k.gu_m16;
+        const gu_cols: usize = if (tk_gu) 64 else if (use_sc) (if (r <= 8) 16 else 64) else bn_dec;
+        const gu_x: usize = if (tk_gu) tkTiles(p, maxu) else maxu;
+        try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(gu_x), .y = @intCast(i / gu_cols) }, .block = .{ .x = @intCast(if (tk_gu) 128 else if (use_sc) 2 * gu_cols else 128) }, .pdl = true }, s, &a);
 
         // 3. Routed MXFP4 down: BN=32 FP32 MMA (42-reg dn_m8 for R<=8, single-pass dn_m16 for R>8 Zipfian hot experts)
         a = .{};
@@ -407,8 +452,10 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         a.add(mx.w2_scales);
         for ([_]usize{ i, d }) |v| i32a(&a, v);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
-        const dn_fn = if (use_sc) (if (r <= 8) k.dn_sc1 else k.dn_sc2) else if (r <= 8) k.dn_m8 else k.dn_m16;
-        try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / gu_cols) }, .block = .{ .x = @intCast(if (use_sc) 2 * gu_cols else 128) }, .pdl = true }, s, &a);
+        const dn_fn = if (use_tk) k.dn_tk else if (use_sc) (if (r <= 8) k.dn_sc1 else k.dn_sc2) else if (r <= 8) k.dn_m8 else k.dn_m16;
+        const dn_cols: usize = if (use_tk) 64 else if (use_sc) (if (r <= 8) 16 else 64) else bn_dec;
+        const dn_x: usize = if (use_tk) tkTiles(p, maxu) else maxu;
+        try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(dn_x), .y = @intCast(d / dn_cols) }, .block = .{ .x = @intCast(if (use_tk) 128 else if (use_sc) 2 * dn_cols else 128) }, .pdl = true }, s, &a);
     }
 
     // 4. Shared sequential fallback when no parallel stream is attached (e.g., DSpark draft pass or small prompt chunks)
@@ -581,4 +628,13 @@ test "mxfp4 Scratch.sizes does not narrow-overflow z_sh" {
     const sz = Scratch.sizes(4096, 6, 5120, 1152, 384);
     try std.testing.expectEqual(@as(usize, 52_428_800), sz[15]);
     try std.testing.expectEqual(@as(usize, 640), sz[16]);
+}
+
+test "tkTiles bounds the V12 work tiles" {
+    // R = 128, top_k = 6: 384 experts plus at most ceil(768 / 8) extra tiles
+    try std.testing.expectEqual(@as(usize, 480), tkTiles(768, 384));
+    // small R: every tile holds a member, so P bounds it
+    try std.testing.expectEqual(@as(usize, 6), tkTiles(6, 6));
+    try std.testing.expectEqual(@as(usize, 96), tkTiles(96, 96));
+    try std.testing.expectEqual(@as(usize, 298), tkTiles(300, 260));
 }

@@ -2717,6 +2717,310 @@ DEF_DN_SC_SPLIT(tf_dsv41_mxfp4_dn_sc1_split, 1, false)
 DEF_DN_SC_SPLIT(tf_dsv41_mxfp4_dn_sc2_split, 2, true)
 
 // --------------------------------------------------------------------------------------------------------------------
+// V12 token-tile swap-AB decode kernels (TF_DS_MXFP4_V12=0 keeps gu_sc1/2 / dn_sc1/2 and their split forms).
+// GB300 measurements of the V10 swap-AB warp showed it is latency bound, not DRAM bound: hot-L2 runs match cold-L2
+// runs, and removing all weight traffic only halves the time. Four changes, each keeping every output element's single
+// sequential FP32 MMA chain over K (bit-identical to gu_sc1/2 / dn_sc1/2 / gu_m8/16 / dn_m8/16 for any R):
+//  1. One work item per (expert, 8-token tile) instead of per expert. Zipfian hot experts (up to ~100 tokens at
+//     R=128) no longer serialize 6+ weight passes in one CTA; their tiles run concurrently and share the weights
+//     through L2. Tiles are mapped by a block-wide scan of member_cnt (no extra grouping outputs or launches).
+//  2. The X tile is staged once per CTA through the cp.async ring (coalesced 256B token rows, read by all four warps
+//     as MMA B fragments) instead of 4 x 16B synchronous loads per lane per warp with a one-chunk prefetch distance.
+//  3. Scales arrive in 16B blocks (gate/up: 4 K chunks of one row per lane; down: a warp's whole 16-row block once)
+//     instead of four (gate/up) or two (down) 4-byte L1-allocating copies per lane per chunk, which made the kernels
+//     sensitive to the SMEM / L1 carveout and cost up to 20% of gate/up time.
+//  4. One n8 token tile per pass and a 2-stage (gate/up) or 3-stage (down) ring: 72 / 56 registers and 26 KB SMEM.
+//     Deeper rings, two token tiles and register caps all measured slower (occupancy against per-warp ILP).
+// --------------------------------------------------------------------------------------------------------------------
+namespace dsv41_mxfp4 {
+
+constexpr int TK_W = 4;  // warps per CTA (4 x 16 = 64 output columns)
+constexpr int TK_T = 8;  // tokens per work tile (one n8 MMA token tile)
+
+__device__ __forceinline__ void cpa16z(void* smem, const void* g, bool v) {
+    const uint32_t sa = (uint32_t)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sa), "l"(g), "r"(v ? 16 : 0) : "memory");
+}
+
+// Scales. Gate/up (K = D, D % 512 == 0: 16B-aligned 160-byte scale rows) stage each row's scales 16B (4 K chunks) at
+// a time: lane m * 16 + h * 8 + g copies row (m, h, g) into s4. Down (K = I <= TK_DN_KG * 32): a warp's 16 rows of
+// I / 32 scale bytes are one contiguous 16B-aligned block, copied whole with the first chunk into sd.
+constexpr int TK_DN_KG = 72;  // max down scale bytes per row (I <= 2304)
+template <bool GU, int ST>
+struct TkSmem {
+    static constexpr int NM = GU ? 2 : 1;
+    uint4 x[ST][4][32];                         // X tile in B-fragment order: [16B word k][lane] (lane = 4 * token + group)
+    uint4 w[ST][TK_W][NM][2][32];               // per-warp lane-own code chunks (as ScSmem)
+    uint4 s4[GU ? 2 : 1][TK_W][32];             // gate/up: per-warp 4-chunk scale blocks, one row per lane
+    uint4 sd[GU ? 1 : TK_W][GU ? 1 : TK_DN_KG]; // down: per-warp 16 x KG scale bytes
+};
+
+// Work tile `x` -> (active index u, first token). Tiles: ceil(cnt_u / TK_T) per HBM expert, one per host expert
+// (active_ids[u] >= hbm_e: the Grace C2C tile reads its weights once for all members). All threads must call it.
+__device__ __forceinline__ bool tk_tile(const int* __restrict__ active_ids, const int* __restrict__ member_cnt,
+                                        int nact, int hbm_e, int x, int& u_out, int& r0_out) {
+    __shared__ int s_warp[TK_W];
+    __shared__ int s_res[2];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int per = (nact + 32 * TK_W - 1) / (32 * TK_W);
+    const int ub = tid * per, ue = min(ub + per, nact);
+    int loc = 0;
+    for (int u = ub; u < ue; ++u) loc += (active_ids[u] >= hbm_e) ? 1 : (member_cnt[u] + TK_T - 1) / TK_T;
+    int inc = loc;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int v = __shfl_up_sync(0xffffffffu, inc, o);
+        if (lane >= o) inc += v;
+    }
+    if (lane == 31) s_warp[warp] = inc;
+    if (tid == 0) s_res[0] = -1;
+    __syncthreads();
+    int pos = inc - loc;
+#pragma unroll
+    for (int w = 0; w < TK_W; ++w) pos += (w < warp) ? s_warp[w] : 0;
+    if (x >= pos && x < pos + loc) {
+        for (int u = ub; u < ue; ++u) {
+            const int n = (active_ids[u] >= hbm_e) ? 1 : (member_cnt[u] + TK_T - 1) / TK_T;
+            if (x < pos + n) {
+                s_res[0] = u;
+                s_res[1] = (x - pos) * TK_T;
+                break;
+            }
+            pos += n;
+        }
+    }
+    __syncthreads();
+    u_out = s_res[0];
+    r0_out = s_res[1];
+    return u_out >= 0;
+}
+
+// One CTA: output columns [col_cta, col_cta + 64) of HBM expert `e` for members [tok0, tok1) (tok1 - tok0 <= 8).
+// GU: gate (wa) + up (wb) + SwiGLU into xd [P, N] bf16 (K = D, N = I, X rows by pair / top_k); !GU: down into
+// y [P, N] fp32 (K = I, N = D). Per-chunk order: wait own copies, CTA barrier, refill the slot read one chunk ago.
+// A gate/up scale block for chunks 4b..4b+3 is copied with chunk 4b (so every reader's wait covers it) into slot
+// b % 2, which chunk 4b + 8 refills only after the barrier that follows chunk 4b + 3 (ST <= 5). The down scales are
+// copied with chunk 0 and never refilled.
+template <bool GU, int ST>
+__device__ __forceinline__ void tk_cta(
+    const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
+    const uint8_t* __restrict__ wa_codes, const uint8_t* __restrict__ wa_scales,
+    const uint8_t* __restrict__ wb_codes, const uint8_t* __restrict__ wb_scales,
+    int K, int N, float limit, int e, int tok0, int tok1, int first, const int* __restrict__ members,
+    __nv_bfloat16* __restrict__ xd, float* __restrict__ y, int col_cta, TkSmem<GU, ST>& sm) {
+    constexpr int NM = GU ? 2 : 1;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, t = lane & 3;
+    const int KG = K >> 5, KG4 = K >> 7;
+    const int col0 = col_cta + warp * 16;
+    const size_t rlo = (size_t)e * N + col0 + gq;
+    const uint4* wc[NM][2];
+#pragma unroll
+    for (int m = 0; m < NM; ++m) {
+        const uint8_t* cb = (m == 0) ? wa_codes : wb_codes;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) wc[m][h] = reinterpret_cast<const uint4*>(cb + (rlo + 8 * h) * (size_t)(K >> 1)) + t;
+    }
+    // gate/up scale-block row of this lane: matrix lane / 16, half (lane / 8) % 2, row lane % 8
+    const uint4* s4src = reinterpret_cast<const uint4*>(
+        ((lane >> 4) ? wb_scales : wa_scales) + ((size_t)e * N + col0 + 8 * ((lane >> 3) & 1) + (lane & 7)) * (size_t)KG);
+    // down scale block of this warp's 16 rows (KG uint4 = 16 * KG bytes)
+    const uint4* sdsrc = reinterpret_cast<const uint4*>(wa_scales + ((size_t)e * N + col0) * (size_t)KG);
+    // X copy: thread -> token row xr_r = tid / 16, 16B word q = tid % 16 of the chunk's 256B row segment; it lands
+    // where lane 4 * xr_r + q / 4 reads word q % 4.
+    const int xr_r = tid >> 4, q = tid & 15;
+    const bool xv = tok0 + xr_r < tok1;
+    const int xpr = xv ? members[first + tok0 + xr_r] : 0;
+    const uint4* xs = (GU ? reinterpret_cast<const uint4*>(X + (size_t)(xpr / top_k) * x_stride)
+                          : reinterpret_cast<const uint4*>(X + (size_t)xpr * K)) + q;
+    auto issue = [&](int c) {
+        if (c < KG4) {
+            const int st = c % ST;
+#pragma unroll
+            for (int m = 0; m < NM; ++m)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    cpa16(&sm.w[st][warp][m][h][lane], wc[m][h] + 4 * c);
+                }
+            if constexpr (!GU) {
+                if (c == 0)
+                    for (int v = lane; v < KG; v += 32) cpa16(&sm.sd[warp][v], sdsrc + v);
+            }
+            if constexpr (GU) {
+                if ((c & 3) == 0) cpa16(&sm.s4[(c >> 2) & 1][warp][lane], s4src + (c >> 2));
+            }
+            cpa16z(&sm.x[st][q & 3][4 * xr_r + (q >> 2)], xs + 16 * c, xv);
+        }
+        cpa_commit();
+    };
+    float acc[NM][4];
+#pragma unroll
+    for (int m = 0; m < NM; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
+#pragma unroll
+    for (int c = 0; c < ST - 1; ++c) issue(c);
+    for (int c = 0; c < KG4; ++c) {
+        cpa_wait<ST - 2>();
+        __syncthreads();
+        issue(c + ST - 1);
+        const int st = c % ST;
+        uint4 cw[NM][2];
+        uint32_t cs[NM][2];
+#pragma unroll
+        for (int m = 0; m < NM; ++m)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                cw[m][h] = sm.w[st][warp][m][h][lane];
+                const uint32_t sb = GU ? (reinterpret_cast<const uint32_t*>(&sm.s4[(c >> 2) & 1][warp][m * 16 + h * 8 + gq])[c & 3] >> (8 * t))
+                                       : reinterpret_cast<const uint8_t*>(sm.sd[warp])[(h * 8 + gq) * KG + 4 * c + t];
+                cs[m][h] = ue8m0_to_bf16x2(sb & 0xFFu);
+            }
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+            const uint4 xa = sm.x[st][jj][lane];
+#pragma unroll
+            for (int j2 = 0; j2 < 2; ++j2) {
+                const int j = 2 * jj + j2;
+                uint32_t A[NM][4];
+#pragma unroll
+                for (int m = 0; m < NM; ++m) {
+                    const uint32_t wl = u4_word(cw[m][0], j >> 1) >> ((j & 1) * 16);
+                    const uint32_t wh = u4_word(cw[m][1], j >> 1) >> ((j & 1) * 16);
+                    A[m][0] = mul2(e2m1x2_to_bf16x2(wl), cs[m][0]);
+                    A[m][1] = mul2(e2m1x2_to_bf16x2(wh), cs[m][1]);
+                    A[m][2] = mul2(e2m1x2_to_bf16x2(wl >> 8), cs[m][0]);
+                    A[m][3] = mul2(e2m1x2_to_bf16x2(wh >> 8), cs[m][1]);
+                }
+                const uint32_t b0 = u4_word(xa, j2 * 2), b1 = u4_word(xa, j2 * 2 + 1);
+#pragma unroll
+                for (int m = 0; m < NM; ++m) mma_m16n8k16(acc[m], A[m][0], A[m][1], A[m][2], A[m][3], b0, b1);
+            }
+        }
+    }
+    cpa_wait<0>();
+    // acc[m]: [0] (col gq, token 2t), [1] (col gq, token 2t+1), [2] (col gq+8, token 2t), [3] (col gq+8, token 2t+1)
+#pragma unroll
+    for (int s2 = 0; s2 < 2; ++s2) {
+        const int i = tok0 + 2 * t + s2;
+        if (i < tok1) {
+            const int pr = members[first + i];
+            if constexpr (GU) {
+                xd[(size_t)pr * N + col0 + gq] = __float2bfloat16_rn(swiglu_f32(acc[0][s2], acc[NM - 1][s2], limit));
+                xd[(size_t)pr * N + col0 + gq + 8] = __float2bfloat16_rn(swiglu_f32(acc[0][2 + s2], acc[NM - 1][2 + s2], limit));
+            } else {
+                y[(size_t)pr * N + col0 + gq] = acc[0][s2];
+                y[(size_t)pr * N + col0 + gq + 8] = acc[0][2 + s2];
+            }
+        }
+    }
+}
+
+constexpr int TK_GU_ST = 2;
+constexpr int TK_DN_ST = 3;
+
+}  // namespace dsv41_mxfp4
+
+// HBM-only token-tile kernels. Grid: (min(P, maxu + ceil(P / 8)), N / 64), Block: 128. Same arguments as gu_sc2.
+extern "C" __global__ void __launch_bounds__(128)
+tf_dsv41_mxfp4_gu_tk(const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
+                     const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
+                     const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,
+                     int D, int I, float limit,
+                     const int* __restrict__ active_ids, const int* __restrict__ active_count,
+                     const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+                     const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {
+    __shared__ dsv41_mxfp4::TkSmem<true, dsv41_mxfp4::TK_GU_ST> sm;
+    dsv41_mxfp4::pdl_wait();
+    int u, r0;
+    if (!dsv41_mxfp4::tk_tile(active_ids, member_cnt, active_count[0], 0x7fffffff, blockIdx.x, u, r0)) return;
+    dsv41_mxfp4::tk_cta<true, dsv41_mxfp4::TK_GU_ST>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I,
+                                                    limit, active_ids[u], r0, min(member_cnt[u], r0 + dsv41_mxfp4::TK_T),
+                                                    member_off[u], members, xd, nullptr, blockIdx.y * 64, sm);
+    dsv41_mxfp4::pdl_launch();
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_dsv41_mxfp4_dn_tk(const __nv_bfloat16* __restrict__ xd,
+                     const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
+                     int I, int D,
+                     const int* __restrict__ active_ids, const int* __restrict__ active_count,
+                     const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+                     const int* __restrict__ members, float* __restrict__ y) {
+    __shared__ dsv41_mxfp4::TkSmem<false, dsv41_mxfp4::TK_DN_ST> sm;
+    dsv41_mxfp4::pdl_wait();
+    int u, r0;
+    if (!dsv41_mxfp4::tk_tile(active_ids, member_cnt, active_count[0], 0x7fffffff, blockIdx.x, u, r0)) return;
+    dsv41_mxfp4::tk_cta<false, dsv41_mxfp4::TK_DN_ST>(xd, 0, 1, w2_codes, w2_scales, w2_codes, w2_scales, I, D, 0.f,
+                                                     active_ids[u], r0, min(member_cnt[u], r0 + dsv41_mxfp4::TK_T),
+                                                     member_off[u], members, nullptr, y, blockIdx.y * 64, sm);
+    dsv41_mxfp4::pdl_launch();
+}
+
+// Split HBM3e + Grace NVLink-C2C token-tile kernels. Grid: (min(P, maxu + ceil(P / 8)), N / 32), Block: 128 (same
+// arguments as gu_sc2_split / dn_sc2_split). A host expert is one work item running the M16 C2C staging tile of
+// gu_sc2_split on every 32-column CTA; HBM tiles run tk_cta on the first N / 64 column CTAs (the rest exit).
+extern "C" __global__ void __launch_bounds__(128)
+tf_dsv41_mxfp4_gu_tk_split(const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
+                           const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
+                           const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,
+                           const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,
+                           const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,
+                           int hbm_e, int D, int I, float limit,
+                           const int* __restrict__ active_ids, const int* __restrict__ active_count,
+                           const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+                           const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {
+    constexpr size_t TK_B = sizeof(dsv41_mxfp4::TkSmem<true, dsv41_mxfp4::TK_GU_ST>);
+    constexpr size_t HO_B = 4 * 8 * 32 * sizeof(uint4) + 4 * 8 * 160;
+    __shared__ __align__(16) uint8_t smem[TK_B > HO_B ? TK_B : HO_B];
+    dsv41_mxfp4::pdl_wait();
+    int u, r0;
+    if (!dsv41_mxfp4::tk_tile(active_ids, member_cnt, active_count[0], hbm_e, blockIdx.x, u, r0)) return;
+    const int cnt = member_cnt[u];
+    const int slot = active_ids[u];
+    if (slot >= hbm_e) {
+        dsv41_mxfp4::host_gate_up_tile<true>(
+            X, x_stride, top_k, host_w1_codes, host_w1_scales, host_w3_codes, host_w3_scales, D, I, limit,
+            slot - hbm_e, cnt, member_off[u], members, xd, reinterpret_cast<uint4(*)[8][32]>(smem),
+            reinterpret_cast<uint8_t(*)[8 * 160]>(smem + 4 * 8 * 32 * sizeof(uint4)));
+    } else {
+        if ((int)blockIdx.y >= (I >> 6)) return;
+        dsv41_mxfp4::tk_cta<true, dsv41_mxfp4::TK_GU_ST>(
+            X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, limit, slot, r0,
+            min(cnt, r0 + dsv41_mxfp4::TK_T), member_off[u], members, xd, nullptr, blockIdx.y * 64,
+            *reinterpret_cast<dsv41_mxfp4::TkSmem<true, dsv41_mxfp4::TK_GU_ST>*>(smem));
+    }
+    dsv41_mxfp4::pdl_launch();
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_dsv41_mxfp4_dn_tk_split(const __nv_bfloat16* __restrict__ xd,
+                           const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
+                           const uint8_t* __restrict__ host_w2_codes, const uint8_t* __restrict__ host_w2_scales,
+                           int hbm_e, int I, int D,
+                           const int* __restrict__ active_ids, const int* __restrict__ active_count,
+                           const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+                           const int* __restrict__ members, float* __restrict__ y) {
+    constexpr size_t TK_B = sizeof(dsv41_mxfp4::TkSmem<false, dsv41_mxfp4::TK_DN_ST>);
+    constexpr size_t HO_B = 4 * 576 * sizeof(uint4) + 4 * 8 * 72;
+    __shared__ __align__(16) uint8_t smem[TK_B > HO_B ? TK_B : HO_B];
+    dsv41_mxfp4::pdl_wait();
+    int u, r0;
+    if (!dsv41_mxfp4::tk_tile(active_ids, member_cnt, active_count[0], hbm_e, blockIdx.x, u, r0)) return;
+    const int cnt = member_cnt[u];
+    const int slot = active_ids[u];
+    if (slot >= hbm_e) {
+        dsv41_mxfp4::host_down_tile<true>(xd, host_w2_codes, host_w2_scales, I, D, slot - hbm_e, cnt, member_off[u],
+                                          members, y, reinterpret_cast<uint4(*)[576]>(smem),
+                                          reinterpret_cast<uint8_t(*)[8 * 72]>(smem + 4 * 576 * sizeof(uint4)));
+    } else {
+        if ((int)blockIdx.y >= (D >> 6)) return;
+        dsv41_mxfp4::tk_cta<false, dsv41_mxfp4::TK_DN_ST>(
+            xd, 0, 1, w2_codes, w2_scales, w2_codes, w2_scales, I, D, 0.f, slot, r0, min(cnt, r0 + dsv41_mxfp4::TK_T),
+            member_off[u], members, nullptr, y, blockIdx.y * 64,
+            *reinterpret_cast<dsv41_mxfp4::TkSmem<false, dsv41_mxfp4::TK_DN_ST>*>(smem));
+    }
+    dsv41_mxfp4::pdl_launch();
+}
+
+// --------------------------------------------------------------------------------------------------------------------
 // TF_DS_MXFP4_TC: Blackwell tcgen05 block-scaled tensor-core decode MoE (sm_100a / sm_103a only).
 // sm_103a has no warp-level block-scaled or FP4 mma.sync (ptxas rejects them; FP8 mma.sync lowers to F2FP + HMMA.F16),
 // so this path issues `tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X` (UTCQMMA): A = 128 weight
