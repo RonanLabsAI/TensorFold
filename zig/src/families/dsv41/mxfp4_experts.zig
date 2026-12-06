@@ -49,12 +49,21 @@ pub const Kernels = struct {
     dn_sc1_split: cuda.Function,
     dn_sc2_split: cuda.Function,
     count: cuda.Function,
+    // TF_DS_HOT_SWAP variants of the split grouping and the combine (weights.HotSwap)
+    group_decode_split_hot: cuda.Function,
+    group_prefix_split_hot: cuda.Function,
+    combine_hot: cuda.Function,
+    // TF_DS_MXFP4_TC=1: tcgen05 block-scaled MXFP4 x E4M3 decode kernels by rows (<= 8, 16, 32, 64, 128)
+    tc_quant: cuda.Function,
+    tc_gu: [5]cuda.Function,
+    tc_dn: [5]cuda.Function,
     sc: bool,
+    tc: bool,
 
     pub fn load(d: *const cuda.Driver, fatbin: []const u8) !Kernels {
         var mod = try cuda.Module.load(d, fatbin);
         errdefer mod.unload();
-        return .{
+        var k: Kernels = .{
             .module = mod,
             .group_decode = try mod.function("tf_dsv41_mxfp4_group_decode"),
             .group_decode_split = try mod.function("tf_dsv41_mxfp4_group_decode_split"),
@@ -92,8 +101,33 @@ pub const Kernels = struct {
             .dn_sc1_split = try mod.function("tf_dsv41_mxfp4_dn_sc1_split"),
             .dn_sc2_split = try mod.function("tf_dsv41_mxfp4_dn_sc2_split"),
             .count = try mod.function("tf_dsv41_mxfp4_count"),
+            .group_decode_split_hot = try mod.function("tf_dsv41_mxfp4_group_decode_split_hot"),
+            .group_prefix_split_hot = try mod.function("tf_dsv41_mxfp4_group_prefix_split_hot"),
+            .combine_hot = try mod.function("tf_dsv41_mxfp4_combine_hot"),
+            .tc_quant = try mod.function("tf_dsv41_mxfp4_tc_quant"),
+            .tc_gu = .{ try mod.function("tf_dsv41_mxfp4_tc_gu8"), try mod.function("tf_dsv41_mxfp4_tc_gu16"), try mod.function("tf_dsv41_mxfp4_tc_gu32"), try mod.function("tf_dsv41_mxfp4_tc_gu64"), try mod.function("tf_dsv41_mxfp4_tc_gu128") },
+            .tc_dn = .{ try mod.function("tf_dsv41_mxfp4_tc_dn8"), try mod.function("tf_dsv41_mxfp4_tc_dn16"), try mod.function("tf_dsv41_mxfp4_tc_dn32"), try mod.function("tf_dsv41_mxfp4_tc_dn64"), try mod.function("tf_dsv41_mxfp4_tc_dn128") },
             .sc = scEnabled(),
+            .tc = false,
         };
+        k.enableTc(d);
+        return k;
+    }
+
+    /// TF_DS_MXFP4_TC=1 on a tcgen05 image (sm_100a / sm_103a): opts the TC kernels into their SMEM and turns them on.
+    pub fn enableTc(k: *Kernels, d: *const cuda.Driver) void {
+        if (!tcRequested()) return;
+        const g = k.module.global("tf_dsv41_mxfp4_tc_ok") catch return;
+        var ok: c_int = 0;
+        d.check(d.api.cuMemcpyDtoH_v2(@ptrCast(&ok), g.ptr, @sizeOf(c_int)), "cuMemcpyDtoH") catch return;
+        if (ok != 1) {
+            std.log.warn("dsv41: TF_DS_MXFP4_TC=1 needs an sm_100a / sm_103a kernel image: keeping the swap-AB kernels", .{});
+            return;
+        }
+        for (k.tc_gu) |f| f.allowDynamicShared(tcSmem(128)) catch return;
+        for (k.tc_dn) |f| f.allowDynamicShared(tcSmem(128)) catch return;
+        k.tc = true;
+        std.log.info("dsv41: MXFP4 routed decode on tcgen05 block-scaled tensor cores (E4M3 activations)", .{});
     }
 
     pub fn unload(k: *Kernels) void {
@@ -104,6 +138,24 @@ pub const Kernels = struct {
 
 /// Set while prompt() runs a prefill chunk through decode(): TF_DS_DUMP_EXPERT_COUNTS counts decode launches only.
 var in_prompt: bool = false;
+
+/// TF_DS_MXFP4_TC=1 asks for the tcgen05 decode kernels (default off: slower than swap-AB on GB300, and E4M3
+/// activations change the numerics).
+fn tcRequested() bool {
+    const v = std.c.getenv("TF_DS_MXFP4_TC") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
+
+/// dsv41_tc::smem_bytes(nmax): header, 3 A tiles with scale atoms, the token ring (8 / 6 / 4 deep) with atoms.
+fn tcSmem(nmax: u32) u32 {
+    const nbr: u32 = if (nmax <= 32) 8 else if (nmax <= 64) 6 else 4;
+    return 1024 + 3 * (16384 + 512) + nbr * (nmax * 128 + 512);
+}
+
+/// The TC kernels' tiling: K stages of 128, 64-column gate/up and 128-column down tiles, 256-element quant blocks.
+fn tcFits(k: *const Kernels, d: usize, i: usize) bool {
+    return k.tc and d % 256 == 0 and i % 128 == 0 and d % 128 == 0;
+}
 
 /// TF_DS_MXFP4_SC=0 turns the swap-AB decode kernels off (default on).
 fn scEnabled() bool {
@@ -162,6 +214,29 @@ pub const Scratch = struct {
         };
     }
 };
+
+/// TF_DS_HOT_SWAP: the combine's extra blocks that exchange a planned pair of experts.
+const hot_copy_blocks: usize = 64;
+
+/// The TC path's activation scratch carved from z_gu (unused by the decode kernels): E4M3 rows and UE8M0 scales of
+/// the decode input (xq, xs) and of the down input (xdq, xds); null when z_gu is too small.
+const TcScratch = struct { xq: u64, xs: u64, xdq: u64, xds: u64 };
+fn tcScratch(sc: Scratch, top_k: usize, d: usize, i: usize) ?TcScratch {
+    if (sc.z_gu == 0) return null;
+    const r_dec: usize = @min(sc.max_rows, 128);
+    const p_dec: usize = r_dec * top_k;
+    const al = struct {
+        fn f(v: usize) usize {
+            return std.mem.alignForward(usize, v, 256);
+        }
+    }.f;
+    const o_xs = al(r_dec * d);
+    const o_xdq = o_xs + al(r_dec * d / 32);
+    const o_xds = o_xdq + al(p_dec * i);
+    const end = o_xds + al(p_dec * i / 32);
+    if (end > 4 * 4 * 2 * p_dec * i) return null;
+    return .{ .xq = sc.z_gu, .xs = sc.z_gu + o_xs, .xdq = sc.z_gu + o_xdq, .xds = sc.z_gu + o_xds };
+}
 
 fn i32a(a: *cuda.Args, v: usize) void {
     a.add(@as(c_int, @intCast(v)));
@@ -241,8 +316,53 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         a.add(mx.expert_slot);
         i32a(&a, mx.hbm_e);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members }) |v| a.add(v);
-        try cuda.launch.launch(k.group_decode_split, .{ .grid = .{ .x = 1 }, .block = .{ .x = 512 }, .pdl = true }, s, &a);
+        if (mx.hot != 0) {
+            // TF_DS_HOT_SWAP: flip a finished exchange, keep the use EMA, plan (decode rounds only)
+            a.add(mx.hot);
+            a.add(mx.hot_stats);
+            for ([_]usize{ mx.hot_layer, mx.hot_period, if (in_prompt) 0 else mx.hot_mode }) |v| i32a(&a, v);
+        }
+        try cuda.launch.launch(if (mx.hot != 0) k.group_decode_split_hot else k.group_decode_split, .{ .grid = .{ .x = 1 }, .block = .{ .x = 512 }, .pdl = true }, s, &a);
+    } else {
+        // 1. Parallel single-CTA deterministic grouping (supports P <= 512)
+        a = .{};
+        a.add(pick);
+        for ([_]usize{ r, slots, top_k, e }) |v| i32a(&a, v);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members }) |v| a.add(v);
+        try cuda.launch.launch(k.group_decode, .{ .grid = .{ .x = 1 }, .block = .{ .x = 512 }, .pdl = true }, s, &a);
+    }
 
+    // TF_DS_MXFP4_TC: tcgen05 kernels (not with hot swaps: their HBM and Grace numerics differ). Scratch in z_gu.
+    const tc_lay = tcScratch(sc, top_k, d, i);
+    if (tcFits(k, d, i) and mx.hot == 0 and tc_lay != null) {
+        const t = tc_lay.?;
+        const split = mx.host_e > 0;
+        const hbm_e: usize = if (split) mx.hbm_e else e;
+        const idx: usize = if (r <= 8) 0 else if (r <= 16) 1 else if (r <= 32) 2 else if (r <= 64) 3 else 4;
+        const nmax = [5]u32{ 16, 16, 32, 64, 128 };
+        a = .{};
+        a.add(x);
+        for ([_]usize{ x_stride, d }) |v| i32a(&a, v);
+        for ([_]u64{ t.xq, t.xs }) |v| a.add(v);
+        try cuda.launch.launch(k.tc_quant, .{ .grid = .{ .x = @intCast(r), .y = @intCast(d / 256) }, .block = .{ .x = 256 }, .pdl = true }, s, &a);
+        a = .{};
+        a.add(x);
+        i32a(&a, x_stride);
+        for ([_]u64{ t.xq, t.xs }) |v| a.add(v);
+        i32a(&a, top_k);
+        for ([_]u64{ mx.w1_codes, mx.w1_scales, mx.w3_codes, mx.w3_scales, mx.host_w1_codes, mx.host_w1_scales, mx.host_w3_codes, mx.host_w3_scales }) |v| a.add(v);
+        for ([_]usize{ hbm_e, d, i }) |v| i32a(&a, v);
+        a.add(limit);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.xd, t.xdq, t.xds }) |v| a.add(v);
+        i32a(&a, @intFromBool(split));
+        try cuda.launch.launch(k.tc_gu[idx], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(if (split) i / 32 else i / 64) }, .block = .{ .x = 160 }, .shared = tcSmem(nmax[idx]), .pdl = true }, s, &a);
+        a = .{};
+        for ([_]u64{ sc.xd, t.xdq, t.xds, mx.w2_codes, mx.w2_scales, mx.host_w2_codes, mx.host_w2_scales }) |v| a.add(v);
+        for ([_]usize{ hbm_e, i, d }) |v| i32a(&a, v);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
+        i32a(&a, @intFromBool(split));
+        try cuda.launch.launch(k.tc_dn[idx], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(if (split) d / 32 else d / 128) }, .block = .{ .x = 160 }, .shared = tcSmem(nmax[idx]), .pdl = true }, s, &a);
+    } else if (mx.host_e > 0) {
         // 2. Unified split HBM3e + Grace NVLink-C2C 512B-coalesced SMEM gate+up+SwiGLU
         a = .{};
         a.add(x);
@@ -265,13 +385,6 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         const dn_fn = if (use_sc) (if (r <= 8) k.dn_sc1_split else k.dn_sc2_split) else if (r <= 8) k.dn_m8_split else k.dn_m16_split;
         try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
     } else {
-        // 1. Parallel single-CTA deterministic grouping (supports P <= 512)
-        a = .{};
-        a.add(pick);
-        for ([_]usize{ r, slots, top_k, e }) |v| i32a(&a, v);
-        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members }) |v| a.add(v);
-        try cuda.launch.launch(k.group_decode, .{ .grid = .{ .x = 1 }, .block = .{ .x = 512 }, .pdl = true }, s, &a);
-
         // 2. Routed MXFP4 gate+up+SwiGLU: BN=32 FP32 MMA (72-reg gu_m8 for R<=8, single-pass gu_m16 for R>8 Zipfian hot experts)
         a = .{};
         a.add(x);
@@ -331,12 +444,18 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         try s.wait(par_join.?);
     }
 
-    // 5. Deterministic slot-order weighted combine
+    // 5. Deterministic slot-order weighted combine (TF_DS_HOT_SWAP: plus the blocks of a planned exchange)
     a = .{};
     for ([_]u64{ sc.y_routed, sc.y_sh, wts, out }) |v| a.add(v);
     for ([_]usize{ r, d, slots, top_k }) |v| i32a(&a, v);
     const cblocks = @min((r * (d / 4) + 255) / 256, 65535);
-    try cuda.launch.launch(k.combine, .{ .grid = .{ .x = @intCast(cblocks) }, .block = .{ .x = 256 }, .pdl = true }, s, &a);
+    if (mx.hot != 0) {
+        i32a(&a, cblocks);
+        a.add(mx.hot);
+        for ([_]usize{ mx.hbm_e, i }) |v| i32a(&a, v);
+        for ([_]u64{ mx.w1_codes, mx.w1_scales, mx.w3_codes, mx.w3_scales, mx.w2_codes, mx.w2_scales, mx.host_w1_codes, mx.host_w1_scales, mx.host_w3_codes, mx.host_w3_scales, mx.host_w2_codes, mx.host_w2_scales }) |v| a.add(v);
+        try cuda.launch.launch(k.combine_hot, .{ .grid = .{ .x = @intCast(cblocks + hot_copy_blocks) }, .block = .{ .x = 256 }, .pdl = true }, s, &a);
+    } else try cuda.launch.launch(k.combine, .{ .grid = .{ .x = @intCast(cblocks) }, .block = .{ .x = 256 }, .pdl = true }, s, &a);
 
     // 6. TF_DS_DUMP_EXPERT_COUNTS: this launch's routed experts into the layer's Grace-mapped counters
     if (mx.count_buf != 0 and !in_prompt and e <= 512) {
@@ -377,7 +496,8 @@ pub fn prompt(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: *const c
         a.add(mx.expert_slot);
         i32a(&a, mx.hbm_e);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.expert_off }) |v| a.add(v);
-        try cuda.launch.launch(k.group_prefix_split, .{ .grid = .{ .x = 1 }, .block = .{ .x = 32 } }, s, &a);
+        if (mx.hot != 0) a.add(mx.hot); // TF_DS_HOT_SWAP: flip a finished exchange first
+        try cuda.launch.launch(if (mx.hot != 0) k.group_prefix_split_hot else k.group_prefix_split, .{ .grid = .{ .x = 1 }, .block = .{ .x = 32 } }, s, &a);
 
         a = .{};
         a.add(pick);

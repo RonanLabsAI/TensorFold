@@ -103,6 +103,71 @@ pub fn hostExpertPolicy() HostExpertPolicy {
     return .profile;
 }
 
+/// TF_DS_HOT_SWAP: 1 moves hot Grace experts into HBM3e (and cold ones out) between decode rounds, `count` only
+/// counts each layer's Grace share of the experts used; unset or 0: off. TF_DS_HOT_SWAP_PERIOD: decode rounds between
+/// a layer's swap plans (default 64; layers are staggered).
+pub const HotSwap = struct {
+    mode: u32 = 0, // 0 off, 1 swap, 2 count
+    period: u32 = 64,
+
+    pub fn fromEnv() HotSwap {
+        var h: HotSwap = .{};
+        if (std.c.getenv("TF_DS_HOT_SWAP")) |v| {
+            const t = std.mem.span(v);
+            h.mode = if (std.mem.eql(u8, t, "1")) 1 else if (std.mem.eql(u8, t, "count")) 2 else 0;
+        }
+        if (std.c.getenv("TF_DS_HOT_SWAP_PERIOD")) |v| h.period = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 64;
+        if (h.period == 0) h.period = 64;
+        return h;
+    }
+};
+
+/// TF_DS_HOT_SWAP_STATS=<path>: every 2 s, each hot-swap layer's rounds, experts used, of them in Grace and swaps
+/// (and the totals' Grace share) as text, read from the Grace-mapped counters the grouping kernel mirrors.
+pub const HotStats = struct {
+    path: [:0]u8,
+    stats: [*]volatile u64, // [layers][4]
+    layers: usize,
+
+    fn run(hs: *const HotStats) void {
+        const gpa = std.heap.page_allocator;
+        const buf = gpa.alloc(u8, hs.layers * 96 + 256) catch return;
+        defer gpa.free(buf);
+        var tmp_buf: [1100]u8 = undefined;
+        const tmp = std.fmt.bufPrintSentinel(&tmp_buf, "{s}.part", .{hs.path}, 0) catch return;
+        while (true) {
+            const ts: std.c.timespec = .{ .sec = 2, .nsec = 0 };
+            _ = std.c.nanosleep(&ts, null);
+            const text = hs.format(buf) catch continue;
+            const fd = std.c.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            if (fd < 0) continue;
+            var done: usize = 0;
+            while (done < text.len) {
+                const n = std.c.write(fd, text.ptr + done, text.len - done);
+                if (n <= 0) break;
+                done += @intCast(n);
+            }
+            _ = std.c.close(fd);
+            if (done == text.len) _ = std.c.rename(tmp, hs.path);
+        }
+    }
+
+    fn format(hs: *const HotStats, buf: []u8) ![]u8 {
+        var at: usize = 0;
+        var tot = [4]u64{ 0, 0, 0, 0 };
+        for (0..hs.layers) |li| for (0..4) |k| {
+            tot[k] += hs.stats[li * 4 + k];
+        };
+        const share: f64 = if (tot[1] > 0) 100.0 * @as(f64, @floatFromInt(tot[2])) / @as(f64, @floatFromInt(tot[1])) else 0;
+        at += (try std.fmt.bufPrint(buf[at..], "# dsv41 hot swap: layer rounds used grace swaps; total grace share {d:.2}% swaps {d}\n", .{ share, tot[3] })).len;
+        for (0..hs.layers) |li| {
+            const v = hs.stats[li * 4 ..][0..4];
+            at += (try std.fmt.bufPrint(buf[at..], "{d} {d} {d} {d} {d}\n", .{ li, v[0], v[1], v[2], v[3] })).len;
+        }
+        return buf[0..at];
+    }
+};
+
 /// Measured routed-expert activations by layer (TF_DS_HOST_EXPERT_PROFILE, written by TF_DS_DUMP_EXPERT_COUNTS):
 /// `u <layer> <count> * experts` lines (decode launches that used the expert; `t` lines, its tokens, stand in when a
 /// layer has no `u` line). Other lines are ignored.
@@ -225,6 +290,52 @@ pub const CountDump = struct {
     }
 };
 
+/// TF_DS_HOT_SWAP: per-layer state (HBM, zeroed) and Grace-mapped stats for every target layer with experts in both
+/// HBM3e and Grace whose expert sizes the in-place exchange handles (whole 16-byte blocks, down K = width).
+fn attachHotSwap(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *Weights, layers: usize, experts: usize, hs: HotSwap) !void {
+    if (experts > 512) return;
+    const per = std.mem.alignForward(usize, 4 * (32 + experts), 256);
+    var n: usize = 0;
+    for (w.layers[0..layers]) |*lay| {
+        const ex = &lay.experts;
+        const mx = ex.mxfp4 orelse continue;
+        const one = @as(usize, ex.width) * ex.dims / 32;
+        if (mx.host_e > 0 and mx.hbm_e > 0 and ex.down_k == ex.width and ex.down_n == ex.dims and one % 16 == 0) n += 1;
+    }
+    if (n == 0) return;
+    var sb = try cuda.DeviceBuffer.alloc(d, layers * per);
+    errdefer sb.free();
+    try sb.fill8(0, null);
+    var hb = try cuda.DeviceBuffer.allocHostMapped(d, layers * 4 * @sizeOf(u64));
+    errdefer hb.free();
+    const host_stats: [*]volatile u64 = @ptrCast(@alignCast(hb.host_ptr.?));
+    for (0..layers * 4) |k| host_stats[k] = 0;
+    try w.buffers.append(gpa, sb);
+    try w.buffers.append(gpa, hb);
+    for (w.layers[0..layers], 0..) |*lay, li| {
+        const ex = &lay.experts;
+        if (ex.mxfp4) |*mx| {
+            const one = @as(usize, ex.width) * ex.dims / 32;
+            if (!(mx.host_e > 0 and mx.hbm_e > 0 and ex.down_k == ex.width and ex.down_n == ex.dims and one % 16 == 0)) continue;
+            mx.hot = sb.ptr + li * per;
+            mx.hot_stats = hb.ptr + li * 4 * @sizeOf(u64);
+            mx.hot_layer = @intCast(li);
+            mx.hot_mode = hs.mode;
+            mx.hot_period = hs.period;
+        }
+    }
+    if (std.c.getenv("TF_DS_HOT_SWAP_STATS")) |v| {
+        const path = std.mem.span(v);
+        if (path.len > 0) {
+            const st = try std.heap.page_allocator.create(HotStats);
+            st.* = .{ .path = try std.heap.page_allocator.dupeSentinel(u8, path, 0), .stats = host_stats, .layers = layers };
+            const th = try std.Thread.spawn(.{}, HotStats.run, .{st});
+            th.detach();
+        }
+    }
+    std.log.info("dsv41: hot expert {s} on {d} layers (a plan every {d} rounds a layer)", .{ if (hs.mode == 1) "swaps" else "counts", n, hs.period });
+}
+
 /// Maps logical expert id `e in [0, n)` to physical slot: `slot < hbm_e` -> HBM3e[slot], `slot >= hbm_e` -> Host[slot - hbm_e].
 /// `.profile` orders by `hits` (most -> HBM [0..hbm_e), fewest -> Host), ties by bias_hi order; without `hits` of
 /// length n it is bias_hi.
@@ -296,6 +407,11 @@ pub const Mxfp4Experts = struct {
     hbm_e: u32 = 0,
     host_e: u32 = 0,
     count_buf: u64 = 0, // TF_DS_DUMP_EXPERT_COUNTS: u32 [e_routed][2] (launches, tokens) Grace-mapped counters, else 0
+    hot: u64 = 0, // TF_DS_HOT_SWAP: u32 [32 + e_routed] state in HBM (dsv41_hot in the kernels), else 0
+    hot_stats: u64 = 0, // its u64 [4] Grace-mapped mirror: rounds, experts used, of them in Grace, swaps
+    hot_layer: u32 = 0, // staggers the layers' swap plans
+    hot_mode: u32 = 0, // 1 swaps, 2 counts only
+    hot_period: u32 = 0, // decode rounds between a layer's swap plans
     sh_w1: Linear, // FP8 [I, D]
     sh_w3: Linear, // FP8 [I, D]
     sh_w2: Linear, // FP8 [D, I]
@@ -1193,6 +1309,8 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
         th.detach();
         std.log.info("dsv41: counting routed expert activations into {s} (every 2 s)", .{dump_path});
     }
+    const hs = HotSwap.fromEnv();
+    if (hs.mode != 0 and c.quant == .fp8_mxfp4) try attachHotSwap(gpa, d, &w, c.layers, c.experts, hs);
     if (dspark and c.dspark_block > 0) {
         const blocks = try gpa.alloc(Layer, c.draft_layers);
         errdefer gpa.free(blocks);

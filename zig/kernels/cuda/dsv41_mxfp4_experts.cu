@@ -288,11 +288,29 @@ tf_dsv41_mxfp4_group_decode(const int* __restrict__ pick, int R, int slots, int 
 // Grace NVLink-C2C host experts FIRST (u = 0..n_host-1) and HBM3e experts AFTER (u = n_host..total-1),
 // storing remapped slot = expert_slot[e] in active_ids[u]. Launching Host CTAs first in the unified
 // split kernel enables 100% HBM3e + NVLink-C2C hardware overlap on GB300 while keeping 100% bit-exactness.
-extern "C" __global__ void __launch_bounds__(512)
-tf_dsv41_mxfp4_group_decode_split(const int* __restrict__ pick, int R, int slots, int top_k, int E_routed,
-                                  const uint16_t* __restrict__ expert_slot, int hbm_e,
+namespace dsv41_hot {
+// TF_DS_HOT_SWAP state of one layer (u32, HBM): [0] decode rounds, [1] plan (1: the last decode's combine exchanged
+// experts g [2] (slot [4], Grace) and h [3] (slot [5], HBM); the next grouping flips their slots), [24..32) u64
+// rounds, experts used, of them in Grace, swaps, [32..32+E) the per-expert use EMA (+1024 a round used, -1/64).
+constexpr int kEma = 32;
+// A pending exchange is complete once its combine finished: flip the two experts' slots before anything groups.
+__device__ __forceinline__ void flip(uint32_t* hot, uint16_t* expert_slot) {
+    if (hot[1] != 0u) {
+        expert_slot[hot[2]] = (uint16_t)hot[5];
+        expert_slot[hot[3]] = (uint16_t)hot[4];
+        hot[1] = 0u;
+        reinterpret_cast<unsigned long long*>(hot + 24)[3] += 1ull;
+    }
+}
+}  // namespace dsv41_hot
+
+// mode (HOT only): 0 flips a pending exchange only (prompt chunks), 1 also updates the EMA and plans, 2 counts only.
+template <bool HOT>
+__device__ __forceinline__ void group_decode_split_body(const int* __restrict__ pick, int R, int slots, int top_k, int E_routed,
+                                  uint16_t* expert_slot, int hbm_e,
                                   int* __restrict__ active_ids, int* __restrict__ active_count,
-                                  int* __restrict__ member_off, int* __restrict__ member_cnt, int* __restrict__ members) {
+                                  int* __restrict__ member_off, int* __restrict__ member_cnt, int* __restrict__ members,
+                                  uint32_t* hot, unsigned long long* stats, int layer, int period, int mode) {
     __shared__ int cnt[512];
     __shared__ int off[512];
     __shared__ int w_sum_c[16];
@@ -305,6 +323,9 @@ tf_dsv41_mxfp4_group_decode_split(const int* __restrict__ pick, int R, int slots
     cnt[tid] = 0;
     __syncthreads();
     dsv41_mxfp4::pdl_wait();
+    if constexpr (HOT) {
+        if (tid == 0) dsv41_hot::flip(hot, expert_slot);
+    }
 
     const int P = R * top_k;
     for (int p = tid; p < P; p += 512) {
@@ -375,7 +396,76 @@ tf_dsv41_mxfp4_group_decode_split(const int* __restrict__ pick, int R, int slots
             members[off[e] + rank] = p;
         }
     }
+    if constexpr (HOT) {
+        if (mode != 0) {
+            // use EMA, counters, and (mode 1, every `period` rounds, staggered by layer) one exchange for this round's
+            // combine: the hottest Grace expert g for the coldest HBM expert h when ema[g] >= 2 ema[h] + 2048
+            __shared__ unsigned long long k_hi[16], k_lo[16];
+            const uint32_t t = hot[0];
+            uint32_t* ema = hot + dsv41_hot::kEma;
+            unsigned long long hi = 0ull, lo = ~0ull;
+            if (tid < E_routed) {
+                const uint32_t v = ema[tid] - (ema[tid] >> 6) + (c > 0 ? 1024u : 0u);
+                ema[tid] = v;
+                if (slot >= hbm_e) hi = ((unsigned long long)v << 32) | (unsigned long long)(0xFFFF - tid);
+                else lo = ((unsigned long long)v << 32) | (unsigned long long)tid;
+            }
+            const int n_used = __syncthreads_count(c > 0);
+            const int n_grace = __syncthreads_count(c > 0 && slot >= hbm_e);
+            const bool plan = mode == 1 && period > 0 && ((t + (uint32_t)layer) % (uint32_t)period) == 0u;
+            if (plan) {
+                for (int o = 16; o > 0; o >>= 1) {
+                    hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o));
+                    lo = min(lo, __shfl_xor_sync(0xffffffffu, lo, o));
+                }
+                if (lane == 0) { k_hi[warp] = hi; k_lo[warp] = lo; }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                unsigned long long* acc = reinterpret_cast<unsigned long long*>(hot + 24);
+                acc[0] += 1ull;
+                acc[1] += (unsigned long long)n_used;
+                acc[2] += (unsigned long long)n_grace;
+                hot[0] = t + 1u;
+                if (plan) {
+                    unsigned long long bh = 0ull, bl = ~0ull;
+                    for (int w = 0; w < 16; ++w) { bh = max(bh, k_hi[w]); bl = min(bl, k_lo[w]); }
+                    if (bh != 0ull && bl != ~0ull) {
+                        const uint32_t vg = (uint32_t)(bh >> 32), vh = (uint32_t)(bl >> 32);
+                        const int g = 0xFFFF - (int)(bh & 0xFFFFu), h = (int)(bl & 0xFFFFu);
+                        if (vg >= 2u * vh + 2048u) {
+                            hot[2] = (uint32_t)g; hot[3] = (uint32_t)h;
+                            hot[4] = expert_slot[g]; hot[5] = expert_slot[h];
+                            hot[1] = 1u;
+                        }
+                    }
+                }
+                if (stats) for (int k = 0; k < 4; ++k) stats[k] = acc[k];  // posted writes to the Grace-mapped mirror
+            }
+        }
+    }
     dsv41_mxfp4::pdl_launch();
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+tf_dsv41_mxfp4_group_decode_split(const int* __restrict__ pick, int R, int slots, int top_k, int E_routed,
+                                  const uint16_t* __restrict__ expert_slot, int hbm_e,
+                                  int* __restrict__ active_ids, int* __restrict__ active_count,
+                                  int* __restrict__ member_off, int* __restrict__ member_cnt, int* __restrict__ members) {
+    group_decode_split_body<false>(pick, R, slots, top_k, E_routed, const_cast<uint16_t*>(expert_slot), hbm_e, active_ids,
+                                   active_count, member_off, member_cnt, members, nullptr, nullptr, 0, 0, 0);
+}
+
+// TF_DS_HOT_SWAP: group_decode_split that first flips a completed exchange, then keeps the layer's use EMA and plans
+// the next exchange (see dsv41_hot). Same grouping, same Grid / Block.
+extern "C" __global__ void __launch_bounds__(512)
+tf_dsv41_mxfp4_group_decode_split_hot(const int* __restrict__ pick, int R, int slots, int top_k, int E_routed,
+                                      uint16_t* expert_slot, int hbm_e,
+                                      int* __restrict__ active_ids, int* __restrict__ active_count,
+                                      int* __restrict__ member_off, int* __restrict__ member_cnt, int* __restrict__ members,
+                                      uint32_t* hot, unsigned long long* stats, int layer, int period, int mode) {
+    group_decode_split_body<true>(pick, R, slots, top_k, E_routed, expert_slot, hbm_e, active_ids, active_count,
+                                  member_off, member_cnt, members, hot, stats, layer, period, mode);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
@@ -419,13 +509,11 @@ tf_dsv41_mxfp4_group_prefix(const int* __restrict__ counts, int E_routed, int* _
     active_count[0] = u;
 }
 
-extern "C" __global__ void __launch_bounds__(32)
-tf_dsv41_mxfp4_group_prefix_split(const int* __restrict__ counts, int E_routed,
-                                  const uint16_t* __restrict__ expert_slot, int hbm_e,
-                                  int* __restrict__ active_ids, int* __restrict__ active_count,
-                                  int* __restrict__ member_off, int* __restrict__ member_cnt,
-                                  int* __restrict__ expert_off) {
-    if (threadIdx.x != 0) return;
+__device__ __forceinline__ void group_prefix_split_one(const int* __restrict__ counts, int E_routed,
+                                                       const uint16_t* __restrict__ expert_slot, int hbm_e,
+                                                       int* __restrict__ active_ids, int* __restrict__ active_count,
+                                                       int* __restrict__ member_off, int* __restrict__ member_cnt,
+                                                       int* __restrict__ expert_off) {
     int cur = 0;
     int u_host = 0;
     for (int e = 0; e < E_routed; ++e) {
@@ -450,6 +538,29 @@ tf_dsv41_mxfp4_group_prefix_split(const int* __restrict__ counts, int E_routed,
         }
     }
     active_count[0] = id;
+}
+
+extern "C" __global__ void __launch_bounds__(32)
+tf_dsv41_mxfp4_group_prefix_split(const int* __restrict__ counts, int E_routed,
+                                  const uint16_t* __restrict__ expert_slot, int hbm_e,
+                                  int* __restrict__ active_ids, int* __restrict__ active_count,
+                                  int* __restrict__ member_off, int* __restrict__ member_cnt,
+                                  int* __restrict__ expert_off) {
+    if (threadIdx.x != 0) return;
+    group_prefix_split_one(counts, E_routed, expert_slot, hbm_e, active_ids, active_count, member_off, member_cnt,
+                           expert_off);
+}
+
+// TF_DS_HOT_SWAP: group_prefix_split after flipping a completed exchange (a prompt chunk between decode rounds).
+extern "C" __global__ void __launch_bounds__(32)
+tf_dsv41_mxfp4_group_prefix_split_hot(const int* __restrict__ counts, int E_routed, uint16_t* expert_slot, int hbm_e,
+                                      int* __restrict__ active_ids, int* __restrict__ active_count,
+                                      int* __restrict__ member_off, int* __restrict__ member_cnt,
+                                      int* __restrict__ expert_off, uint32_t* hot) {
+    if (threadIdx.x != 0) return;
+    dsv41_hot::flip(hot, expert_slot);
+    group_prefix_split_one(counts, E_routed, expert_slot, hbm_e, active_ids, active_count, member_off, member_cnt,
+                           expert_off);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
@@ -2059,6 +2170,69 @@ tf_dsv41_mxfp4_combine(const float* __restrict__ y_routed, const float* __restri
     dsv41_mxfp4::pdl_launch();
 }
 
+// TF_DS_HOT_SWAP: the combine (blocks [0, cblocks)) plus `gridDim.x - cblocks` copy blocks that, when this round's
+// grouping planned an exchange (hot[1]), swap the two experts' codes and scales in place between HBM slot hot[5] and
+// Grace slot hot[4]. Every routed kernel of this layer and round has finished by now (stream order), and the next
+// grouping flips their slots, so no kernel ever reads a half-moved expert. Block: 256.
+extern "C" __global__ void __launch_bounds__(256)
+tf_dsv41_mxfp4_combine_hot(const float* __restrict__ y_routed, const float* __restrict__ y_shared,
+                           const float* __restrict__ wts, float* __restrict__ out, int R, int D, int slots, int top_k,
+                           int cblocks, const uint32_t* __restrict__ hot, int hbm_e, int I,
+                           uint8_t* w1c, uint8_t* w1s, uint8_t* w3c, uint8_t* w3s, uint8_t* w2c, uint8_t* w2s,
+                           uint8_t* hw1c, uint8_t* hw1s, uint8_t* hw3c, uint8_t* hw3s, uint8_t* hw2c, uint8_t* hw2s) {
+    if ((int)blockIdx.x < cblocks) {
+        const int D4 = D >> 2;
+        const size_t total = (size_t)R * D4;
+        dsv41_mxfp4::pdl_wait();
+        for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t)cblocks * blockDim.x) {
+            const int r = (int)(idx / D4);
+            const int c4 = (int)(idx - (size_t)r * D4);
+            float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+            const float* wr = wts + (size_t)r * slots;
+            const float4* yr_base = reinterpret_cast<const float4*>(y_routed + ((size_t)r * top_k) * D) + c4;
+            for (int s = 0; s < top_k; ++s) {
+                const float w = wr[s];
+                const float4 v = yr_base[(size_t)s * D4];
+                acc.x += w * v.x;
+                acc.y += w * v.y;
+                acc.z += w * v.z;
+                acc.w += w * v.w;
+            }
+            const float wsh = wr[top_k];
+            const float4 vsh = reinterpret_cast<const float4*>(y_shared)[(size_t)r * D4 + c4];
+            acc.x += wsh * vsh.x;
+            acc.y += wsh * vsh.y;
+            acc.z += wsh * vsh.z;
+            acc.w += wsh * vsh.w;
+            reinterpret_cast<float4*>(out)[idx] = acc;
+        }
+    } else {
+        dsv41_mxfp4::pdl_wait();
+        if (hot[1] != 0u) {
+            const size_t sg = (size_t)hot[4] - (size_t)hbm_e, sh = hot[5];
+            const size_t n1c = (size_t)I * D / 32, n1s = (size_t)I * D / 512, n2c = n1c, n2s = n1s;  // uint4s an expert
+            uint4* hb[6] = {reinterpret_cast<uint4*>(w1c) + sh * n1c, reinterpret_cast<uint4*>(w1s) + sh * n1s,
+                            reinterpret_cast<uint4*>(w3c) + sh * n1c, reinterpret_cast<uint4*>(w3s) + sh * n1s,
+                            reinterpret_cast<uint4*>(w2c) + sh * n2c, reinterpret_cast<uint4*>(w2s) + sh * n2s};
+            uint4* gb[6] = {reinterpret_cast<uint4*>(hw1c) + sg * n1c, reinterpret_cast<uint4*>(hw1s) + sg * n1s,
+                            reinterpret_cast<uint4*>(hw3c) + sg * n1c, reinterpret_cast<uint4*>(hw3s) + sg * n1s,
+                            reinterpret_cast<uint4*>(hw2c) + sg * n2c, reinterpret_cast<uint4*>(hw2s) + sg * n2s};
+            const size_t nn[6] = {n1c, n1s, n1c, n1s, n2c, n2s};
+            const size_t stride = (size_t)(gridDim.x - cblocks) * blockDim.x;
+#pragma unroll 1
+            for (int r = 0; r < 6; ++r) {
+                for (size_t i = (size_t)(blockIdx.x - cblocks) * blockDim.x + threadIdx.x; i < nn[r]; i += stride) {
+                    const uint4 a = __ldcg(hb[r] + i);
+                    const uint4 b = __ldcg(gb[r] + i);
+                    __stcg(hb[r] + i, b);
+                    __stcg(gb[r] + i, a);
+                }
+            }
+        }
+    }
+    dsv41_mxfp4::pdl_launch();
+}
+
 extern "C" __global__ void __launch_bounds__(256)
 tf_dsv41_swiglu_bf16(const __nv_bfloat16* __restrict__ g, const __nv_bfloat16* __restrict__ u,
                      __nv_bfloat16* __restrict__ out, size_t count, float limit) {
@@ -2541,6 +2715,456 @@ DEF_GU_SC_SPLIT(tf_dsv41_mxfp4_gu_sc1_split, 1, false)
 DEF_GU_SC_SPLIT(tf_dsv41_mxfp4_gu_sc2_split, 2, true)
 DEF_DN_SC_SPLIT(tf_dsv41_mxfp4_dn_sc1_split, 1, false)
 DEF_DN_SC_SPLIT(tf_dsv41_mxfp4_dn_sc2_split, 2, true)
+
+// --------------------------------------------------------------------------------------------------------------------
+// TF_DS_MXFP4_TC: Blackwell tcgen05 block-scaled tensor-core decode MoE (sm_100a / sm_103a only).
+// sm_103a has no warp-level block-scaled or FP4 mma.sync (ptxas rejects them; FP8 mma.sync lowers to F2FP + HMMA.F16),
+// so this path issues `tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X` (UTCQMMA): A = 128 weight
+// rows of E2M1 (gate rows 0-63 + up rows 64-127 for gate/up, 128 w2 rows for down), B = the expert's tokens as E4M3,
+// UE8M0 block-32 scales for both, FP32 accumulators in tensor memory. The MXFP4 codes are copied unchanged into the
+// 16U4_ALIGN16B SMEM form tcgen05 reads (8 code bytes in each 16-byte slot), so the weights see no software
+// dequantization. Activations are quantized once per token and 32-element block (E4M3 + UE8M0; the down input by the
+// gate/up epilogue). Each token's outputs depend only on its own row (per-row quantization, fixed K order, no
+// atomics): row-invariant and deterministic, with numerics that differ from the BF16-activation V10 kernels by design.
+// Opt-in (TF_DS_MXFP4_TC=1): on GB300 it measures 1.6-2x slower than the V10 swap-AB kernels (latency-bound CTAs).
+// --------------------------------------------------------------------------------------------------------------------
+#if (defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))
+#define DSV41_TC 1
+#else
+#define DSV41_TC 0
+#endif
+__device__ int tf_dsv41_mxfp4_tc_ok = DSV41_TC;  // 1 in a tcgen05-capable device image (read by the host at load)
+
+namespace dsv41_tc {
+
+constexpr int A_BYTES = 16384;  // 128 rows x 128 K as 16 x (8B codes + 8B pad) per row
+constexpr int SF_BYTES = 512;   // one 128 x 4 UE8M0 scale atom
+
+constexpr int NA = 3;            // A tile ring depth (filled from registers just before use)
+constexpr int PF = 6;            // register prefetch depth of the weight codes and scales (stages)
+__host__ __device__ constexpr int b_bytes(int nmax) { return nmax * 128; }
+__host__ __device__ constexpr int nbr(int nmax) { return nmax <= 32 ? 8 : nmax <= 64 ? 6 : 4; }  // token ring depth
+// Dynamic SMEM: 1024B header (barriers, TMEM base, token table), NA A tiles + scale atoms, nbr token tiles + atoms.
+__host__ __device__ constexpr int smem_bytes(int nmax) {
+    return 1024 + NA * (A_BYTES + SF_BYTES) + nbr(nmax) * (b_bytes(nmax) + SF_BYTES);
+}
+
+#if DSV41_TC
+__device__ __forceinline__ uint32_t sa(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+__device__ __forceinline__ uint64_t desc(uint32_t addr, uint32_t lbo, uint32_t sbo) {
+    return (uint64_t)((addr >> 4) & 0x3FFF) | ((uint64_t)((lbo >> 4) & 0x3FFF) << 16) |
+           ((uint64_t)((sbo >> 4) & 0x3FFF) << 32) | (1ull << 46);
+}
+__device__ __forceinline__ void cpa16(uint32_t s, const void* g) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(g) : "memory");
+}
+__device__ __forceinline__ void cpa4(uint32_t s, const void* g) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(s), "l"(g) : "memory");
+}
+__device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
+    uint32_t ok;
+    do {
+        asm volatile("{\n.reg .pred p;\nmbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}\n"
+                     : "=r"(ok) : "r"(bar), "r"(parity) : "memory");
+    } while (!ok);
+}
+__device__ __forceinline__ void ld16(uint32_t taddr, uint32_t (&r)[16]) {
+    asm volatile("tcgen05.ld.sync.aligned.32x32b.x16.b32 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]),
+                   "=r"(r[8]), "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15])
+                 : "r"(taddr));
+    asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+}
+#endif
+
+// UE8M0 exponent s with |v| * 2^-s <= 448 for the block max `amax` (0 -> byte 0).
+__device__ __forceinline__ int e4m3_block_exp(float amax) {
+    const uint32_t b = __float_as_uint(amax);
+    const int eb = (int)((b >> 23) & 0xFFu);
+    if (eb == 0) return -127;
+    int s = eb - 127 - 8;
+    if (amax > __uint_as_float((uint32_t)(s + 127 + 8) << 23) * 1.75f) s += 1;
+    return max(-127, min(127, s));
+}
+__device__ __forceinline__ uint32_t e4m3_q(float v, int s) {
+    const float x = v * __uint_as_float((uint32_t)max(1, min(254, 127 - s)) << 23);
+    uint16_t r;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(r) : "f"(0.f), "f"(x));
+    return r & 0xFFu;
+}
+
+// One CTA (160 threads): 128 A rows (`arow[m]` codes / `srow[m]` scales, K/2 and K/32 bytes a row) against the
+// expert's `cnt` tokens (`brow[n]` E4M3 rows of K bytes, `bsrow[n]` scale rows of K/32 bytes). Leaves FP32 D[m][n]
+// in TMEM and returns the TMEM base (the caller reads D with warps 0-3, then frees TMEM with tc_free). Warps 0-3
+// produce: packed codes and scales register-staged PF stages ahead (8 LDG.64 + 1 LDG.32 a thread a stage) and
+// stored into an NA-deep ring of tcgen05 A tiles (8B codes in 16B slots; the pad bytes are ignored), tokens by
+// cp.async nbr - 2 stages ahead into their own ring. Warp 4 issues the MMAs (K = 128 a stage: 2 scale copies +
+// 4 MMAs) off full/empty mbarriers, so neither side waits on the other's latency.
+template <int NMAX>
+__device__ __forceinline__ uint32_t tc_mainloop(uint8_t* smem, int K, int cnt, int N,
+                                                const uint8_t* const* arow_tab, const uint8_t* const* srow_tab,
+                                                const uint8_t* const* brow_tab, const uint8_t* const* bsrow_tab) {
+#if DSV41_TC
+    const int tid = threadIdx.x, warp = tid >> 5;
+    constexpr int NBR = nbr(NMAX);
+    constexpr int DB = NBR - 2;                                // token prefetch distance (stages)
+    uint64_t* full = reinterpret_cast<uint64_t*>(smem);       // [NA] producers -> MMA (128 arrivals)
+    uint64_t* emptyA = full + NA;                              // [NA] MMA -> producers (tcgen05.commit)
+    uint64_t* emptyB = emptyA + NA;                            // [NBR]
+    uint64_t* done = emptyB + NBR;                             // [1]  all MMAs complete
+    uint32_t* tbase = reinterpret_cast<uint32_t*>(done + 1);
+    uint8_t* Abuf = smem + 1024;                               // [NA][A_BYTES]
+    uint8_t* SAbuf = Abuf + NA * A_BYTES;                      // [NA][SF_BYTES]
+    uint8_t* Bring = SAbuf + NA * SF_BYTES;                    // [NBR][b_bytes(NMAX)]
+    uint8_t* SBring = Bring + NBR * b_bytes(NMAX);             // [NBR][SF_BYTES]
+    const int NB = N >> 3;
+    const int KG4 = K >> 7;
+    const uint32_t ncols_need = (uint32_t)N + 8u * NA;
+    const uint32_t ncols = ncols_need <= 32 ? 32 : ncols_need <= 64 ? 64 : ncols_need <= 128 ? 128 : 256;
+    if (warp == 4) {
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;" :: "r"(sa(tbase)), "r"(ncols));
+        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+        if (tid == 128) {
+            for (int i = 0; i < NA; ++i) {
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 128;" :: "r"(sa(&full[i])));
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sa(&emptyA[i])));
+            }
+            for (int i = 0; i < NBR; ++i) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sa(&emptyB[i])));
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sa(done)));
+            asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        }
+    } else {
+        // padded token rows and scale slots stay zero (cp.async writes only the cnt real tokens)
+        for (int st = 0; st < NBR; ++st) {
+            uint8_t* B = Bring + st * b_bytes(NMAX);
+            for (int i = tid; i < (N - cnt) * 8; i += 128) {
+                const int n = cnt + (i >> 3), kc = i & 7;
+                *reinterpret_cast<uint4*>(B + ((kc * NB + (n >> 3)) * 8 + (n & 7)) * 16) = make_uint4(0u, 0u, 0u, 0u);
+            }
+            uint32_t* SB = reinterpret_cast<uint32_t*>(SBring + st * SF_BYTES);
+            for (int n = cnt + tid; n < 128; n += 128) SB[4 * (n & 31) + (n >> 5)] = 0u;
+        }
+    }
+    __syncthreads();  // barrier init, TMEM base, zero fill
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+    const uint32_t tb = *tbase;
+    const uint32_t sf0 = tb + (uint32_t)N;
+    if (warp < 4) {
+        const int kc_t = tid & 7;
+        const uint8_t* ap[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) ap[j] = arow_tab[(tid >> 3) + 16 * j] + 8 * kc_t;
+        const uint8_t* sp = srow_tab[tid];
+        uint2 ra[PF][8];
+        uint32_t rs[PF];
+        auto ldg_a = [&](int c, uint2 (&r)[8], uint32_t& sv) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0, %1}, [%2];" : "=r"(r[j].x), "=r"(r[j].y) : "l"(ap[j] + 64 * c));
+            asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(sv) : "l"(sp + 4 * c));
+        };
+        auto cp_b = [&](int c) {  // tokens of stage c into ring slot c % NBR (free once the MMAs of c - NBR are done)
+            if (c < KG4) {
+                const int st = c % NBR;
+                if (c >= NBR) mbar_wait(sa(&emptyB[st]), (uint32_t)(((c / NBR) - 1) & 1));
+                const uint32_t b0 = sa(Bring + st * b_bytes(NMAX));
+                for (int n = tid >> 3; n < cnt; n += 16)
+                    cpa16(b0 + ((kc_t * NB + (n >> 3)) * 8 + (n & 7)) * 16, brow_tab[n] + 128 * c + 16 * kc_t);
+                if (tid < cnt) cpa4(sa(SBring + st * SF_BYTES) + 16 * (tid & 31) + 4 * (tid >> 5), bsrow_tab[tid] + 4 * c);
+            }
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+        };
+#pragma unroll
+        for (int q = 0; q < PF; ++q)
+            if (q < KG4) ldg_a(q, ra[q], rs[q]);
+#pragma unroll
+        for (int q = 0; q < DB; ++q) cp_b(q);
+        for (int c0 = 0; c0 < KG4; c0 += PF) {
+#pragma unroll
+            for (int q = 0; q < PF; ++q) {
+                const int c = c0 + q;
+                if (c < KG4) {
+                    const int st = c % NA;
+                    cp_b(c + DB);
+                    if (c >= NA) mbar_wait(sa(&emptyA[st]), (uint32_t)(((c / NA) - 1) & 1));
+                    uint8_t* A = Abuf + st * A_BYTES;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int m = (tid >> 3) + 16 * j;
+                        *reinterpret_cast<uint2*>(A + ((kc_t * 16 + (m >> 3)) * 8 + (m & 7)) * 16) = ra[q][j];
+                    }
+                    *reinterpret_cast<uint32_t*>(SAbuf + st * SF_BYTES + 16 * (tid & 31) + 4 * (tid >> 5)) = rs[q];
+                    if (c + PF < KG4) ldg_a(c + PF, ra[q], rs[q]);
+                    asm volatile("cp.async.wait_group %0;\n" :: "n"(DB) : "memory");
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" :: "r"(sa(&full[st])) : "memory");
+                }
+            }
+        }
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    } else if (tid == 128) {
+        const uint32_t idesc0 = (5u << 7) | (0u << 10) | ((uint32_t)(N >> 3) << 17) | (1u << 23) | ((128u >> 4) << 24);
+        for (int c = 0; c < KG4; ++c) {
+            const int st = c % NA;
+            mbar_wait(sa(&full[st]), (uint32_t)((c / NA) & 1));
+            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+            const int sb = c % NBR;
+            const uint32_t t_sfa = sf0 + 8u * st, t_sfb = t_sfa + 4u;
+            uint8_t* A = Abuf + st * A_BYTES;
+            uint8_t* B = Bring + sb * b_bytes(NMAX);
+            asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;" :: "r"(t_sfa), "l"(desc(sa(SAbuf + st * SF_BYTES), 0, 128)));
+            asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;" :: "r"(t_sfb), "l"(desc(sa(SBring + sb * SF_BYTES), 0, 128)));
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint64_t da = desc(sa(A) + 2 * k * 2048, 2048, 128);
+                const uint64_t db = desc(sa(B) + 2 * k * NB * 128, NB * 128, 128);
+                const uint32_t idesc = idesc0 | ((uint32_t)k << 4) | ((uint32_t)k << 29);
+                const uint32_t acc = (c > 0 || k > 0) ? 1u : 0u;
+                asm volatile("{.reg .pred p; setp.ne.b32 p, %4, 0; tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [%0], %1, %2, %3, [%5], [%6], p;}"
+                             :: "r"(tb), "l"(da), "l"(db), "r"(idesc), "r"(acc),
+                                "r"(t_sfa | ((uint32_t)k << 30)), "r"(t_sfb | ((uint32_t)k << 30)));
+            }
+            asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" :: "r"(sa(&emptyA[st])));
+            asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" :: "r"(sa(&emptyB[sb])));
+        }
+        asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" :: "r"(sa(done)));
+    }
+    mbar_wait(sa(done), 0u);
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+    return tb;
+#else
+    __trap();
+    return 0;
+#endif
+}
+
+__device__ __forceinline__ void tc_free(uint32_t tb, int N) {
+#if DSV41_TC
+    const uint32_t ncols_need = (uint32_t)N + 8u * NA;
+    const uint32_t ncols = ncols_need <= 32 ? 32 : ncols_need <= 64 ? 64 : ncols_need <= 128 ? 128 : 256;
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+    __syncthreads();
+    if ((threadIdx.x >> 5) == 4) asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" :: "r"(tb), "r"(ncols));
+#endif
+}
+
+// Gate+up+SwiGLU for HBM expert `slot`, 64 output columns [col0, col0 + 64): xd (bf16), xdq/xds (E4M3 + UE8M0 for
+// the TC down kernel). Block 160.
+template <int NMAX>
+__device__ __forceinline__ void tc_gate_up(uint8_t* smem, const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
+                                           int top_k, const uint8_t* __restrict__ w1c, const uint8_t* __restrict__ w1s,
+                                           const uint8_t* __restrict__ w3c, const uint8_t* __restrict__ w3s, int D, int I,
+                                           float limit, int slot, int cnt, int first, const int* __restrict__ members,
+                                           __nv_bfloat16* __restrict__ xd, uint8_t* __restrict__ xdq,
+                                           uint8_t* __restrict__ xds, int col0) {
+#if DSV41_TC
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int* toks = reinterpret_cast<int*>(smem + 128);  // [128] pair ids
+    __shared__ const uint8_t* arow[128];
+    __shared__ const uint8_t* srow[128];
+    __shared__ const uint8_t* brow[128];
+    __shared__ const uint8_t* bsrow[128];
+    const int KG = D >> 5;
+    if (tid < 128) {
+        const int m = tid;
+        const size_t row = (size_t)slot * I + col0 + (m & 63);
+        arow[m] = ((m < 64) ? w1c : w3c) + row * (size_t)(D >> 1);
+        srow[m] = ((m < 64) ? w1s : w3s) + row * (size_t)KG;
+        if (m < cnt) {
+            const int pr = members[first + m];
+            toks[m] = pr;
+            brow[m] = xq + (size_t)(pr / top_k) * D;
+            bsrow[m] = xs + (size_t)(pr / top_k) * KG;
+        }
+    }
+    __syncthreads();
+    const int N = max(16, (cnt + 15) & ~15);
+    const uint32_t tb = tc_mainloop<NMAX>(smem, D, cnt, N, arow, srow, brow, bsrow);
+    // warps 2-3 (up rows) park their accumulators in the (now idle) stage SMEM; warps 0-1 apply SwiGLU and quantize
+    float* up = reinterpret_cast<float*>(smem + 1024);  // [N][64]
+    const uint32_t trow = tb + ((uint32_t)(warp * 32) << 16);
+    if (warp == 2 || warp == 3) {
+        for (int n0 = 0; n0 < N; n0 += 16) {
+            uint32_t r[16];
+            ld16(trow + n0, r);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) up[(n0 + j) * 64 + (tid - 64)] = __uint_as_float(r[j]);
+        }
+    }
+    __syncthreads();
+    if (warp < 2) {
+        const int col = col0 + tid;
+        for (int n0 = 0; n0 < N; n0 += 16) {
+            uint32_t r[16];
+            ld16(trow + n0, r);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int n = n0 + j;
+                if (n < cnt) {  // uniform across the warp
+                    const int pr = toks[n];
+                    const float h = dsv41_mxfp4::swiglu_f32(__uint_as_float(r[j]), up[n * 64 + tid], limit);
+                    xd[(size_t)pr * I + col] = __float2bfloat16_rn(h);
+                    float amax = fabsf(h);
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                    const int s = e4m3_block_exp(amax);
+                    xdq[(size_t)pr * I + col] = (uint8_t)e4m3_q(h, s);
+                    if (lane == 0) xds[(size_t)pr * (I >> 5) + (col >> 5)] = (uint8_t)(s + 127);
+                }
+            }
+        }
+    }
+    tc_free(tb, N);
+#endif
+}
+
+// Down for HBM expert `slot`, 128 output columns [col0, col0 + 128): y (fp32). Block 160.
+template <int NMAX>
+__device__ __forceinline__ void tc_down(uint8_t* smem, const uint8_t* __restrict__ xdq, const uint8_t* __restrict__ xds,
+                                        const uint8_t* __restrict__ w2c, const uint8_t* __restrict__ w2s, int I, int D,
+                                        int slot, int cnt, int first, const int* __restrict__ members,
+                                        float* __restrict__ y, int col0) {
+#if DSV41_TC
+    const int tid = threadIdx.x, warp = tid >> 5;
+    int* toks = reinterpret_cast<int*>(smem + 128);
+    __shared__ const uint8_t* arow[128];
+    __shared__ const uint8_t* srow[128];
+    __shared__ const uint8_t* brow[128];
+    __shared__ const uint8_t* bsrow[128];
+    const int KG = I >> 5;
+    if (tid < 128) {
+        const int m = tid;
+        const size_t row = (size_t)slot * D + col0 + m;
+        arow[m] = w2c + row * (size_t)(I >> 1);
+        srow[m] = w2s + row * (size_t)KG;
+        if (m < cnt) {
+            const int pr = members[first + m];
+            toks[m] = pr;
+            brow[m] = xdq + (size_t)pr * I;
+            bsrow[m] = xds + (size_t)pr * KG;
+        }
+    }
+    __syncthreads();
+    const int N = max(16, (cnt + 15) & ~15);
+    const uint32_t tb = tc_mainloop<NMAX>(smem, I, cnt, N, arow, srow, brow, bsrow);
+    const uint32_t trow = tb + ((uint32_t)(warp * 32) << 16);
+    const int col = col0 + tid;
+    if (warp < 4) {
+        for (int n0 = 0; n0 < N; n0 += 16) {
+            uint32_t r[16];
+            ld16(trow + n0, r);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int n = n0 + j;
+                if (n < cnt) y[(size_t)toks[n] * D + col] = __uint_as_float(r[j]);
+            }
+        }
+    }
+    tc_free(tb, N);
+#endif
+}
+
+}  // namespace dsv41_tc
+
+// Per-token, per-32-element-block E4M3 + UE8M0 quantization of the decode input rows for the TC gate/up kernel.
+// Grid: (R, K / 256), Block: 256 (one 32-element block a warp).
+extern "C" __global__ void __launch_bounds__(256)
+tf_dsv41_mxfp4_tc_quant(const __nv_bfloat16* __restrict__ X, int x_stride, int K, uint8_t* __restrict__ xq,
+                        uint8_t* __restrict__ xs) {
+    dsv41_mxfp4::pdl_wait();
+    const int r = blockIdx.x;
+    const int k = blockIdx.y * 256 + threadIdx.x;
+    if (k < K) {
+        const float v = __bfloat162float(X[(size_t)r * x_stride + k]);
+        float amax = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const int s = dsv41_tc::e4m3_block_exp(amax);
+        xq[(size_t)r * K + k] = (uint8_t)dsv41_tc::e4m3_q(v, s);
+        if ((threadIdx.x & 31) == 0) xs[(size_t)r * (K >> 5) + (k >> 5)] = (uint8_t)(s + 127);
+    }
+    dsv41_mxfp4::pdl_launch();
+}
+
+// TC decode kernels. HBM-only: gate/up Grid (maxu, I / 64), down Grid (maxu, D / 128). Split HBM3e + Grace: Grid
+// (maxu, I / 32) and (maxu, D / 32) with the V10 C2C staging tile for Grace experts (BF16 X / xd, unchanged
+// arithmetic, warps 0-3) and the TC tile on the first I / 64 (D / 128) column CTAs for HBM experts. Block 160, SMEM
+// dsv41_tc::smem_bytes(NMAX); NMAX >= the decode window's rows (each expert holds at most R tokens), <= 128.
+#define DEF_TC_GU(NAME, NMAX, HM16)                                                                                    \
+    extern "C" __global__ void __launch_bounds__(160) NAME(                                                            \
+        const __nv_bfloat16* __restrict__ X, int x_stride, const uint8_t* __restrict__ xq,                             \
+        const uint8_t* __restrict__ xs, int top_k,                                                                     \
+        const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,                                   \
+        const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,                                   \
+        const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,                         \
+        const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,                         \
+        int hbm_e, int D, int I, float limit,                                                                          \
+        const int* __restrict__ active_ids, const int* __restrict__ active_count,                                      \
+        const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                        \
+        const int* __restrict__ members, __nv_bfloat16* __restrict__ xd, uint8_t* __restrict__ xdq,                    \
+        uint8_t* __restrict__ xds, int split) {                                                                        \
+        extern __shared__ __align__(1024) uint8_t tc_smem[];                                                           \
+        const int u = blockIdx.x;                                                                                      \
+        dsv41_mxfp4::pdl_wait();                                                                                       \
+        if (u >= active_count[0]) return;                                                                              \
+        const int cnt = member_cnt[u];                                                                                 \
+        if (cnt <= 0) return;                                                                                          \
+        const int slot = active_ids[u];                                                                                \
+        if (split && slot >= hbm_e) {                                                                                  \
+            if (threadIdx.x >= 128) return;                                                                            \
+            dsv41_mxfp4::host_gate_up_tile<HM16>(                                                                      \
+                X, x_stride, top_k, host_w1_codes, host_w1_scales, host_w3_codes, host_w3_scales, D, I, limit,         \
+                slot - hbm_e, cnt, member_off[u], members, xd, reinterpret_cast<uint4(*)[8][32]>(tc_smem),             \
+                reinterpret_cast<uint8_t(*)[8 * 160]>(tc_smem + 4 * 8 * 32 * sizeof(uint4)));                          \
+        } else {                                                                                                       \
+            if ((int)blockIdx.y >= (I >> 6)) return;                                                                   \
+            dsv41_tc::tc_gate_up<NMAX>(tc_smem, xq, xs, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, limit,  \
+                                       slot, cnt, member_off[u], members, xd, xdq, xds, blockIdx.y * 64);              \
+        }                                                                                                              \
+        dsv41_mxfp4::pdl_launch();                                                                                     \
+    }
+
+#define DEF_TC_DN(NAME, NMAX, HM16)                                                                                    \
+    extern "C" __global__ void __launch_bounds__(160) NAME(                                                            \
+        const __nv_bfloat16* __restrict__ xd, const uint8_t* __restrict__ xdq, const uint8_t* __restrict__ xds,        \
+        const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,                                   \
+        const uint8_t* __restrict__ host_w2_codes, const uint8_t* __restrict__ host_w2_scales,                         \
+        int hbm_e, int I, int D,                                                                                       \
+        const int* __restrict__ active_ids, const int* __restrict__ active_count,                                      \
+        const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                        \
+        const int* __restrict__ members, float* __restrict__ y, int split) {                                           \
+        extern __shared__ __align__(1024) uint8_t tc_smem[];                                                           \
+        const int u = blockIdx.x;                                                                                      \
+        dsv41_mxfp4::pdl_wait();                                                                                       \
+        if (u >= active_count[0]) return;                                                                              \
+        const int cnt = member_cnt[u];                                                                                 \
+        if (cnt <= 0) return;                                                                                          \
+        const int slot = active_ids[u];                                                                                \
+        if (split && slot >= hbm_e) {                                                                                  \
+            if (threadIdx.x >= 128) return;                                                                            \
+            dsv41_mxfp4::host_down_tile<HM16>(        xd, host_w2_codes, host_w2_scales, I, D, slot - hbm_e, cnt,      \
+                                                    member_off[u], members, y,                                         \
+                                                    reinterpret_cast<uint4(*)[576]>(tc_smem),                          \
+                                                    reinterpret_cast<uint8_t(*)[8 * 72]>(tc_smem + 4 * 576 * 16));     \
+        } else {                                                                                                       \
+            if ((int)blockIdx.y >= (D >> 7)) return;                                                                   \
+            dsv41_tc::tc_down<NMAX>(tc_smem, xdq, xds, w2_codes, w2_scales, I, D, slot, cnt, member_off[u], members, y, \
+                                    blockIdx.y * 128);                                                                 \
+        }                                                                                                              \
+        dsv41_mxfp4::pdl_launch();                                                                                     \
+    }
+
+// R <= 8 | <= 16 | <= 32 | <= 64 | <= 128 (the Grace tile takes 8 or 16 tokens a pass, as gu/dn_sc1/sc2_split)
+DEF_TC_GU(tf_dsv41_mxfp4_tc_gu8, 16, false)
+DEF_TC_GU(tf_dsv41_mxfp4_tc_gu16, 16, true)
+DEF_TC_GU(tf_dsv41_mxfp4_tc_gu32, 32, true)
+DEF_TC_GU(tf_dsv41_mxfp4_tc_gu64, 64, true)
+DEF_TC_GU(tf_dsv41_mxfp4_tc_gu128, 128, true)
+DEF_TC_DN(tf_dsv41_mxfp4_tc_dn8, 16, false)
+DEF_TC_DN(tf_dsv41_mxfp4_tc_dn16, 16, true)
+DEF_TC_DN(tf_dsv41_mxfp4_tc_dn32, 32, true)
+DEF_TC_DN(tf_dsv41_mxfp4_tc_dn64, 64, true)
+DEF_TC_DN(tf_dsv41_mxfp4_tc_dn128, 128, true)
 
 // TF_DS_DUMP_EXPERT_COUNTS: adds 1 (launches) and its tokens to counts[e][0..1] for every routed expert of this decode
 // launch (counters in Grace-mapped memory). Reads only `pick`; never feeds a result. Block: 512, Grid: 1.
