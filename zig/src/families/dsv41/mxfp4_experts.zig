@@ -67,6 +67,18 @@ pub const Kernels = struct {
     dn_tk_split15: cuda.Function,
     gu_lo_split15: cuda.Function,
     dn_lo_split15: cuda.Function,
+    // V16 kernels with sm_103a's scaled E2M1 -> BF16 conversion and multi-tile down CTAs (bit-identical outputs;
+    // TF_DS_MXFP4_V16=0 keeps the V15 dispatch)
+    gu_tk16: cuda.Function,
+    gu_tk16s4: cuda.Function,
+    dn_tk16: cuda.Function,
+    gu_tk_split16: cuda.Function,
+    dn_tk_split16: cuda.Function,
+    gu_lo4_16: cuda.Function,
+    gu_lo3_16: cuda.Function,
+    dn_lo16: cuda.Function,
+    gu_lo_split16: cuda.Function,
+    dn_lo_split16: cuda.Function,
     count: cuda.Function,
     // TF_DS_HOT_SWAP variants of the split grouping and the combine (weights.HotSwap)
     group_decode_split_hot: cuda.Function,
@@ -81,6 +93,7 @@ pub const Kernels = struct {
     v13: bool,
     v14: bool,
     v15: bool,
+    v16: bool,
     mxfp8_sh: bool,
     tc: bool,
 
@@ -138,6 +151,16 @@ pub const Kernels = struct {
             .dn_tk_split15 = try mod.function("tf_dsv41_mxfp4_dn_tk_split15"),
             .gu_lo_split15 = try mod.function("tf_dsv41_mxfp4_gu_lo_split15"),
             .dn_lo_split15 = try mod.function("tf_dsv41_mxfp4_dn_lo_split15"),
+            .gu_tk16 = try mod.function("tf_dsv41_mxfp4_gu_tk16"),
+            .gu_tk16s4 = try mod.function("tf_dsv41_mxfp4_gu_tk16s4"),
+            .dn_tk16 = try mod.function("tf_dsv41_mxfp4_dn_tk16"),
+            .gu_tk_split16 = try mod.function("tf_dsv41_mxfp4_gu_tk_split16"),
+            .dn_tk_split16 = try mod.function("tf_dsv41_mxfp4_dn_tk_split16"),
+            .gu_lo4_16 = try mod.function("tf_dsv41_mxfp4_gu_lo4_16"),
+            .gu_lo3_16 = try mod.function("tf_dsv41_mxfp4_gu_lo3_16"),
+            .dn_lo16 = try mod.function("tf_dsv41_mxfp4_dn_lo16"),
+            .gu_lo_split16 = try mod.function("tf_dsv41_mxfp4_gu_lo_split16"),
+            .dn_lo_split16 = try mod.function("tf_dsv41_mxfp4_dn_lo_split16"),
             .count = try mod.function("tf_dsv41_mxfp4_count"),
             .group_decode_split_hot = try mod.function("tf_dsv41_mxfp4_group_decode_split_hot"),
             .group_prefix_split_hot = try mod.function("tf_dsv41_mxfp4_group_prefix_split_hot"),
@@ -150,12 +173,14 @@ pub const Kernels = struct {
             .v13 = false,
             .v14 = false,
             .v15 = false,
+            .v16 = false,
             .mxfp8_sh = mxfp8ShEnabled(),
             .tc = false,
         };
         k.enableLo();
         k.enableTl();
         k.enableV15();
+        k.enableV16(d);
         k.enableTc(d);
         return k;
     }
@@ -181,6 +206,20 @@ pub const Kernels = struct {
         if (!v15Enabled()) return;
         k.gu_lo_split15.allowDynamicShared(loSmem(lo_gu_split_st)) catch return;
         k.v15 = true;
+    }
+
+    /// TF_DS_MXFP4_V16 (default on) on an image with the scaled E2M1 conversion (sm_103a): opts the V16 low-R gate/up
+    /// kernels into their dynamic SMEM and turns V16 on.
+    fn enableV16(k: *Kernels, d: *const cuda.Driver) void {
+        if (!v16Enabled()) return;
+        const g = k.module.global("tf_dsv41_mxfp4_v16_ok") catch return;
+        var ok: c_int = 0;
+        d.check(d.api.cuMemcpyDtoH_v2(@ptrCast(&ok), g.ptr, @sizeOf(c_int)), "cuMemcpyDtoH") catch return;
+        if (ok != 1) return;
+        k.gu_lo4_16.allowDynamicShared(loSmem(4)) catch return;
+        k.gu_lo3_16.allowDynamicShared(loSmem(3)) catch return;
+        k.gu_lo_split16.allowDynamicShared(loSmem(lo_gu_split_st)) catch return;
+        k.v16 = true;
     }
 
     /// TF_DS_MXFP4_TC=1 on a tcgen05 image (sm_100a / sm_103a): opts the TC kernels into their SMEM and turns them on.
@@ -289,6 +328,24 @@ fn tlFits(k: *const Kernels, r: usize, d: usize, i: usize) bool {
 fn v15Enabled() bool {
     const v = std.c.getenv("TF_DS_MXFP4_V15") orelse return true;
     return !std.mem.eql(u8, std.mem.span(v), "0");
+}
+
+/// TF_DS_MXFP4_V16=0 keeps the V15 kernels (default on): the token-tile and low-R kernels decode E2M1 with sm_103a's
+/// scaled conversion (one instruction for the shift, conversion and scale multiply of each pair) and the HBM-only down
+/// CTAs stream several 64-column tiles (bit-identical outputs).
+fn v16Enabled() bool {
+    const v = std.c.getenv("TF_DS_MXFP4_V16") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(v), "0");
+}
+
+/// V16 HBM-only down: 64-column tiles a CTA (dn_tk16 grid y = D / (64 * nct)). GB300 (D = 5120): 2 at R <= 16, else 5.
+/// Its scale ring needs I / 128 >= 2 chunks a tile when nct > 1.
+fn dnNct(r: usize, d: usize, i: usize) usize {
+    if (i < 256) return 1;
+    for ([_]usize{ if (r <= 16) 2 else 5, 4, 2 }) |n| {
+        if (d % (64 * n) == 0) return n;
+    }
+    return 1;
 }
 
 const lo_kg: usize = 160; // dsv41_mxfp4::LO_KG
@@ -578,8 +635,10 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         // V15: the same grids and arguments, CTAs mapped with the Grace/HBM interleave
         // (the low-R V15 kernels read active_ids[0..64): P <= 64 active experts, E >= 64)
         const lo15 = k.v15 and p <= 64 and e >= 64;
-        const gu_lo_fn = if (lo15) k.gu_lo_split15 else k.gu_lo_split;
-        const gu_tk_fn = if (k.v15) k.gu_tk_split15 else k.gu_tk_split;
+        // V16 (on top of V15): the same grids, arguments and CTA mapping with the scaled E2M1 decode
+        const v16 = k.v16 and k.v15;
+        const gu_lo_fn = if (lo15) (if (v16) k.gu_lo_split16 else k.gu_lo_split15) else k.gu_lo_split;
+        const gu_tk_fn = if (v16) k.gu_tk_split16 else if (k.v15) k.gu_tk_split15 else k.gu_tk_split;
         const gu_fn = if (use_lo) gu_lo_fn else if (use_tl) k.gu_tl_split else if (use_tk) gu_tk_fn else if (use_sc) (if (r <= 8) k.gu_sc1_split else k.gu_sc2_split) else if (r <= 8) k.gu_m8_split else k.gu_m16_split;
         const gu_x: usize = if (use_tk) tkTiles(p, maxu) else maxu;
         try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(gu_x), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .shared = if (use_lo or use_tl) loSmem(lo_gu_split_st) else 0, .pdl = true }, s, &a);
@@ -590,8 +649,8 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         for ([_]u64{ mx.w2_codes, mx.w2_scales, mx.host_w2_codes, mx.host_w2_scales }) |v| a.add(v);
         for ([_]usize{ mx.hbm_e, i, d }) |v| i32a(&a, v);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
-        const dn_lo_fn = if (lo15) k.dn_lo_split15 else k.dn_lo_split;
-        const dn_tk_fn = if (k.v15) k.dn_tk_split15 else k.dn_tk_split;
+        const dn_lo_fn = if (lo15) (if (v16) k.dn_lo_split16 else k.dn_lo_split15) else k.dn_lo_split;
+        const dn_tk_fn = if (v16) k.dn_tk_split16 else if (k.v15) k.dn_tk_split15 else k.dn_tk_split;
         const dn_fn = if (use_lo) dn_lo_fn else if (use_tk) dn_tk_fn else if (use_sc) (if (r <= 8) k.dn_sc1_split else k.dn_sc2_split) else if (r <= 8) k.dn_m8_split else k.dn_m16_split;
         const dn_x: usize = if (use_tk) tkTiles(p, maxu) else maxu;
         try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(dn_x), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
@@ -613,7 +672,10 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         const use_sc = scFits(k, d, i);
         const use_tk = tkFits(k, d, i) and tkUse(r, false);
         const lo_st: u32 = if (r <= 2) 4 else 3;
-        const gu_fn = if (use_lo) (if (r <= 2) k.gu_lo4 else k.gu_lo3) else if (use_tk) k.gu_tk else if (use_sc) (if (r <= 8) k.gu_sc1 else k.gu_sc2) else if (r <= 8) k.gu_m8 else k.gu_m16;
+        // V16: same grids and arguments (down: nct 64-column tiles a CTA); 4-deep gate/up ring at R <= 48
+        const lo_fn = if (k.v16) (if (r <= 2) k.gu_lo4_16 else k.gu_lo3_16) else if (r <= 2) k.gu_lo4 else k.gu_lo3;
+        const tk_fn = if (k.v16) (if (r <= 48) k.gu_tk16s4 else k.gu_tk16) else k.gu_tk;
+        const gu_fn = if (use_lo) lo_fn else if (use_tk) tk_fn else if (use_sc) (if (r <= 8) k.gu_sc1 else k.gu_sc2) else if (r <= 8) k.gu_m8 else k.gu_m16;
         const gu_cols: usize = if (use_lo) 32 else if (use_tk) 64 else if (use_sc) (if (r <= 8) 16 else 64) else bn_dec;
         const gu_x: usize = if (use_tk) tkTiles(p, maxu) else maxu;
         try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(gu_x), .y = @intCast(i / gu_cols) }, .block = .{ .x = @intCast(if (use_lo or use_tk) 128 else if (use_sc) 2 * gu_cols else 128) }, .shared = if (use_lo) loSmem(lo_st) else 0, .pdl = true }, s, &a);
@@ -625,8 +687,8 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         a.add(mx.w2_scales);
         for ([_]usize{ i, d }) |v| i32a(&a, v);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
-        const dn_fn = if (use_lo) k.dn_lo else if (use_tk) k.dn_tk else if (use_sc) (if (r <= 8) k.dn_sc1 else k.dn_sc2) else if (r <= 8) k.dn_m8 else k.dn_m16;
-        const dn_cols: usize = if (use_lo) 32 else if (use_tk) 64 else if (use_sc) (if (r <= 8) 16 else 64) else bn_dec;
+        const dn_fn = if (use_lo) (if (k.v16) k.dn_lo16 else k.dn_lo) else if (use_tk) (if (k.v16) k.dn_tk16 else k.dn_tk) else if (use_sc) (if (r <= 8) k.dn_sc1 else k.dn_sc2) else if (r <= 8) k.dn_m8 else k.dn_m16;
+        const dn_cols: usize = if (use_lo) 32 else if (use_tk) (if (k.v16) 64 * dnNct(r, d, i) else 64) else if (use_sc) (if (r <= 8) 16 else 64) else bn_dec;
         const dn_x: usize = if (use_tk) tkTiles(p, maxu) else maxu;
         try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(dn_x), .y = @intCast(d / dn_cols) }, .block = .{ .x = @intCast(if (use_lo) 64 else if (use_tk) 128 else if (use_sc) 2 * dn_cols else 128) }, .pdl = true }, s, &a);
     }

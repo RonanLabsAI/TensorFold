@@ -2918,6 +2918,268 @@ __device__ __forceinline__ void tk_cta(
 constexpr int TK_GU_ST = 2;
 constexpr int TK_DN_ST = 3;
 
+// --------------------------------------------------------------------------------------------------------------------
+// V16 token-tile CTA (TF_DS_MXFP4_V16=0 keeps the V15 kernels). V12-V15's tk_cta is issue bound on GB300: 280 SASS
+// instructions a K chunk a warp, of which 16 are HMMAs and 192 the E2M1 decode (per MMA: 4 byte shifts, 4
+// e2m1x2 -> bf16x2 conversions and 4 bf16x2 scale multiplies). sm_103a's cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 (one
+// F2FP with a byte-selected source and the UE8M0 scale as an operand) does all three in one instruction: 5 instead
+// of 13 instructions an MMA, 156 a chunk. The scaled conversion of every E2M1 pair and UE8M0 scale 0..254 is
+// bit-identical to fma.rn.bf16x2(cvt(e2m1x2), ue8m0_to_bf16x2(s), -0) (exhaustively checked on GB300; 255 is the MX
+// NaN scale), and every output keeps tk_cta's single sequential FP32 MMA chain over K with the same A and B
+// fragments, so V16 outputs are bit-identical to V12-V15 (and V10-V11) for any R. With the decode cut, gate/up runs
+// within 7% of the same loop with no MMAs or decode at all (copy-structure bound: ~5.7 TB/s at I = 1152, R = 128),
+// and down is bound by its short CTAs (I / 128 chunks), which tk_dn16 amortizes over several column tiles. GB300
+// (Zipf 1.0, cold L2, gate/up + down vs V15): I = 1152 -10 to -17% at R = 9-128, I = 2304 -8 to -15%, Grace split
+// (I = 2304, 70 Grace experts, C2C bound) -3 to -8%; the same decode in the low-R kernels: -1 to -14% at R <= 8.
+// Measured and dropped: gate/up CTAs over 2 column tiles (+3 to +14% at R <= 37), down rings of 5, down over 8
+// tiles, and the split kernels' HBM tiles over several tiles or uncapped (+5 to +20%: fewer, larger HBM units
+// interleave worse with the Grace tiles; 124 / 144 registers).
+// --------------------------------------------------------------------------------------------------------------------
+#if DSV41_FP_NATIVE && (defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))
+#define DSV41_F2S 1
+#else
+#define DSV41_F2S 0
+#endif
+
+// Bytes 0..3 of the E2M1 word w as four bf16x2, each times the UE8M0 scale s (s16 = s * 0x101).
+__device__ __forceinline__ void dq4_e2m1(uint32_t w, uint32_t s16, uint32_t (&r)[4]) {
+#if DSV41_F2S
+    asm("{ .reg .b8 a0, a1, a2, a3; .reg .b16 sc, sh;\n"
+        "mov.b32 {sc, sh}, %4;\n"
+        "mov.b32 {a0, a1, a2, a3}, %5;\n"
+        "cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %0, a0, sc;\n"
+        "cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %1, a1, sc;\n"
+        "cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %2, a2, sc;\n"
+        "cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %3, a3, sc; }"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s16), "r"(w));
+#else
+    const uint32_t sc = ue8m0_to_bf16x2(s16 & 0xFFu);
+    r[0] = mul2(e2m1x2_to_bf16x2(w), sc);
+    r[1] = mul2(e2m1x2_to_bf16x2(w >> 8), sc);
+    r[2] = mul2(e2m1x2_to_bf16x2(w >> 16), sc);
+    r[3] = mul2(e2m1x2_to_bf16x2(w >> 24), sc);
+#endif
+}
+
+// tk_cta with the scaled decode (one 64-column tile: same copies, ring and outputs as tk_cta). ST: ring depth (2..5).
+template <bool GU, int ST>
+__device__ __forceinline__ void tk_cta16(
+    const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
+    const uint8_t* __restrict__ wa_codes, const uint8_t* __restrict__ wa_scales,
+    const uint8_t* __restrict__ wb_codes, const uint8_t* __restrict__ wb_scales,
+    int K, int N, float limit, int e, int tok0, int tok1, int first, const int* __restrict__ members,
+    __nv_bfloat16* __restrict__ xd, float* __restrict__ y, int col_cta, TkSmem<GU, ST>& sm) {
+    static_assert(ST >= 2 && ST <= 5, "ring depth");
+    constexpr int NM = GU ? 2 : 1;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, t = lane & 3;
+    const int KG = K >> 5, KG4 = K >> 7;
+    const int col0 = col_cta + warp * 16;
+    const size_t rlo = (size_t)e * N + col0 + gq;
+    const uint4* wc[NM][2];
+#pragma unroll
+    for (int m = 0; m < NM; ++m) {
+        const uint8_t* cb = (m == 0) ? wa_codes : wb_codes;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) wc[m][h] = reinterpret_cast<const uint4*>(cb + (rlo + 8 * h) * (size_t)(K >> 1)) + t;
+    }
+    const uint4* s4src = reinterpret_cast<const uint4*>(
+        ((lane >> 4) ? wb_scales : wa_scales) + ((size_t)e * N + col0 + 8 * ((lane >> 3) & 1) + (lane & 7)) * (size_t)KG);
+    const uint4* sdsrc = reinterpret_cast<const uint4*>(wa_scales + ((size_t)e * N + col0) * (size_t)KG);
+    const int xr_r = tid >> 4, q = tid & 15;
+    const bool xv = tok0 + xr_r < tok1;
+    const int xpr = xv ? members[first + tok0 + xr_r] : 0;
+    const uint4* xs = (GU ? reinterpret_cast<const uint4*>(X + (size_t)(xpr / top_k) * x_stride)
+                          : reinterpret_cast<const uint4*>(X + (size_t)xpr * K)) + q;
+    auto issue = [&](int c) {
+        if (c < KG4) {
+            const int st = c % ST;
+#pragma unroll
+            for (int m = 0; m < NM; ++m)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) cpa16(&sm.w[st][warp][m][h][lane], wc[m][h] + 4 * c);
+            if constexpr (!GU) {
+                if (c == 0)
+                    for (int v = lane; v < KG; v += 32) cpa16(&sm.sd[warp][v], sdsrc + v);
+            }
+            if constexpr (GU) {
+                if ((c & 3) == 0) cpa16(&sm.s4[(c >> 2) & 1][warp][lane], s4src + (c >> 2));
+            }
+            cpa16z(&sm.x[st][q & 3][4 * xr_r + (q >> 2)], xs + 16 * c, xv);
+        }
+        cpa_commit();
+    };
+    float acc[NM][4];
+#pragma unroll
+    for (int m = 0; m < NM; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
+#pragma unroll
+    for (int c = 0; c < ST - 1; ++c) issue(c);
+    for (int c = 0; c < KG4; ++c) {
+        cpa_wait<ST - 2>();
+        __syncthreads();
+        issue(c + ST - 1);
+        const int st = c % ST;
+        uint4 cw[NM][2];
+        uint32_t cs[NM][2];
+#pragma unroll
+        for (int m = 0; m < NM; ++m)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                cw[m][h] = sm.w[st][warp][m][h][lane];
+                const uint32_t sb = GU ? (reinterpret_cast<const uint32_t*>(&sm.s4[(c >> 2) & 1][warp][m * 16 + h * 8 + gq])[c & 3] >> (8 * t))
+                                       : reinterpret_cast<const uint8_t*>(sm.sd[warp])[(h * 8 + gq) * KG + 4 * c + t];
+                cs[m][h] = (sb & 0xFFu) * 0x101u;
+            }
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+            const uint4 xa = sm.x[st][jj][lane];
+            uint32_t A[NM][2][4];
+#pragma unroll
+            for (int m = 0; m < NM; ++m)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) dq4_e2m1(u4_word(cw[m][h], jj), cs[m][h], A[m][h]);
+#pragma unroll
+            for (int j2 = 0; j2 < 2; ++j2) {
+                const uint32_t b0 = u4_word(xa, j2 * 2), b1 = u4_word(xa, j2 * 2 + 1);
+#pragma unroll
+                for (int m = 0; m < NM; ++m)
+                    mma_m16n8k16(acc[m], A[m][0][2 * j2], A[m][1][2 * j2], A[m][0][2 * j2 + 1], A[m][1][2 * j2 + 1], b0, b1);
+            }
+        }
+    }
+    cpa_wait<0>();
+#pragma unroll
+    for (int s2 = 0; s2 < 2; ++s2) {
+        const int i = tok0 + 2 * t + s2;
+        if (i < tok1) {
+            const int pr = members[first + i];
+            if constexpr (GU) {
+                xd[(size_t)pr * N + col0 + gq] = __float2bfloat16_rn(swiglu_f32(acc[0][s2], acc[NM - 1][s2], limit));
+                xd[(size_t)pr * N + col0 + gq + 8] = __float2bfloat16_rn(swiglu_f32(acc[0][2 + s2], acc[NM - 1][2 + s2], limit));
+            } else {
+                y[(size_t)pr * N + col0 + gq] = acc[0][s2];
+                y[(size_t)pr * N + col0 + gq + 8] = acc[0][2 + s2];
+            }
+        }
+    }
+}
+
+template <int ST>
+struct Tk16DnSmem {
+    uint4 x[ST][4][32];
+    uint4 w[ST][TK_W][1][2][32];
+    uint4 sd[2][TK_W][TK_DN_KG];
+};
+
+// Down tk_cta16 for nct consecutive 64-column tiles [col_cta, col_cta + 64 * nct) streamed through one cp.async ring
+// (chunk g = tile * KG4 + c; each tile's MMA chains, copies and outputs are tk_cta's): one CTA prologue and pipeline
+// fill per nct tiles instead of per tile (down CTAs are only I / 128 chunks long). The scale blocks alternate between
+// two slots by tile (refilled with a tile's chunk 0, after every reader of the tile two back passed the barrier:
+// needs KG4 >= ST - 1).
+template <int ST>
+__device__ __forceinline__ void tk_dn16(
+    int nct, const __nv_bfloat16* __restrict__ xd, const uint8_t* __restrict__ w2_codes,
+    const uint8_t* __restrict__ w2_scales, int K, int N, int e, int tok0, int tok1, int first,
+    const int* __restrict__ members, float* __restrict__ y, int col_cta, Tk16DnSmem<ST>& sm) {
+    static_assert(ST >= 2 && ST <= 5, "ring depth");
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, t = lane & 3;
+    const int KG = K >> 5, KG4 = K >> 7;
+    const size_t rlo = (size_t)e * N + col_cta + warp * 16 + gq;
+    const size_t tile_codes = (size_t)64 * (K >> 1) / 16;  // uint4 per 64-row column tile
+    const size_t tile_scales = (size_t)64 * KG / 16;       // uint4 per 64-row scale block
+    const uint4* wc[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) wc[h] = reinterpret_cast<const uint4*>(w2_codes + (rlo + 8 * h) * (size_t)(K >> 1)) + t;
+    const uint4* sdsrc = reinterpret_cast<const uint4*>(w2_scales + ((size_t)e * N + col_cta + warp * 16) * (size_t)KG);
+    const int xr_r = tid >> 4, q = tid & 15;
+    const bool xv = tok0 + xr_r < tok1;
+    const int xpr = xv ? members[first + tok0 + xr_r] : 0;
+    const uint4* xs = reinterpret_cast<const uint4*>(xd + (size_t)xpr * K) + q;
+    const int G = nct * KG4;
+    int it = 0, ic = 0;  // tile and chunk of the next copy
+    auto issue = [&](int g) {
+        if (g < G) {
+            const int st = g % ST;
+            const size_t wo = (size_t)it * tile_codes + 4 * ic;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) cpa16(&sm.w[st][warp][0][h][lane], wc[h] + wo);
+            if (ic == 0)
+                for (int v = lane; v < KG; v += 32) cpa16(&sm.sd[it & 1][warp][v], sdsrc + it * tile_scales + v);
+            cpa16z(&sm.x[st][q & 3][4 * xr_r + (q >> 2)], xs + 16 * ic, xv);
+            if (++ic == KG4) {
+                ic = 0;
+                ++it;
+            }
+        }
+        cpa_commit();
+    };
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int g = 0; g < ST - 1; ++g) issue(g);
+    int tile = 0, c = 0;
+    for (int g = 0; g < G; ++g) {
+        cpa_wait<ST - 2>();
+        __syncthreads();
+        issue(g + ST - 1);
+        const int st = g % ST;
+        uint4 cw[2];
+        uint32_t cs[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            cw[h] = sm.w[st][warp][0][h][lane];
+            cs[h] = reinterpret_cast<const uint8_t*>(sm.sd[tile & 1][warp])[(h * 8 + gq) * KG + 4 * c + t] * 0x101u;
+        }
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+            const uint4 xa = sm.x[st][jj][lane];
+            uint32_t A[2][4];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) dq4_e2m1(u4_word(cw[h], jj), cs[h], A[h]);
+#pragma unroll
+            for (int j2 = 0; j2 < 2; ++j2)
+                mma_m16n8k16(acc, A[0][2 * j2], A[1][2 * j2], A[0][2 * j2 + 1], A[1][2 * j2 + 1], u4_word(xa, j2 * 2),
+                             u4_word(xa, j2 * 2 + 1));
+        }
+        if (++c == KG4) {
+            // tile done: acc [0] (col gq, token 2t), [1] (gq, 2t + 1), [2] (gq + 8, 2t), [3] (gq + 8, 2t + 1)
+            const int col0 = col_cta + tile * 64 + warp * 16;
+#pragma unroll
+            for (int s2 = 0; s2 < 2; ++s2) {
+                const int i = tok0 + 2 * t + s2;
+                if (i < tok1) {
+                    const int pr = members[first + i];
+                    y[(size_t)pr * N + col0 + gq] = acc[s2];
+                    y[(size_t)pr * N + col0 + gq + 8] = acc[2 + s2];
+                }
+            }
+            acc[0] = acc[1] = acc[2] = acc[3] = 0.f;
+            c = 0;
+            ++tile;
+        }
+    }
+    cpa_wait<0>();
+}
+
+#ifndef TK16_GU_ST
+#define TK16_GU_ST 3
+#endif
+#ifndef TK16_DN_ST
+#define TK16_DN_ST 3
+#endif
+#ifndef TK16_GU_MINB
+#define TK16_GU_MINB 1
+#endif
+#ifndef TK16_DN_MINB
+#define TK16_DN_MINB 1
+#endif
+#ifndef TK16_SGU_MINB
+#define TK16_SGU_MINB 5
+#endif
+#ifndef TK16_SDN_MINB
+#define TK16_SDN_MINB 5
+#endif
+constexpr int TK16_GU = TK16_GU_ST;
+constexpr int TK16_DN = TK16_DN_ST;
+
 }  // namespace dsv41_mxfp4
 
 // HBM-only token-tile kernels. Grid: (min(P, maxu + ceil(P / 8)), N / 64), Block: 128. Same arguments as gu_sc2.
@@ -3156,6 +3418,143 @@ DEF_GU_TK_SPLIT(tf_dsv41_mxfp4_gu_tk_split15, true, (128, 5))
 DEF_DN_TK_SPLIT(tf_dsv41_mxfp4_dn_tk_split, false)
 DEF_DN_TK_SPLIT(tf_dsv41_mxfp4_dn_tk_split15, true)
 
+// V16 split token-tile kernels: gu_tk_split15 / dn_tk_split15 (V15 Grace/HBM interleave, same Grace C2C tiles) with
+// the HBM tiles on tk_cta16, capped at 96 registers like gu_tk_split15. Same grids and arguments.
+namespace dsv41_mxfp4 {
+
+__device__ __forceinline__ void gu_tk_split16_body(
+    const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
+    const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
+    const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,
+    const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,
+    const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,
+    int hbm_e, int D, int I, float limit,
+    const int* __restrict__ active_ids, const int* __restrict__ active_count,
+    const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+    const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {
+    constexpr size_t TK_B = sizeof(TkSmem<true, TK16_GU>);
+    constexpr size_t HO_B = 4 * 8 * 32 * sizeof(uint4) + 4 * 8 * 160;
+    __shared__ __align__(16) uint8_t smem[TK_B > HO_B ? TK_B : HO_B];
+    pdl_wait();
+    int u, r0, yt;
+    if (!split_tile<true>(active_ids, member_cnt, active_count[0], hbm_e, I >> 5, I >> 6, u, r0, yt)) return;
+    const int cnt = member_cnt[u];
+    const int slot = active_ids[u];
+    if (slot >= hbm_e) {
+        host_gate_up_tile<true>(X, x_stride, top_k, host_w1_codes, host_w1_scales, host_w3_codes, host_w3_scales, D, I,
+                                limit, slot - hbm_e, cnt, member_off[u], members, xd,
+                                reinterpret_cast<uint4(*)[8][32]>(smem),
+                                reinterpret_cast<uint8_t(*)[8 * 160]>(smem + 4 * 8 * 32 * sizeof(uint4)), yt);
+    } else {
+        tk_cta16<true, TK16_GU>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, limit, slot, r0,
+                                min(cnt, r0 + TK_T), member_off[u], members, xd, nullptr, yt * 64,
+                                *reinterpret_cast<TkSmem<true, TK16_GU>*>(smem));
+    }
+    pdl_launch();
+}
+
+__device__ __forceinline__ void dn_tk_split16_body(
+    const __nv_bfloat16* __restrict__ xd,
+    const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
+    const uint8_t* __restrict__ host_w2_codes, const uint8_t* __restrict__ host_w2_scales,
+    int hbm_e, int I, int D,
+    const int* __restrict__ active_ids, const int* __restrict__ active_count,
+    const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+    const int* __restrict__ members, float* __restrict__ y) {
+    constexpr size_t TK_B = sizeof(TkSmem<false, TK16_DN>);
+    constexpr size_t HO_B = 4 * 576 * sizeof(uint4) + 4 * 8 * 72;
+    __shared__ __align__(16) uint8_t smem[TK_B > HO_B ? TK_B : HO_B];
+    pdl_wait();
+    int u, r0, yt;
+    if (!split_tile<true>(active_ids, member_cnt, active_count[0], hbm_e, D >> 5, D >> 6, u, r0, yt)) return;
+    const int cnt = member_cnt[u];
+    const int slot = active_ids[u];
+    if (slot >= hbm_e) {
+        host_down_tile<true>(xd, host_w2_codes, host_w2_scales, I, D, slot - hbm_e, cnt, member_off[u], members, y,
+                             reinterpret_cast<uint4(*)[576]>(smem),
+                             reinterpret_cast<uint8_t(*)[8 * 72]>(smem + 4 * 576 * sizeof(uint4)), yt);
+    } else {
+        tk_cta16<false, TK16_DN>(xd, 0, 1, w2_codes, w2_scales, w2_codes, w2_scales, I, D, 0.f, slot, r0,
+                                 min(cnt, r0 + TK_T), member_off[u], members, nullptr, y, yt * 64,
+                                 *reinterpret_cast<TkSmem<false, TK16_DN>*>(smem));
+    }
+    pdl_launch();
+}
+
+}  // namespace dsv41_mxfp4
+
+extern "C" __global__ void __launch_bounds__(128, TK16_SGU_MINB)
+tf_dsv41_mxfp4_gu_tk_split16(const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
+                             const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
+                             const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,
+                             const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,
+                             const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,
+                             int hbm_e, int D, int I, float limit,
+                             const int* __restrict__ active_ids, const int* __restrict__ active_count,
+                             const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+                             const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {
+    dsv41_mxfp4::gu_tk_split16_body(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, host_w1_codes,
+                                    host_w1_scales, host_w3_codes, host_w3_scales, hbm_e, D, I, limit, active_ids,
+                                    active_count, member_off, member_cnt, members, xd);
+}
+
+extern "C" __global__ void __launch_bounds__(128, TK16_SDN_MINB)
+tf_dsv41_mxfp4_dn_tk_split16(const __nv_bfloat16* __restrict__ xd,
+                             const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
+                             const uint8_t* __restrict__ host_w2_codes, const uint8_t* __restrict__ host_w2_scales,
+                             int hbm_e, int I, int D,
+                             const int* __restrict__ active_ids, const int* __restrict__ active_count,
+                             const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+                             const int* __restrict__ members, float* __restrict__ y) {
+    dsv41_mxfp4::dn_tk_split16_body(xd, w2_codes, w2_scales, host_w2_codes, host_w2_scales, hbm_e, I, D, active_ids,
+                                    active_count, member_off, member_cnt, members, y);
+}
+
+// V16 HBM-only token-tile kernels: gu_tk / dn_tk on tk_cta16 / tk_dn16. Same arguments; gate/up keeps gu_tk's grid,
+// down's grid y is D / (64 * nct) for nct 64-column tiles a CTA. GB300 (I = 1152 and 2304, Zipf 1.0, cold L2): a
+// 4-deep gate/up ring is 1-4% faster than 3-deep at R <= 37 and 1-3% slower at R >= 64 (gu_tk16s4 / gu_tk16); down
+// is fastest with 2 tiles a CTA at R <= 16 and 5 above (D = 5120: 159.8 instead of 185.0 us at R = 128, I = 1152).
+#define DEF_GU_TK16(NAME, ST)                                                                                         \
+    extern "C" __global__ void __launch_bounds__(128, TK16_GU_MINB) NAME(                                             \
+        const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,                                                 \
+        const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,                                  \
+        const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,                                  \
+        int D, int I, float limit,                                                                                    \
+        const int* __restrict__ active_ids, const int* __restrict__ active_count,                                     \
+        const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                       \
+        const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {                                            \
+        __shared__ dsv41_mxfp4::TkSmem<true, ST> sm;                                                                  \
+        dsv41_mxfp4::pdl_wait();                                                                                      \
+        int u, r0;                                                                                                    \
+        if (!dsv41_mxfp4::tk_tile(active_ids, member_cnt, active_count[0], 0x7fffffff, blockIdx.x, u, r0)) return;    \
+        dsv41_mxfp4::tk_cta16<true, ST>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, limit,    \
+                                        active_ids[u], r0, min(member_cnt[u], r0 + dsv41_mxfp4::TK_T), member_off[u], \
+                                        members, xd, nullptr, blockIdx.y * 64, sm);                                   \
+        dsv41_mxfp4::pdl_launch();                                                                                    \
+    }
+DEF_GU_TK16(tf_dsv41_mxfp4_gu_tk16, dsv41_mxfp4::TK16_GU)
+DEF_GU_TK16(tf_dsv41_mxfp4_gu_tk16s4, 4)
+
+__device__ int tf_dsv41_mxfp4_v16_ok = DSV41_F2S;  // 1 when the V16 kernels have the scaled F2FP decode (read at load)
+
+extern "C" __global__ void __launch_bounds__(128, TK16_DN_MINB)
+tf_dsv41_mxfp4_dn_tk16(const __nv_bfloat16* __restrict__ xd,
+                       const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
+                       int I, int D,
+                       const int* __restrict__ active_ids, const int* __restrict__ active_count,
+                       const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+                       const int* __restrict__ members, float* __restrict__ y) {
+    __shared__ dsv41_mxfp4::Tk16DnSmem<dsv41_mxfp4::TK16_DN> sm;
+    dsv41_mxfp4::pdl_wait();
+    int u, r0;
+    if (!dsv41_mxfp4::tk_tile(active_ids, member_cnt, active_count[0], 0x7fffffff, blockIdx.x, u, r0)) return;
+    const int nct = D / (64 * (int)gridDim.y);  // grid y: D / (64 * nct) column CTAs of nct 64-column tiles
+    dsv41_mxfp4::tk_dn16<dsv41_mxfp4::TK16_DN>(nct, xd, w2_codes, w2_scales, I, D, active_ids[u], r0,
+                                               min(member_cnt[u], r0 + dsv41_mxfp4::TK_T), member_off[u], members, y,
+                                               blockIdx.y * 64 * nct, sm);
+    dsv41_mxfp4::pdl_launch();
+}
+
 // --------------------------------------------------------------------------------------------------------------------
 // V13 low-R swap-AB decode kernels (R <= 8: every expert has at most 8 tokens, one n8 token tile). TF_DS_MXFP4_V13=0
 // keeps gu_sc1 / dn_sc1 and their split forms. On GB300 the one-warp sc1 CTAs at R = 1 are bound by each warp's
@@ -3221,7 +3620,7 @@ __device__ __forceinline__ void lo_start(const uint8_t* __restrict__ codes, cons
     for (int c = 0; c < ST - 1; ++c) lo_issue_w<ST>(codes, scales, K, N, e, row0, c, sm);
 }
 
-template <bool GU, int ST>
+template <bool GU, int ST, bool F2S = false>
 __device__ __forceinline__ void lo_run(
     const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, int K, int N, int e, int cnt, int first,
@@ -3262,20 +3661,37 @@ __device__ __forceinline__ void lo_run(
         const int st = c % ST;
         w0 = sm.w[st][0][lane];
         w1 = sm.w[st][1][lane];
-        s0 = ue8m0_to_bf16x2(sb[4 * c]);
-        s1 = ue8m0_to_bf16x2(sb[8 * KG + 4 * c]);
+        s0 = F2S ? sb[4 * c] * 0x101u : ue8m0_to_bf16x2(sb[4 * c]);
+        s1 = F2S ? sb[8 * KG + 4 * c] * 0x101u : ue8m0_to_bf16x2(sb[8 * KG + 4 * c]);
 #pragma unroll
         for (int k = 0; k < 4; ++k) xx[k] = sm.x[st][k][lane];
     };
     auto deq = [&](const uint4& w0, const uint4& w1, uint32_t s0, uint32_t s1, uint32_t (&A)[8][4]) {
+        if constexpr (F2S) {  // V16: scaled E2M1 conversion (bit-identical, see dq4_e2m1)
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const uint32_t wl = u4_word(w0, j >> 1) >> ((j & 1) * 16);
-            const uint32_t wh = u4_word(w1, j >> 1) >> ((j & 1) * 16);
-            A[j][0] = mul2(e2m1x2_to_bf16x2(wl), s0);
-            A[j][1] = mul2(e2m1x2_to_bf16x2(wh), s1);
-            A[j][2] = mul2(e2m1x2_to_bf16x2(wl >> 8), s0);
-            A[j][3] = mul2(e2m1x2_to_bf16x2(wh >> 8), s1);
+            for (int jj = 0; jj < 4; ++jj) {
+                uint32_t a0[4], a1[4];
+                dq4_e2m1(u4_word(w0, jj), s0, a0);
+                dq4_e2m1(u4_word(w1, jj), s1, a1);
+                A[2 * jj][0] = a0[0];
+                A[2 * jj][1] = a1[0];
+                A[2 * jj][2] = a0[1];
+                A[2 * jj][3] = a1[1];
+                A[2 * jj + 1][0] = a0[2];
+                A[2 * jj + 1][1] = a1[2];
+                A[2 * jj + 1][2] = a0[3];
+                A[2 * jj + 1][3] = a1[3];
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t wl = u4_word(w0, j >> 1) >> ((j & 1) * 16);
+                const uint32_t wh = u4_word(w1, j >> 1) >> ((j & 1) * 16);
+                A[j][0] = mul2(e2m1x2_to_bf16x2(wl), s0);
+                A[j][1] = mul2(e2m1x2_to_bf16x2(wh), s1);
+                A[j][2] = mul2(e2m1x2_to_bf16x2(wl >> 8), s0);
+                A[j][3] = mul2(e2m1x2_to_bf16x2(wh >> 8), s1);
+            }
         }
     };
     uint4 w0, w1, xc[4];
@@ -3293,7 +3709,7 @@ __device__ __forceinline__ void lo_run(
 
 // Gate/up: a CTA of 2 * TPC warps owns TPC column tiles of 16 columns; warp 2 * tile runs the gate matrix and
 // warp 2 * tile + 1 the up matrix. All threads of the CTA must call it (one CTA barrier).
-template <int ST, int TPC>
+template <int ST, int TPC, bool F2S = false>
 __device__ __forceinline__ void lo_gu_cta(
     const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
     const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
@@ -3307,7 +3723,7 @@ __device__ __forceinline__ void lo_gu_cta(
     const uint8_t* sbp = m ? w3_scales : w1_scales;
     float acc[4];
     lo_start<ST>(cb, sbp, D, I, e, col0, sm[warp]);
-    lo_run<true, ST>(X, x_stride, top_k, cb, sbp, D, I, e, cnt, first, members, col0, sm[warp], acc);
+    lo_run<true, ST, F2S>(X, x_stride, top_k, cb, sbp, D, I, e, cnt, first, members, col0, sm[warp], acc);
     if (m) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) xu[tile][k][lane] = acc[k];
@@ -3327,14 +3743,14 @@ __device__ __forceinline__ void lo_gu_cta(
 }
 
 // Down: after lo_start (issued before griddepcontrol.wait), one warp owns columns [col0, col0 + 16).
-template <int ST>
+template <int ST, bool F2S = false>
 __device__ __forceinline__ void lo_dn_finish(
     const __nv_bfloat16* __restrict__ xd, const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
     int I, int D, int e, int cnt, int first, const int* __restrict__ members, float* __restrict__ y, int col0,
     LoSmem<ST>& sm) {
     const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
     float acc[4];
-    lo_run<false, ST>(xd, 0, 1, w2_codes, w2_scales, I, D, e, cnt, first, members, col0, sm, acc);
+    lo_run<false, ST, F2S>(xd, 0, 1, w2_codes, w2_scales, I, D, e, cnt, first, members, col0, sm, acc);
 #pragma unroll
     for (int s2 = 0; s2 < 2; ++s2) {
         const int i = 2 * t + s2;
@@ -3351,7 +3767,7 @@ __device__ __forceinline__ void lo_dn_finish(
 // HBM-only low-R kernels (R <= 8). Gate/up grid: (maxu, I / 32), Block: 128, dynamic SMEM lo_gu_smem(ST) (two
 // 16-column tiles of a gate and an up warp). Down grid: (maxu, D / 32), Block: 64 (two 16-column warps). Same arguments
 // as gu_sc1 / dn_sc1.
-#define DEF_GU_LO(NAME, ST)                                                                                           \
+#define DEF_GU_LO(NAME, ST, F2S)                                                                                       \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                           \
         const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,                                                 \
         const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,                                  \
@@ -3366,33 +3782,38 @@ __device__ __forceinline__ void lo_dn_finish(
         dsv41_mxfp4::pdl_wait();                                                                                      \
         const int nact = active_count[0], cnt = member_cnt[u], e = active_ids[u], first = member_off[u];              \
         if (u >= nact || cnt <= 0) return;                                                                            \
-        dsv41_mxfp4::lo_gu_cta<ST, 2>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I,      \
+        dsv41_mxfp4::lo_gu_cta<ST, 2, F2S>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, \
                                              limit, e, cnt, first, members, xd, blockIdx.y * 32,                      \
                                              reinterpret_cast<dsv41_mxfp4::LoSmem<ST>*>(lo_dsm), xu);          \
         dsv41_mxfp4::pdl_launch();                                                                                    \
     }
-DEF_GU_LO(tf_dsv41_mxfp4_gu_lo4, 4)
-DEF_GU_LO(tf_dsv41_mxfp4_gu_lo3, 3)
+DEF_GU_LO(tf_dsv41_mxfp4_gu_lo4, 4, false)
+DEF_GU_LO(tf_dsv41_mxfp4_gu_lo3, 3, false)
+DEF_GU_LO(tf_dsv41_mxfp4_gu_lo4_16, 4, true)  // V16: scaled E2M1 decode (bit-identical)
+DEF_GU_LO(tf_dsv41_mxfp4_gu_lo3_16, 3, true)
 
-extern "C" __global__ void __launch_bounds__(64)
-tf_dsv41_mxfp4_dn_lo(const __nv_bfloat16* __restrict__ xd,
-                     const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
-                     int I, int D,
-                     const int* __restrict__ active_ids, const int* __restrict__ active_count,
-                     const int* __restrict__ member_off, const int* __restrict__ member_cnt,
-                     const int* __restrict__ members, float* __restrict__ y) {
-    __shared__ dsv41_mxfp4::LoSmem<dsv41_mxfp4::LO_DN_ST> sm[2];
-    // the expert map and the weights may be read before the wait (see 5. above); xd only after it
-    const int u = blockIdx.x;  // < maxu <= E
-    const int nact = active_count[0], cnt = member_cnt[u], e = active_ids[u], first = member_off[u];
-    if (u >= nact || cnt <= 0) return;
-    const int warp = threadIdx.x >> 5, col0 = blockIdx.y * 32 + warp * 16;
-    dsv41_mxfp4::lo_start<dsv41_mxfp4::LO_DN_ST>(w2_codes, w2_scales, I, D, e, col0, sm[warp]);
-    dsv41_mxfp4::pdl_wait();
-    dsv41_mxfp4::lo_dn_finish<dsv41_mxfp4::LO_DN_ST>(xd, w2_codes, w2_scales, I, D, e, cnt, first, members, y,
-                                                            col0, sm[warp]);
-    dsv41_mxfp4::pdl_launch();
-}
+#define DEF_DN_LO(NAME, F2S)                                                                                          \
+    extern "C" __global__ void __launch_bounds__(64) NAME(                                                            \
+        const __nv_bfloat16* __restrict__ xd,                                                                         \
+        const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,                                  \
+        int I, int D,                                                                                                 \
+        const int* __restrict__ active_ids, const int* __restrict__ active_count,                                     \
+        const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                       \
+        const int* __restrict__ members, float* __restrict__ y) {                                                     \
+        __shared__ dsv41_mxfp4::LoSmem<dsv41_mxfp4::LO_DN_ST> sm[2];                                                  \
+        /* the expert map and the weights may be read before the wait (see 5. above); xd only after it */             \
+        const int u = blockIdx.x; /* < maxu <= E */                                                                   \
+        const int nact = active_count[0], cnt = member_cnt[u], e = active_ids[u], first = member_off[u];              \
+        if (u >= nact || cnt <= 0) return;                                                                            \
+        const int warp = threadIdx.x >> 5, col0 = blockIdx.y * 32 + warp * 16;                                        \
+        dsv41_mxfp4::lo_start<dsv41_mxfp4::LO_DN_ST>(w2_codes, w2_scales, I, D, e, col0, sm[warp]);                   \
+        dsv41_mxfp4::pdl_wait();                                                                                      \
+        dsv41_mxfp4::lo_dn_finish<dsv41_mxfp4::LO_DN_ST, F2S>(xd, w2_codes, w2_scales, I, D, e, cnt, first, members,  \
+                                                              y, col0, sm[warp]);                                     \
+        dsv41_mxfp4::pdl_launch();                                                                                    \
+    }
+DEF_DN_LO(tf_dsv41_mxfp4_dn_lo, false)
+DEF_DN_LO(tf_dsv41_mxfp4_dn_lo16, true)  // V16: scaled E2M1 decode (bit-identical)
 
 // Split HBM3e + Grace NVLink-C2C low-R kernels (R <= 8). Grids and arguments as gu_sc1_split / dn_sc1_split: host
 // experts run the C2C staging tiles on every 32-column CTA; HBM experts run gu_lo's two 16-column gate/up tiles on
@@ -3440,7 +3861,7 @@ __device__ __forceinline__ bool lo_split_unit(int nact, int a0, int a1, int hbm_
     }
 }
 
-template <bool V15>
+template <bool V15, bool F2S = false>
 __device__ __forceinline__ void gu_lo_split_body(
     const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
     const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
@@ -3466,13 +3887,14 @@ __device__ __forceinline__ void gu_lo_split_body(
                                  limit, slot - hbm_e, cnt, first, members, xd, reinterpret_cast<uint4(*)[8][32]>(lo_dsm),
                                  reinterpret_cast<uint8_t(*)[8 * 160]>(lo_dsm + 4 * 8 * 32 * sizeof(uint4)), yt);
     } else {
-        lo_gu_cta<LO_GU_SPLIT_ST, 2>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, limit, slot, cnt,
-                                     first, members, xd, yt * 32, reinterpret_cast<LoSmem<LO_GU_SPLIT_ST>*>(lo_dsm), xu);
+        lo_gu_cta<LO_GU_SPLIT_ST, 2, F2S>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, limit,
+                                          slot, cnt, first, members, xd, yt * 32,
+                                          reinterpret_cast<LoSmem<LO_GU_SPLIT_ST>*>(lo_dsm), xu);
     }
     pdl_launch();
 }
 
-template <bool V15>
+template <bool V15, bool F2S = false>
 __device__ __forceinline__ void dn_lo_split_body(
     const __nv_bfloat16* __restrict__ xd,
     const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
@@ -3503,14 +3925,14 @@ __device__ __forceinline__ void dn_lo_split_body(
         auto& sm = reinterpret_cast<LoSmem<LO_DN_ST>*>(smem)[warp];
         lo_start<LO_DN_ST>(w2_codes, w2_scales, I, D, slot, col0, sm);
         pdl_wait();
-        lo_dn_finish<LO_DN_ST>(xd, w2_codes, w2_scales, I, D, slot, cnt, first, members, y, col0, sm);
+        lo_dn_finish<LO_DN_ST, F2S>(xd, w2_codes, w2_scales, I, D, slot, cnt, first, members, y, col0, sm);
     }
     pdl_launch();
 }
 
 }  // namespace dsv41_mxfp4
 
-#define DEF_GU_LO_SPLIT(NAME, V15)                                                                                    \
+#define DEF_GU_LO_SPLIT(NAME, V15, F2S)                                                                                \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                           \
         const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,                                                 \
         const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,                                  \
@@ -3522,15 +3944,16 @@ __device__ __forceinline__ void dn_lo_split_body(
         const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                       \
         const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {                                            \
         extern __shared__ __align__(16) uint8_t lo_dsm[];                                                             \
-        dsv41_mxfp4::gu_lo_split_body<V15>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales,              \
+        dsv41_mxfp4::gu_lo_split_body<V15, F2S>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales,         \
                                            host_w1_codes, host_w1_scales, host_w3_codes, host_w3_scales, hbm_e, D, I, \
                                            limit, active_ids, active_count, member_off, member_cnt, members, xd,      \
                                            lo_dsm);                                                                   \
     }
-DEF_GU_LO_SPLIT(tf_dsv41_mxfp4_gu_lo_split, false)
-DEF_GU_LO_SPLIT(tf_dsv41_mxfp4_gu_lo_split15, true)
+DEF_GU_LO_SPLIT(tf_dsv41_mxfp4_gu_lo_split, false, false)
+DEF_GU_LO_SPLIT(tf_dsv41_mxfp4_gu_lo_split15, true, false)
+DEF_GU_LO_SPLIT(tf_dsv41_mxfp4_gu_lo_split16, true, true)  // V16: V15 mapping + scaled E2M1 decode (bit-identical)
 
-#define DEF_DN_LO_SPLIT(NAME, V15)                                                                                    \
+#define DEF_DN_LO_SPLIT(NAME, V15, F2S)                                                                                \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                           \
         const __nv_bfloat16* __restrict__ xd,                                                                         \
         const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,                                  \
@@ -3539,11 +3962,12 @@ DEF_GU_LO_SPLIT(tf_dsv41_mxfp4_gu_lo_split15, true)
         const int* __restrict__ active_ids, const int* __restrict__ active_count,                                     \
         const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                       \
         const int* __restrict__ members, float* __restrict__ y) {                                                     \
-        dsv41_mxfp4::dn_lo_split_body<V15>(xd, w2_codes, w2_scales, host_w2_codes, host_w2_scales, hbm_e, I, D,       \
+        dsv41_mxfp4::dn_lo_split_body<V15, F2S>(xd, w2_codes, w2_scales, host_w2_codes, host_w2_scales, hbm_e, I, D,  \
                                            active_ids, active_count, member_off, member_cnt, members, y);             \
     }
-DEF_DN_LO_SPLIT(tf_dsv41_mxfp4_dn_lo_split, false)
-DEF_DN_LO_SPLIT(tf_dsv41_mxfp4_dn_lo_split15, true)
+DEF_DN_LO_SPLIT(tf_dsv41_mxfp4_dn_lo_split, false, false)
+DEF_DN_LO_SPLIT(tf_dsv41_mxfp4_dn_lo_split15, true, false)
+DEF_DN_LO_SPLIT(tf_dsv41_mxfp4_dn_lo_split16, true, true)  // V16: V15 mapping + scaled E2M1 decode (bit-identical)
 
 // --------------------------------------------------------------------------------------------------------------------
 // V14 Grace-split gate/up for R > 64 (TF_DS_MXFP4_V14=0 keeps gu_tk_split). Same grid and arguments as gu_tk_split:
