@@ -25,6 +25,7 @@ const inline_limit: u32 = 208;
 const send_inline = 1 << 3; // IBV_SEND_INLINE
 const collect_threads = 256;
 const chunk_min_bytes = 320 * 1024;
+const chunk4_min_bytes = 640 * 1024;
 const default_chunks = 2;
 const mtu_4096 = 5;
 const wc_recv_rdma_with_imm = 129;
@@ -172,6 +173,7 @@ pub const Ring = struct {
     s: Settings,
     gb300: bool,
     chunks: u32,
+    chunks_auto: bool,
     rank: u32,
     world: u32,
     hr: HostReg,
@@ -219,6 +221,7 @@ pub const Ring = struct {
             const mode = std.fmt.parseInt(u1, std.mem.span(value), 10) catch return error.BadInfo;
             s.chunk = mode != 0;
         }
+        const env_chunks = std.c.getenv("TF_RDMA_CHUNKS") != null;
         const requested_chunks = try envInt("TF_RDMA_CHUNKS", default_chunks);
         if (requested_chunks < 2 or requested_chunks > 4) return error.BadInfo;
         // Both ranks can stage a full gather before either begins collecting; keep two gathers' slots.
@@ -228,6 +231,7 @@ pub const Ring = struct {
             requested_chunks
         else
             0;
+        const chunks_auto = chunks != 0 and !env_chunks and s.slots >= 8;
         if (s.stage_blocks == 0) s.stage_blocks = if (gb300) 64 else 16;
         if (s.collect_blocks == 0) s.collect_blocks = if (gb300) 96 else 48;
         if (s.slots < 2 or s.slots > seqs.max_slots or s.max_bytes == 0 or s.max_bytes % 64 != 0) return error.BadInfo;
@@ -246,7 +250,7 @@ pub const Ring = struct {
         var scalars = try cuda.DeviceBuffer.alloc(d, if (s.probing) 16 + (4 + @as(usize, s.slots)) * 8 else 16);
         errdefer scalars.free();
         try scalars.fill8(0, null);
-        r.* = .{ .d = d, .verbs = verbs, .k = k, .s = s, .gb300 = gb300, .chunks = chunks, .rank = rank, .world = world, .hr = hr, .send = send, .recv = recv, .meta = meta, .scalars = scalars };
+        r.* = .{ .d = d, .verbs = verbs, .k = k, .s = s, .gb300 = gb300, .chunks = chunks, .chunks_auto = chunks_auto, .rank = rank, .world = world, .hr = hr, .send = send, .recv = recv, .meta = meta, .scalars = scalars };
         r.v = &r.verbs;
         errdefer for (r.nics[0..r.nd]) |*n| r.closeNic(n);
         for (devices) |name| {
@@ -342,9 +346,10 @@ pub const Ring = struct {
     }
 
     fn layout(r: *const Ring) u32 {
-        // Preserve the wire layout for disabled and two-chunk peers with the same crossover.
+        // Encode chunk crossover + chunking mode (auto 2/4-chunk vs fixed N-chunk) so peers must agree.
         const chunk_min: u32 = if (r.chunks != 0) chunk_min_bytes else 0;
-        return (chunk_min << 6) | ((r.chunks -| default_chunks) << 6) | 0x20 | r.s.slots;
+        const mode: u32 = if (r.chunks == 0) 0 else if (r.chunks_auto) 3 else (r.chunks -| default_chunks);
+        return (chunk_min << 6) | (mode << 6) | 0x20 | r.s.slots;
     }
 
     fn qpKinds(r: *const Ring) usize {
@@ -515,8 +520,14 @@ pub const Ring = struct {
         const vector_bytes: u64 = if (bf16) 32 else 16;
         const own_bytes = @as(u64, vectors) * vector_bytes;
         const own: DevicePtr = if (r.s.own_early) recv + r.rank * own_bytes else 0;
-        if (r.chunks != 0 and wire_bytes >= chunk_min_bytes) {
-            switch (r.chunks) {
+        const n_chunks: u32 = if (r.chunks == 0 or wire_bytes < chunk_min_bytes)
+            0
+        else if (r.chunks_auto and wire_bytes >= chunk4_min_bytes)
+            4
+        else
+            r.chunks;
+        if (n_chunks != 0) {
+            switch (n_chunks) {
                 2 => try r.gatherChunks(2, stream, send, recv, own, vectors, vector_bytes, bf16),
                 3 => try r.gatherChunks(3, stream, send, recv, own, vectors, vector_bytes, bf16),
                 4 => try r.gatherChunks(4, stream, send, recv, own, vectors, vector_bytes, bf16),
