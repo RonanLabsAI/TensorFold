@@ -4,7 +4,10 @@ const std = @import("std");
 const cuda = @import("cuda");
 
 /// What the forward's kernels launch from: our glue's functions.
-pub const Set = struct { glue: *const Kernels };
+pub const Set = struct {
+    glue: *const Kernels,
+    fast_b16: bool = false,
+};
 
 /// Our glm_glue.cu's functions.
 pub const Kernels = struct {
@@ -45,6 +48,7 @@ pub const Kernels = struct {
     bmm_d32s2: cuda.Function,
     bmm_d32s3: cuda.Function,
     bmm_d64s2: cuda.Function,
+    bmm_d64k128s3: cuda.Function,
     chunks_16: cuda.Function,
     chunks_32: cuda.Function,
     merge: cuda.Function,
@@ -55,6 +59,7 @@ pub const Kernels = struct {
         inline for (@typeInfo(Kernels).@"struct".field_names) |name| @field(k, name) = try m.function("tf_glm_" ++ name);
         try k.bmm_tile.allowDynamicShared(bmm_tile_smem);
         try k.bmm_tile1.allowDynamicShared(bmm_tile1_smem[1]);
+        try k.bmm_d64k128s3.allowDynamicShared(bmm_d64k128s3_smem);
         try k.chunks_16.allowDynamicShared(chunksSmem(16));
         try k.chunks_32.allowDynamicShared(chunksSmem(32));
         return k;
@@ -125,6 +130,8 @@ pub fn swiglu(set: Set, stream: cuda.Stream, gu: u64, out: u64, xs: u64, limit: 
     try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(w / block) }, .block = .{ .x = threads } }, stream, &a);
 }
 
+/// GB300 decode tile: 3 stages of 16 x and 64 w rows, 128 BF16 values a row.
+pub const bmm_d64k128s3_smem: u32 = 3 * (16 + 64) * 128 * 2;
 /// glm_glue_bmm.cuh's Tile::smem(f32) of tf_glm_bmm_tile: 3 stages of 128 x and 64 w rows, 64 bf16 a row.
 pub const bmm_tile_smem: u32 = 3 * (128 + 64) * 64 * 2;
 /// tf_glm_bmm_tile1's [bf16, fp32 out]: 3 stages of 128 x and 128 w rows, 32 bf16 a row, or the fp32 tile if larger.

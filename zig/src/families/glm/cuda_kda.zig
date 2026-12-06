@@ -15,11 +15,12 @@ pub const Kernels = struct {
     replay_layers: cuda.Function,
     prep: cuda.Function,
     step: cuda.Function,
+    step_decode: cuda.Function,
     out: cuda.Function,
 
     pub fn load(m: cuda.Module) !Kernels {
         var k: Kernels = undefined;
-        inline for (.{ "chain", "replay", "replay_layers", "prep", "step", "out" }) |name| @field(k, name) = try m.function("tf_glm_kda_" ++ name);
+        inline for (.{ "chain", "replay", "replay_layers", "prep", "step", "step_decode", "out" }) |name| @field(k, name) = try m.function("tf_glm_kda_" ++ name);
         return k;
     }
 };
@@ -36,6 +37,8 @@ pub const Chain = struct {
     conv_state: u64,
     conv_w: u64,
     state_in: u64,
+    fast_step: bool = false,
+    bank: u64 = 0, // if set, choose the input and output banks on the device
     a_log: u64,
     dt_bias: u64,
     norm_w: u64,
@@ -72,7 +75,8 @@ pub fn chain(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: 
         b.add(@as(c_int, @intCast(rows)));
         b.add(w.y);
         b.add(s.state_out);
-        try cuda.launch.launch(ks.step, .{ .grid = .{ .x = @intCast(c.heads), .y = dv / 4 / 8 }, .block = .{ .x = 8 * 32 } }, stream, &b);
+        b.add(c.bank);
+        try cuda.launch.launch(if (c.fast_step) ks.step_decode else ks.step, .{ .grid = .{ .x = @intCast(c.heads), .y = dv / 4 / 8 }, .block = .{ .x = 8 * 32 } }, stream, &b);
         var o: cuda.Args = .{};
         o.add(h);
         o.add(w.y);
@@ -97,6 +101,7 @@ pub fn chain(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: 
     a.add(c.lower);
     a.add(@as(c_int, @intCast(rows)));
     for ([_]u64{ s.out, s.state_out, s.k, s.v, s.g, s.b }) |v| a.add(v);
+    a.add(c.bank);
     try cuda.launch.launch(ks.chain, .{ .grid = .{ .x = @intCast(c.heads) }, .block = .{ .x = 1024 } }, stream, &a);
 }
 

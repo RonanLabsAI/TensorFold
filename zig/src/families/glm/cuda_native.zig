@@ -122,6 +122,10 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         .mtp = o.drafts,
         .settings = set,
         .gb300_opt = gb300_opt,
+        .graphs = !off("TF_GLM_GRAPHS"),
+        .fast_b16 = !off("TF_GLM_FAST_B16"),
+        .fast_kda = !off("TF_GLM_FAST_KDA"),
+        .graph_log = if (std.c.getenv("TF_GLM_GRAPH_LOG")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false,
         .overlap_moe = gb300_opt and !off("TF_GLM_GB300_OVERLAP"),
         .batch_mtp = gb300_opt and !off("TF_GLM_GB300_MTP_BATCH"),
     });

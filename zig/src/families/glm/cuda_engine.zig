@@ -7,6 +7,7 @@ const config = @import("config.zig");
 const shard = @import("cuda_shard.zig");
 const weights = @import("cuda_weights.zig");
 const fw = @import("cuda_forward.zig");
+const graphs = @import("cuda_graphs.zig");
 const ranks = @import("cuda_ranks.zig");
 const sampler = @import("cuda_sampler.zig");
 const heat = @import("heat");
@@ -17,6 +18,10 @@ pub const Options = struct {
     mtp: bool, // load the MTP head (drafts)
     settings: ranks.Settings,
     gb300_opt: bool = false,
+    graphs: bool = false,
+    graph_log: bool = false,
+    fast_b16: bool = false,
+    fast_kda: bool = false,
     overlap_moe: bool = false,
     batch_mtp: bool = false,
 };
@@ -31,7 +36,7 @@ pub const max_drafts = 3;
 pub const prompt_rows = fw.prefill_rows;
 
 /// A shared verify can hold 16 streams of 4 rows on one GB300.
-pub const max_shared = 16;
+pub const max_shared = graphs.max_streams;
 pub const shared_rows = max_shared * (1 + max_drafts);
 const legacy_max_shared = 8;
 
@@ -90,6 +95,9 @@ pub const Engine = struct {
     gb300_opt: bool = false, // single-rank GB300 dispatch, TF_GLM_GB300_OPT=0 restores the old path
     overlap_moe: bool = false,
     batch_mtp: bool = false,
+    graph_cache: graphs.Cache = .{},
+    fast_b16: bool = false,
+    fast_kda: bool = false,
     heat_gate: heat.Gate, // upstream's bands (off unless set), read before each prompt chunk on the gathered maximum
     shared_buf: cuda.DeviceBuffer, // one f64 every rank all-reduces to its maximum
     snaps: std.AutoHashMapUnmanaged(u64, Snap) = .empty, // kept prompt states by id (the same ids on every rank)
@@ -143,6 +151,10 @@ pub const Engine = struct {
         e.gb300_opt = o.gb300_opt;
         e.overlap_moe = o.overlap_moe;
         e.batch_mtp = o.batch_mtp;
+        e.fast_b16 = e.gb300_opt and o.fast_b16;
+        e.fast_kda = e.gb300_opt and o.fast_kda;
+        e.graph_cache.enabled = e.gb300_opt and o.graphs;
+        e.graph_cache.log = o.graph_log;
         var tools = e.m.tools();
         tools.parallel_pack = e.gb300_opt;
         e.w = try weights.load(gpa, io, d, stream, tools, checkpoint, c, share, layers, o.mtp);
@@ -176,6 +188,7 @@ pub const Engine = struct {
 
     pub fn deinit(e: *Engine) void {
         e.stream.synchronize() catch {};
+        e.graph_cache.deinit();
         var it = e.snaps.valueIterator();
         while (it.next()) |s| e.freeSnap(s);
         e.snaps.deinit(e.gpa);
@@ -206,7 +219,7 @@ pub const Engine = struct {
 
     fn view(e: *Engine, b: *fw.Buffers, out: *[1]fw.Rank) fw.Forward {
         out.* = .{.{ .w = &e.w, .st = &e.cur.st, .b = b }};
-        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = if (b == &e.bp or e.overlap_moe) &e.pieces else null, .split = e.settings.split, .kda_wide = e.settings.kda_wide };
+        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = if (b == &e.bp or e.overlap_moe) &e.pieces else null, .split = e.settings.split, .kda_wide = e.settings.kda_wide, .fast_b16 = e.fast_b16 and !b.prefill, .fast_kda = e.fast_kda and !b.prefill };
     }
 
     /// Binds slot `slot`'s sequence for the steps that follow, making it (a zeroed state) on first use.
@@ -232,6 +245,7 @@ pub const Engine = struct {
     fn free(e: *Engine, slot: usize) void {
         const q = e.seqs.items[slot] orelse return;
         e.stream.synchronize() catch {};
+        e.graph_cache.release(q.st.arena.buf.ptr);
         q.st.deinit();
         e.gpa.destroy(q);
         e.seqs.items[slot] = null;
@@ -415,7 +429,8 @@ pub const Engine = struct {
         var one: [1]fw.Rank = undefined;
         const f = e.view(&e.bd, &one);
         const at = e.cur.st.pos;
-        try f.run(@ptrCast(ids));
+        try f.stageVerify(@ptrCast(ids));
+        try e.graph_cache.run(&f, ids.len, .verify);
         e.cur.rows_at = e.bd.fnormed;
         try e.draw(e.bd.logits, ids.len, at + 1, out);
     }
@@ -438,8 +453,9 @@ pub const Engine = struct {
             rows += p.ids.len;
         }
         var one: [1]fw.Rank = .{.{ .w = &e.w, .st = segs[0].st, .b = b, .segs = segs[0..parts.len] }};
-        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = if (e.overlap_moe) &e.pieces else null, .split = e.settings.split, .kda_wide = e.settings.kda_wide };
-        try f.run(@ptrCast(ids[0..rows]));
+        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = if (e.overlap_moe) &e.pieces else null, .split = e.settings.split, .kda_wide = e.settings.kda_wide, .fast_b16 = e.fast_b16 and !b.prefill, .fast_kda = e.fast_kda and !b.prefill };
+        try f.stageVerify(@ptrCast(ids[0..rows]));
+        try e.graph_cache.run(&f, rows, .verify);
         var picked: [shared_rows]u32 = undefined;
         if (all_greedy) try e.greedyLocal(b.logits, picked[0..rows]);
         for (parts, segs[0..parts.len]) |p, g| {
@@ -478,13 +494,15 @@ pub const Engine = struct {
         var s0: usize = 0;
         while (s0 < next.len) : (s0 += fw.window_rows) {
             const part = next[s0..@min(next.len, s0 + fw.window_rows)];
-            try f.mtp(part, &.{hidden + s0 * D * 2});
+            try f.stageMtp(part, &.{hidden + s0 * D * 2});
+            try e.graph_cache.run(&f, part.len, .mtp);
             try e.cur.st.setMtpLen(e.stream, e.cur.st.mtp_len + part.len);
         }
         for (0..depth) |j| {
             try e.draw(e.bm.logits, 1, e.cur.st.pos + 1 + j, out[j..][0..1]);
             if (j + 1 < depth) {
-                try f.mtp(@ptrCast(out[j..][0..1]), &.{e.bm.fnormed});
+                try f.stageMtp(@ptrCast(out[j..][0..1]), &.{e.bm.fnormed});
+                try e.graph_cache.run(&f, 1, .mtp);
                 try e.cur.st.setMtpLen(e.stream, e.cur.st.mtp_len + 1);
                 e.cur.in_head += 1;
             }
@@ -531,7 +549,8 @@ pub const Engine = struct {
             var one: [1]fw.Rank = undefined;
             const f = e.view(b, &one);
             one[0].segs = segs[0..count];
-            try f.mtp(@ptrCast(ids[0..rows]), hidden[0..count]);
+            try f.stageMtp(@ptrCast(ids[0..rows]), hidden[0..count]);
+            try e.graph_cache.run(&f, rows, .mtp);
 
             for (active[0..count], segs[0..count]) |i, g| {
                 try g.st.setMtpLen(e.stream, g.st.mtp_len + g.rows);

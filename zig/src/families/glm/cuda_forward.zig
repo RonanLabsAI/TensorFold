@@ -157,10 +157,13 @@ pub const Forward = struct {
     exchange: Exchange,
     kda_wide: bool = true, // TF_GLM_KDA_DECODE_WIDE (the Python family's default): decode windows on KDA's three-kernel chain
     pieces: ?*const Pieces = null, // a prompt chunk's exchanges or decode's shared expert on a second stream
+    fast_b16: bool = false,
+    fast_kda: bool = false,
+    graph_banks: bool = false, // decode graph reads each sequence's current KDA bank on the device
     split: bool = true, // TF_GLM_PREFILL_REDUCE=split (the default with send/recv): each rank glues its own rows
 
     pub fn set(f: *const Forward) glue.Set {
-        return .{ .glue = &f.m.glue };
+        return .{ .glue = &f.m.glue, .fast_b16 = f.fast_b16 };
     }
 
     /// reduce.sums' gather: every rank's partial of `rows` rows into every rank's gathered buffer, rank order.
@@ -206,6 +209,7 @@ pub const Forward = struct {
             .kda => |k| {
                 const cur = st.cur[li];
                 var s = b.kda;
+                s.fast_step = f.fast_kda;
                 s.p = if (b.prefill) b.kproj else st.proj + li * st.proj_layer * 2;
                 s.saves.state_out = st.recAt(1 - cur, li);
                 if (!b.prefill) { // a window's saved rows stay with the layer until its commit
@@ -216,7 +220,11 @@ pub const Forward = struct {
                     s.saves.b = st.save_b + li * window_rows * st.heads * 4;
                 }
                 const conv = st.conv + li * 3 * st.conv_c * 2;
-                try kda_block.body(f.set(), &f.m.kda, f.stream, k, s, b.normed, c.hidden, rows, conv, st.recAt(cur, li), !b.prefill and f.kda_wide, b.prefill);
+                if (f.graph_banks) {
+                    s.bank = st.kda_bank_dev;
+                    s.saves.state_out = st.recAt(1, li);
+                }
+                try kda_block.body(f.set(), &f.m.kda, f.stream, k, s, b.normed, c.hidden, rows, conv, st.recAt(if (f.graph_banks) 0 else cur, li), !b.prefill and f.kda_wide, b.prefill);
                 if (out) |o| try kda_block.fill(f.set(), f.stream, k, s, 0, rows, o);
                 if (b.prefill) st.cur[li] = 1 - cur; // a prompt chunk keeps every row: the layer commits now
             },
@@ -442,6 +450,11 @@ pub const Forward = struct {
 
     /// forward.forward of `ids`: logits in b.logits; a prompt chunk's KDA layers committed, a window's at `commit`.
     pub fn run(f: *const Forward, ids: []const i32) !void {
+        try f.stageVerify(ids);
+        try f.verifyBody(ids.len);
+    }
+
+    pub fn stageVerify(f: *const Forward, ids: []const i32) !void {
         const R = ids.len;
         for (f.ranks) |r| {
             if (R == 0 or R > r.b.rows) return error.BadWindow;
@@ -452,6 +465,9 @@ pub const Forward = struct {
             } else try shared.begin(r, R);
             try f.d.check(f.d.api.cuMemcpyHtoDAsync_v2(r.b.ids, ids.ptr, R * 4, f.stream.handle), "cuMemcpyHtoDAsync");
         }
+    }
+
+    pub fn verifyBody(f: *const Forward, R: usize) !void {
         const c = &f.ranks[0].w.config;
         for (f.ranks) |r| try glue.embedB16(f.set(), f.stream, r.b.ids, r.w.embed, r.b.x, R, c.hidden, c.hc);
         var cut: [max_pieces][2]usize = undefined;
@@ -503,11 +519,15 @@ pub const Forward = struct {
 
     /// mtp.mtp_forward: caches from mtp_len, stream in b.mx, a window's draft logits in b.logits (prompt: no head).
     pub fn mtp(f: *const Forward, ids: []const i32, hidden: []const u64) !void {
+        try f.stageMtp(ids, hidden);
+        try f.mtpBody(ids.len);
+    }
+
+    pub fn stageMtp(f: *const Forward, ids: []const i32, hidden: []const u64) !void {
         const n = ids.len;
-        const c = &f.ranks[0].w.config;
-        const D: usize = c.hidden;
+        const D = f.ranks[0].w.config.hidden;
         for (f.ranks, 0..) |r, rank| {
-            const m = r.w.mtp orelse return error.NoMtpHead;
+            if (r.w.mtp == null) return error.NoMtpHead;
             const b = r.b;
             const solo = [_]Seg{.{ .st = r.st, .row0 = 0, .rows = n }};
             const segs = if (r.segs.len > 0) r.segs else &solo;
@@ -519,6 +539,17 @@ pub const Forward = struct {
                 const at = b.hin + g.row0 * D * 2;
                 if (h != at) try f.copy(f.stream, at, h, g.rows * D * 2);
             }
+        }
+    }
+
+    pub fn mtpBody(f: *const Forward, n: usize) !void {
+        const c = &f.ranks[0].w.config;
+        const D = c.hidden;
+        for (f.ranks) |r| {
+            const m = r.w.mtp.?;
+            const b = r.b;
+            const solo = [_]Seg{.{ .st = r.st, .row0 = 0, .rows = n }};
+            const segs = if (r.segs.len > 0) r.segs else &solo;
             try glue.embedB16(f.set(), f.stream, b.ids, r.w.embed, b.me, n, D, 1);
             for (segs) |g| {
                 if (g.st.mtp_len == 0) try f.d.check(f.d.api.cuMemsetD8Async(b.me + g.row0 * D * 2, 0, D * 2, f.stream.handle), "cuMemsetD8Async");
