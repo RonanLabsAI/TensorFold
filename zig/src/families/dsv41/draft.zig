@@ -7,8 +7,11 @@
 //! the sparse attention over the stream's 128 newest absorbed positions and its own block rows; wo_a's epilogue
 //! rotating wo_b's rows; the MoE at top 3 of the routed experts and the shared one), the Markov loop (markov.py: the
 //! vocabulary split over the ranks, the bias rows of 256 frequent tokens cached, each step's bests gathered) and the
-//! confidence head (one fp32 GEMV as torch issues it). The served L2 prefetch forks move no bytes and are left out; the
-//! RDMA gathers are NCCL all-gathers (the same bytes).
+//! confidence head (one fp32 GEMV as torch issues it). The served L2 prefetch forks move no bytes and are left out.
+//! The stages' partial gathers ride the fused BF16 RDMA ring on TP2 exactly as the target round's do
+//! (round.gatherDecode; TF_DS_DRAFT_RDMA=0 opts back to NCCL), falling back to the fp32 ring / NCCL gather past a
+//! ring slot; the Markov bests stay fp32 (their (value, index) pairs must stay exact) over the ring or neighbor
+//! gather they already had.
 const std = @import("std");
 const cuda = @import("cuda");
 const prompt = @import("prompt.zig");
@@ -26,6 +29,7 @@ const fp8_linear = @import("fp8_linear.zig");
 const mxfp4_experts = @import("mxfp4_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
 const draft2d = @import("draft2d.zig");
+const round = @import("round.zig"); // round.rdma_bf16: the resolved TF_RDMA_BF16 switch the stage gathers share
 
 const Engine = prompt.Engine;
 const Chunk = prompt.Chunk;
@@ -100,22 +104,53 @@ pub const Probe = struct {
 /// window's first position.
 pub const Item = struct { slot: usize, taps: u64, n: usize, start: usize };
 
-/// The per-step gather of the Markov loop's bests: [world, rows, 4] fp32 into dst.
+/// How a stage's fp32 partials [R, D] gather into [world, R, D]: the 2D pair gather on a four-node split, a local
+/// copy at world 1, the fused BF16 RDMA ring on TP2 (round.gatherDecode's exact convention), the fp32 gather
+/// (Engine.gatherF32: the RDMA ring when the slice fits a slot, else NCCL), or plain NCCL when the ring is
+/// opted out (TF_DS_DRAFT_RDMA=0).
+pub const StageGather = enum { pair, local, bf16_ring, f32, nccl };
+
+/// The stage gather's route for `count` fp32 a rank. The BF16 ring takes it only as round.gatherDecode does:
+/// TF_RDMA_BF16 resolved on, world 2 outside the 2D split, the count 8-aligned (gatherBf16 packs float4 pairs)
+/// and the BF16 payload inside one ring slot (`count <= max_bytes / 2`, the same guard; gatherPacked rechecks
+/// vectors * 16 <= max_bytes). A pass is at most max_rows (160) rows of D=5120: 819,200 fp32, a 1.6 MiB BF16
+/// payload against the 33 MiB slot (model.ring_bytes), and a served pass (16 streams x the 5-row block = 80
+/// rows) half that; anything past a slot falls to the fp32 gather, whose own slot guard falls to NCCL, so no
+/// pass size can overrun the ring. Pure host arithmetic on values fixed before capture, so a pass graph bakes
+/// the same route round's graphs bake for gatherBf16 (two kernel launches on the pass stream, no host sync).
+pub fn stageGather(world: usize, two: bool, ring_bytes: ?usize, count: usize, rdma: bool, bf16: bool) StageGather {
+    if (two) return .pair;
+    if (world == 1) return .local;
+    if (!rdma) return .nccl;
+    if (ring_bytes) |mb| {
+        if (bf16 and world == 2 and count % 8 == 0 and count <= mb / 2) return .bf16_ring;
+    }
+    return .f32;
+}
+
+/// The per-step gather of the Markov loop's bests: [world, rows, 4] fp32 into dst. It stays fp32 at every
+/// setting: each row is (value, index) pairs whose indices BF16 would round, and at rows * 16 bytes (512 B at
+/// most) the fp32 ring / neighbor gather is already latency-bound, not bandwidth-bound.
 const MarkovGather = struct {
     e: *const Engine,
     dst: u64,
+    nccl_only: bool = false, // TF_DS_DRAFT_RDMA=0 on TP2: the opt-out's NCCL, for a clean A/B of the ring
 
     fn run(ctx: *anyopaque, send: u64, rows: usize) anyerror!u64 {
         const g: *MarkovGather = @ptrCast(@alignCast(ctx));
-        if (g.e.two) |tw| if (tw.neighbor_gather) |ng| {
-            const neighbor = @import("neighbor.zig");
-            const bytes = try std.math.mul(usize, rows, 16);
-            if (neighbor.eligible(bytes)) {
-                try ng.gather(g.e.s, send, g.dst, bytes);
-                return g.dst;
-            }
-        };
-        try g.e.gatherF32(send, g.dst, rows * 4);
+        if (!g.nccl_only) {
+            if (g.e.two) |tw| if (tw.neighbor_gather) |ng| {
+                const neighbor = @import("neighbor.zig");
+                const bytes = try std.math.mul(usize, rows, 16);
+                if (neighbor.eligible(bytes)) {
+                    try ng.gather(g.e.s, send, g.dst, bytes);
+                    return g.dst;
+                }
+            };
+            try g.e.gatherF32(send, g.dst, rows * 4);
+            return g.dst;
+        }
+        try g.e.comm.allGather(send, g.dst, rows * 4, .f32, g.e.s);
         return g.dst;
     }
 };
@@ -254,6 +289,9 @@ pub const Drafter = struct {
     conf_pinned: ?[*]f32 = null,
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
+    // TF_DS_DRAFT_RDMA (read once in init, default on): the stages' gathers over the RDMA ring like the
+    // target round's; 0 puts every draft gather back on NCCL. Fixed before any pass graph captures.
+    draft_rdma: bool = true,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
     streams: usize = 0,
     steps: usize = 0,
@@ -291,6 +329,8 @@ pub const Drafter = struct {
         dr.out_pinned = null;
         dr.conf_pinned = null;
         dr.graphs = null;
+        dr.draft_rdma = if (std.c.getenv("TF_DS_DRAFT_RDMA")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        if (!dr.draft_rdma) std.log.info("dsv41: DSpark gathers on NCCL (TF_DS_DRAFT_RDMA=0)", .{});
         dr.rows = try a.take(6 * R * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
         dr.wlo = try a.take(8);
@@ -436,6 +476,21 @@ pub const Drafter = struct {
 
     fn row(dr: *const Drafter, i: usize) u64 {
         return dr.rows + i * max_rows * 8;
+    }
+
+    /// A stage's partials [R, D] fp32 gathered into [world, R, D] fp32 by stageGather's route: on TP2 with the
+    /// ring open and TF_RDMA_BF16 on, the fused BF16 ring gather exactly as round.gatherDecode calls it
+    /// (src and dst the same fixed fp32 buffers; the ring kernels narrow on stage and widen on collect, on the
+    /// pass stream, so a pass graph captures them as round's graphs do). Both ranks narrow the same partials
+    /// the same way, so the gathered rows agree bit for bit across ranks as the fp32 gather's did.
+    fn gatherStage(dr: *const Drafter, e: *const Engine, src: u64, dst: u64, R: usize, d: usize) !void {
+        const count = R * d;
+        switch (stageGather(e.world, e.two != null, if (e.ring) |r| r.s.max_bytes else null, count, dr.draft_rdma, round.rdma_bf16)) {
+            .pair => try e.two.?.pairGather(e, src, dst, R, d, 4),
+            .bf16_ring => try e.ring.?.gatherBf16(e.s, src, count, dst),
+            .nccl => try e.comm.allGather(src, dst, count, .f32, e.s),
+            .local, .f32 => try e.gatherF32(src, dst, count),
+        }
     }
 
     /// Drafter.absorb into slot `slot`'s view: the target's taps rows of positions start .. start + n - 1 (bf16
@@ -593,14 +648,14 @@ pub const Drafter = struct {
             try Probe.check(probe, .attn_ring, j, pool.rings[j]);
             try dr.attention(e, ch, pool, j, R);
             try Probe.check(probe, .attn_out, j, dr.pa);
-            if (e.two) |tw| try tw.pairGather(e, dr.pa, dr.ga, R, d, 4) else try e.gatherF32(dr.pa, dr.ga, R * d);
+            try dr.gatherStage(e, dr.pa, dr.ga, R, d);
             try Probe.check(probe, .attn_gather, j, dr.ga);
             pending = dr.ga;
             h = try dr.mix(e, h, &spare, &pending, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, R);
             try Probe.check(probe, .moe_in, j, dr.x);
             try dr.moe(e, ch, j, R);
             try Probe.check(probe, .moe_out, j, dr.pm);
-            if (e.two) |tw| try tw.pairGather(e, dr.pm, dr.gm, R, d, 4) else try e.gatherF32(dr.pm, dr.gm, R * d);
+            try dr.gatherStage(e, dr.pm, dr.gm, R, d);
             try Probe.check(probe, .moe_gather, j, dr.gm);
             pending = dr.gm;
             std.mem.swap(u64, &pre, &pre_f);
@@ -632,7 +687,7 @@ pub const Drafter = struct {
                 try dr.mk.pick(t, dr.mg, 2, dr.out, ts, N, i);
             }
         } else {
-            var g: MarkovGather = .{ .e = e, .dst = dr.mg };
+            var g: MarkovGather = .{ .e = e, .dst = dr.mg, .nccl_only = !dr.draft_rdma and e.two == null and e.world > 1 };
             try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run });
         }
         try Probe.check(probe, .markov, S, dr.out);
@@ -947,6 +1002,27 @@ test "draft depths and pass steps as multi.py takes them" {
     // ROUND_ROWS = 96 / 128 unlocks full k=5 drafts even at C16
     try std.testing.expectEqual(@as(usize, 5), depth(16, 5, 96));
     try std.testing.expectEqual(@as(usize, 5), depth(16, 5, 128));
+}
+
+test "stage gathers ride the BF16 ring on TP2 inside a slot, and fall back in order outside it" {
+    const mb: usize = 33 * 1024 * 1024; // model.ring_bytes
+    const d: usize = 5120; // the served hidden width
+    // served passes (16 streams x the 5-row block, and the 160-row ceiling) fit a slot at BF16 width
+    try std.testing.expectEqual(StageGather.bf16_ring, stageGather(2, false, mb, 80 * d, true, true));
+    try std.testing.expectEqual(StageGather.bf16_ring, stageGather(2, false, mb, max_rows * d, true, true));
+    try std.testing.expect(80 * d * 2 <= mb and max_rows * d * 2 <= mb); // the BF16 payloads, 0.8 and 1.6 MiB
+    // the slot guard's edge: exactly half the slot in fp32 count takes the ring, one float4 pair past it not
+    try std.testing.expectEqual(StageGather.bf16_ring, stageGather(2, false, mb, mb / 2, true, true));
+    try std.testing.expectEqual(StageGather.f32, stageGather(2, false, mb, mb / 2 + 8, true, true));
+    // an 8-unaligned count, TF_RDMA_BF16 off, or no ring: the fp32 gather (its own ring slot guard, else NCCL)
+    try std.testing.expectEqual(StageGather.f32, stageGather(2, false, mb, 80 * d + 4, true, true));
+    try std.testing.expectEqual(StageGather.f32, stageGather(2, false, mb, 80 * d, true, false));
+    try std.testing.expectEqual(StageGather.f32, stageGather(2, false, null, 80 * d, true, true));
+    // TF_DS_DRAFT_RDMA=0 bypasses the ring entirely; world 1 is local; the 2D split keeps its pair gather
+    try std.testing.expectEqual(StageGather.nccl, stageGather(2, false, mb, 80 * d, false, true));
+    try std.testing.expectEqual(StageGather.local, stageGather(1, false, null, 80 * d, true, true));
+    try std.testing.expectEqual(StageGather.pair, stageGather(2, true, mb, 80 * d, true, true));
+    try std.testing.expectEqual(StageGather.pair, stageGather(2, true, mb, 80 * d, false, true));
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).

@@ -63,12 +63,16 @@ pub const Rule = struct {
     overhead: std.ArrayList(Overhead) = .empty, // a shared round's ms past its forward, by streams (insertion order)
     greedy_ms: Table = .{}, // round_ms from greedy rounds alone: what greedy streams price by
     greedy_overhead: std.ArrayList(Overhead) = .empty, // overhead from rounds without a sampled stream
+    plain_overhead: std.ArrayList(Overhead) = .empty, // overhead from rounds that drafted nothing: what plain batches price by
+    greedy_plain_overhead: std.ArrayList(Overhead) = .empty, // plain_overhead from rounds without a sampled stream
 
     pub fn deinit(r: *Rule) void {
         r.round_ms.deinit(r.gpa);
         r.overhead.deinit(r.gpa);
         r.greedy_ms.deinit(r.gpa);
         r.greedy_overhead.deinit(r.gpa);
+        r.plain_overhead.deinit(r.gpa);
+        r.greedy_plain_overhead.deinit(r.gpa);
     }
 
     pub fn rates(r: *Rule, who: Who) ![]f64 {
@@ -188,8 +192,11 @@ pub const Rule = struct {
     }
 
     /// Python `_head_depth`: the next round's head drafts for a stream (0 when forced, 1 with a copy ahead).
+    /// Under `plain_guard` a node-probability head prices its lone depth like any other (depth: plain rounds
+    /// compete, probes included) instead of always drafting at least one; the node's chances still trim the
+    /// verify rows. Without the guard the node shortcut is unchanged.
     pub fn headDepth(r: *Rule, who: *const Who, budget: ?i64, probe: Probe) !i64 {
-        const d: i64 = if (who.finished) 0 else if (budget) |b| b else if (r.node_probabilities)
+        const d: i64 = if (who.finished) 0 else if (budget) |b| b else if (r.node_probabilities and !r.plain_guard)
             @min(@as(i64, r.most_drafts), @max(1, who.draft_room - 1))
         else
             try r.depth(who.*);
@@ -200,7 +207,7 @@ pub const Rule = struct {
 
     /// Head drafts for the streams of a shared round, sized by allocation over their chain chances.
     pub fn budgets(r: *Rule, whos: []Who, probe: Probe, sampled: bool, out: []i64) !void {
-        if (r.node_probabilities) {
+        if (r.node_probabilities and !r.plain_guard) {
             for (whos, out) |*w, *o| {
                 const inner = try r.headDepth(w, null, probe);
                 const granted: i64 = if (w.granted) |g| g else r.most_drafts;
@@ -226,6 +233,36 @@ pub const Rule = struct {
         const head: alloc.HeadCost = .{ .step_ms = r.mtp_step_ms, .batched = r.batched_heads };
         const counts = try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.fixedMs(whos.len, sampled), @max(whos.len, r.batch_rows), head);
         defer r.gpa.free(counts);
+        if (r.node_probabilities) {
+            // plain_guard with a node head (the path above took the guard off): allocation priced the verify
+            // rows, but its overhead is the drafted rounds' own (the draft pass inside it), which plain rounds
+            // do not pay. Price the batch plain against the batch drafted and draft nothing when plain wins:
+            // every stream at depth 0 but a probePlain probe now and then, so the round loop asks for no drafts
+            // and the backend runs no draft pass at all. When drafting pays, streams allocation left at 0 stay
+            // out (probes rejoin them) and the rest take the node's full depth as without the guard; their
+            // chances still trim the verify rows.
+            if (r.plainBatch(counts, probs, sampled)) {
+                for (whos, out) |*w, *o| {
+                    const st = &w.state.*.?;
+                    st.rounds += 1;
+                    o.* = try r.headDepth(w, @intFromBool(r.probePlain(st)), probe);
+                }
+                return;
+            }
+            for (whos, most, counts, out) |*w, m, c, *o| {
+                const st = &w.state.*.?;
+                st.rounds += 1;
+                if (c == 0) {
+                    o.* = try r.headDepth(w, @intFromBool(r.probePlain(st)), probe);
+                    continue;
+                }
+                st.plain = 0;
+                st.wait = r.k.depth_probe_every;
+                const granted: i64 = if (w.granted) |g| g else r.most_drafts;
+                o.* = try r.headDepth(w, @min(m, granted + r.k.draft_slack), probe); // m: the node's full depth
+            }
+            return;
+        }
         if (r.plain_guard) {
             // no draft where none pays; a probe after a growing run of plain rounds
             for (whos, counts) |w, *c| {
@@ -254,6 +291,46 @@ pub const Rule = struct {
         return o.ms;
     }
 
+    /// A plain batch's ms beyond its forward at exactly this many streams, from rounds that drafted nothing
+    /// (null: none measured yet at this count). Exact counts only: a lone stream's round reports no head time
+    /// apart from its forward, so its plain entry may carry a drafted round's head ms and must not price a
+    /// shared batch.
+    pub fn plainFixedMs(r: *const Rule, streams: usize, sampled: bool) ?f64 {
+        const list = if (sampled) r.plain_overhead.items else r.greedy_plain_overhead.items;
+        for (list) |o| if (o.streams == streams) return o.ms;
+        return null;
+    }
+
+    /// Whether a shared batch of node-probability streams runs plain: allocation's drafted batch (its counts'
+    /// expected tokens over the drafted rounds' measured overhead, draft pass included) fails to beat the
+    /// plain batch (the same streams' rows over a plain round's overhead) by plain_margin. Until a plain
+    /// round at this stream count is measured its overhead prices as 0, so a batch whose drafted margin is
+    /// thinner than its own overhead runs one plain round and measures it; from then on both sides are
+    /// measured. Allocation finding no paying draft is plain at any overhead.
+    fn plainBatch(r: *const Rule, counts: []const u32, probs: []const []const f64, sampled: bool) bool {
+        const n = counts.len;
+        if (n == 0) return true;
+        var rows: u64 = n;
+        var expected: f64 = @floatFromInt(n);
+        var steps: u64 = 0;
+        var deepest: u32 = 0;
+        var any = false;
+        for (counts, probs) |c, p| {
+            rows += c;
+            steps += c;
+            deepest = @max(deepest, c);
+            if (c > 0) any = true;
+            for (p[0..@min(c, p.len)]) |x| expected += x;
+        }
+        if (!any) return true;
+        const plain_fwd = r.shared_costs.get(@intCast(n)) orelse return false;
+        const draft_fwd = r.shared_costs.get(@intCast(rows)) orelse return false;
+        const head_ms = r.mtp_step_ms * @as(f64, @floatFromInt(if (r.batched_heads) deepest else steps));
+        const draft_ms = draft_fwd + r.fixedMs(n, sampled) + head_ms;
+        const plain_ms = plain_fwd + (r.plainFixedMs(n, sampled) orelse 0.0);
+        return expected / draft_ms <= r.k.plain_margin * (@as(f64, @floatFromInt(n)) / plain_ms);
+    }
+
     fn nearest(r: *const Rule, streams: usize, sampled: bool) ?Overhead {
         const list = if (sampled) r.overhead.items else r.greedy_overhead.items;
         if (list.len == 0) return null;
@@ -278,6 +355,11 @@ pub const Rule = struct {
         const fixed = if (extra - head_ms > 0.0) extra - head_ms else 0.0;
         try r.addOverhead(&r.overhead, streams, fixed, extra - fixed);
         if (!sampled) try r.addOverhead(&r.greedy_overhead, streams, fixed, extra - fixed);
+        if (head_ms == 0.0) {
+            // a round that drafted nothing (its budgets were all 0): its fixed ms prices plain batches
+            try r.addOverhead(&r.plain_overhead, streams, fixed, 0.0);
+            if (!sampled) try r.addOverhead(&r.greedy_plain_overhead, streams, fixed, 0.0);
+        }
     }
 
     fn addOverhead(r: *Rule, list: *std.ArrayList(Overhead), streams: u32, fixed: f64, head: f64) !void {
@@ -351,4 +433,149 @@ test "a shared round's drafts come out the same whichever depths its overhead wa
         try rule.budgets(&whos, probe, false, out);
     }
     try std.testing.expectEqualSlices(i64, &got[0], &got[1]);
+}
+
+// The GB300 lane's measured forward tables (dsv41: weights.tp1_round_ms on one station, draft.gb300_fp8_round_ms
+// on two), copied so the saturated-batch pricing below is checked against the served numbers, not a sketch.
+const tp1_ms = [_]f64{
+    9.4,  10.4, 11.1, 11.8, 12.8, 13.7, 14.6, 15.6, 16.5, 17.4, 18.4, 19.3, 20.2, 21.1, 22.1, 23.0,
+    23.7, 24.4, 25.1, 25.8, 26.4, 27.1, 27.8, 28.5, 29.2, 29.9, 30.6, 31.3, 31.9, 32.6, 33.3, 34.0,
+    34.7, 35.6, 36.5, 37.4, 38.3, 39.2, 40.1, 41.0, 41.8, 42.7, 43.6, 44.5, 45.4, 46.3, 47.2, 48.1,
+    49.0, 49.9, 50.8, 51.7, 52.6, 53.5, 54.4, 55.3, 56.1, 57.0, 57.9, 58.8, 59.7, 60.6, 61.5, 62.4,
+};
+const tp2_ms = [_]f64{
+    6.50,  6.80,  7.10,  7.40,  7.70,  8.00,  8.30,  8.60,  8.92,  9.25,  9.57,  9.90,  10.22, 10.55, 10.88, 11.20,
+    11.59, 11.99, 12.38, 12.77, 13.17, 13.56, 13.96, 14.35, 14.74, 15.14, 15.53, 15.93, 16.32, 16.71, 17.11, 17.50,
+    17.84, 18.19, 18.53, 18.88, 19.22, 19.56, 19.91, 20.25, 20.59, 20.94, 21.28, 21.62, 21.97, 22.31, 22.66, 23.00,
+    23.34, 23.69, 24.03, 24.38, 24.72, 25.06, 25.41, 25.75, 26.09, 26.44, 26.78, 27.12, 27.47, 27.81, 28.16, 28.50,
+    28.84, 29.19, 29.53, 29.88, 30.22, 30.56, 30.91, 31.25, 31.59, 31.94, 32.28, 32.62, 32.97, 33.31, 33.66, 34.00,
+    34.34, 34.69, 35.03, 35.38, 35.72, 36.06, 36.41, 36.75, 37.09, 37.44, 37.78, 38.12, 38.47, 38.81, 39.16, 39.50,
+    39.86, 40.22, 40.58, 40.94, 41.30, 41.66, 42.02, 42.38, 42.73, 43.09, 43.45, 43.81, 44.17, 44.53, 44.89, 45.25,
+    45.61, 45.97, 46.33, 46.69, 47.05, 47.41, 47.77, 48.12, 48.48, 48.84, 49.20, 49.56, 49.92, 50.28, 50.64, 51.00,
+};
+
+/// A node-probability rule on a GB300 table with measured plain and drafted overheads at `n` streams.
+const Gb300 = struct {
+    shared: Table = .{},
+    family: Table = .{},
+    rule: Rule = undefined,
+
+    fn setup(g: *Gb300, gpa: Allocator, table: []const f64, step_ms: f64) !void {
+        g.* = .{};
+        errdefer g.shared.deinit(gpa);
+        for (table, 1..) |ms, w| try g.shared.put(gpa, @intCast(w), ms);
+        errdefer g.family.deinit(gpa);
+        for (table[0..6], 1..) |ms, w| try g.family.put(gpa, @intCast(w), ms); // the window widths (pending + 5)
+        g.rule = .{ .gpa = gpa, .prior = &.{ 0.75, 0.75, 0.75, 0.75, 0.75 }, .most_drafts = 5, .family_costs = &g.family, .shared_costs = &g.shared, .mtp_step_ms = step_ms, .plain_guard = true, .node_probabilities = true, .batch_rows = @intCast(table.len), .batched_heads = true };
+    }
+
+    fn deinit(g: *Gb300, gpa: Allocator) void {
+        g.rule.deinit();
+        g.family.deinit(gpa);
+        g.shared.deinit(gpa);
+    }
+
+    /// One measured plain round at n streams, then enough drafted ones (rows_d rows, extra past forward) for
+    /// the blended fixed overhead to settle on the drafted value.
+    fn measure(g: *Gb300, n: u32, rows_d: u64, plain_extra: f64, draft_extra: f64, head_ms: f64) !void {
+        try g.rule.observeOverhead(n, n, g.shared.get(@intCast(n)).? + plain_extra, false, 0.0);
+        for (0..20) |_| try g.rule.observeOverhead(n, rows_d, g.shared.get(@intCast(rows_d)).? + draft_extra, false, head_ms);
+    }
+};
+
+test "plain overhead is recorded from rounds that drafted nothing, at their stream count alone" {
+    const gpa = std.testing.allocator;
+    var g: Gb300 = undefined;
+    try g.setup(gpa, &tp1_ms, 0.65);
+    defer g.deinit(gpa);
+    try std.testing.expect(g.rule.plainFixedMs(16, false) == null);
+    try g.rule.observeOverhead(16, 32, tp1_ms[31] + 12.0, false, 0.65); // drafted: no plain entry
+    try std.testing.expect(g.rule.plainFixedMs(16, false) == null);
+    try g.rule.observeOverhead(16, 16, tp1_ms[15] + 2.0, false, 0.0); // plain
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), g.rule.plainFixedMs(16, false).?, 1e-12);
+    // exact stream counts alone, and (as with overhead) a greedy plain round also prices sampled batches
+    try std.testing.expect(g.rule.plainFixedMs(15, false) == null and g.rule.plainFixedMs(15, true) == null);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), g.rule.plainFixedMs(16, true).?, 1e-12);
+}
+
+test "a saturated TP1 batch of 16 runs plain (every depth 0, so no draft pass), and probes bring drafts back" {
+    const gpa = std.testing.allocator;
+    var g: Gb300 = undefined;
+    try g.setup(gpa, &tp1_ms, 0.65); // one GB300: its per-step draft cost
+    defer g.deinit(gpa);
+    // at 16 streams a drafted round measures ~12 ms past its forward (the 80-row draft pass, absorb, host
+    // round trip) where a plain one measures ~2: on tp1_ms the drafted batch's expected tok/ms at 0.75
+    // acceptance cannot beat plain by the margin
+    try g.measure(16, 32, 2.0, 12.0, 0.65);
+    const No = struct {
+        fn copy(_: *anyopaque, _: *const Who) bool {
+            return false;
+        }
+    };
+    var unused: u8 = 0;
+    const probe: Probe = .{ .ptr = &unused, .copy = No.copy };
+    var states: [16]?State = @splat(null);
+    defer for (&states) |*s| if (s.*) |*x| x.deinit(gpa);
+    var whos: [16]Who = undefined;
+    for (&whos, &states) |*w, *s| w.* = .{ .state = s, .draft_room = 1000, .finished = false, .forced = false };
+    var out: [16]i64 = undefined;
+    try g.rule.budgets(&whos, probe, false, &out);
+    for (out) |o| try std.testing.expectEqual(@as(i64, 0), o);
+    // the plain run is probed: within a probe wait some round drafts 1 again, so a drop in load or a rise in
+    // acceptance is seen at once
+    var probed = false;
+    for (0..16) |_| {
+        try g.rule.budgets(&whos, probe, false, &out);
+        for (out) |o| probed = probed or o == 1;
+    }
+    try std.testing.expect(probed);
+}
+
+test "TP1 at 8 streams and TP2 at 16 keep drafting at full node depth on their tables" {
+    const gpa = std.testing.allocator;
+    const No = struct {
+        fn copy(_: *anyopaque, _: *const Who) bool {
+            return false;
+        }
+    };
+    var unused: u8 = 0;
+    const probe: Probe = .{ .ptr = &unused, .copy = No.copy };
+    // one GB300, 8 streams: the drafted overhead (~6 ms) still leaves the drafted batch ahead
+    {
+        var g: Gb300 = undefined;
+        try g.setup(gpa, &tp1_ms, 0.65);
+        defer g.deinit(gpa);
+        try g.measure(8, 16, 1.5, 6.0, 0.65);
+        var states: [8]?State = @splat(null);
+        defer for (&states) |*s| if (s.*) |*x| x.deinit(gpa);
+        var whos: [8]Who = undefined;
+        for (&whos, &states) |*w, *s| w.* = .{ .state = s, .draft_room = 1000, .finished = false, .forced = false };
+        var out: [8]i64 = undefined;
+        try g.rule.budgets(&whos, probe, false, &out);
+        for (out) |o| try std.testing.expectEqual(@as(i64, 5), o); // the node's full depth, as without the guard
+    }
+    // two GB300s, 16 streams: forward and pass both split, drafting stays well ahead
+    {
+        var g: Gb300 = undefined;
+        try g.setup(gpa, &tp2_ms, 0.55);
+        defer g.deinit(gpa);
+        try g.measure(16, 64, 1.5, 4.0, 1.65);
+        var states: [16]?State = @splat(null);
+        defer for (&states) |*s| if (s.*) |*x| x.deinit(gpa);
+        var whos: [16]Who = undefined;
+        for (&whos, &states) |*w, *s| w.* = .{ .state = s, .draft_room = 1000, .finished = false, .forced = false };
+        var out: [16]i64 = undefined;
+        try g.rule.budgets(&whos, probe, false, &out);
+        for (out) |o| try std.testing.expectEqual(@as(i64, 5), o);
+    }
+    // a lone stream prices through depth() under the guard and drafts deep on either table
+    for ([_][]const f64{ &tp1_ms, &tp2_ms }) |table| {
+        var g: Gb300 = undefined;
+        try g.setup(gpa, table, 0.6);
+        defer g.deinit(gpa);
+        var st: ?State = null;
+        defer if (st) |*s| s.deinit(gpa);
+        const who: Who = .{ .state = &st, .draft_room = 1000, .finished = false, .forced = false };
+        try std.testing.expect(try g.rule.headDepth(&who, null, probe) >= 3);
+    }
 }

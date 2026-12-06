@@ -586,6 +586,10 @@ pub const Lanes = struct {
             .shared_costs = self.sc[0..self.m.eng.round_rows],
             .draft_probabilities = drafting,
             .draft_streams = drafting,
+            // plain rounds compete with the DSpark pass: at saturation (a shared batch whose drafted rate
+            // cannot beat its plain rate on the measured overheads) every stream's depth is 0, draftFn asks
+            // for nothing and runs no pass, and probePlain probes bring drafting back when it pays again
+            .plain_guard = drafting,
         };
     }
 
@@ -991,6 +995,8 @@ pub const Lanes = struct {
             steps = @max(steps, depths[n]);
             n += 1;
         }
+        // every depth 0 (a plain batch at saturation): no pass runs and no wire frame is sent, so the round
+        // pays no draft ms at all and the followers (which act only on .pass frames) stay in step
         if (n == 0) return;
         // a pass runs block rows a stream through the decode window's linears (prompt.grouped: 128 rows at most), so
         // more streams than 128 / block (25 at the 5-row block) draft in passes of that many, each its own wire message
@@ -1623,4 +1629,20 @@ test "passCap: resume_rows below pass_from, then pass_rows" {
     try std.testing.expectEqual(@as(usize, model.resume_rows), ln.passCap(0));
     try std.testing.expectEqual(@as(usize, model.resume_rows), ln.passCap(3 * model.resume_rows));
     try std.testing.expectEqual(@as(usize, model.chunk_rows), ln.passCap(4 * model.resume_rows));
+}
+
+test "a drafting lane puts plain rounds in competition with the DSpark pass; without a drafter nothing changes" {
+    var m: Model = undefined;
+    var dr = std.mem.zeroes(draft.Drafter);
+    dr.n = 5;
+    m.dr = dr;
+    m.draft_ms = 0.55;
+    m.eng.round_rows = 128;
+    m.streams = 16;
+    var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &m, .peer = null };
+    const with = ln.facts();
+    try std.testing.expect(with.plain_guard and with.draft_probabilities and with.draft_streams and with.drafts == 5);
+    m.dr = null;
+    const without = ln.facts();
+    try std.testing.expect(!without.plain_guard and !without.draft_probabilities and !without.mtp);
 }
