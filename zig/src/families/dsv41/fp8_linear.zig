@@ -136,7 +136,8 @@ pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const exl3_linea
     for (calls) |c| {
         const l = c.layer;
         if (l.bf16 == 0 or c.x_dtype != .bf16 or c.x % 32 != 0 or @mod(c.ldx, 16) != 0 or
-            l.bf16 % 32 != 0 or l.k % 128 != 0 or l.n % bn != 0)
+            l.bf16 % 32 != 0 or l.k % 128 != 0 or l.n % bn != 0 or
+            c.rope != null or (l.k >= 4096 and l.n >= 5120))
         {
             uncached[n_uncached] = c;
             n_uncached += 1;
