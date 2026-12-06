@@ -6,8 +6,18 @@ const torch_ops = @import("cuda_torch_ops.zig");
 const train_ops = @import("cuda_train_ops.zig");
 const glue = @import("cuda_glue.zig");
 const parts = @import("cuda_wide.zig").wide_streams;
-/// Rows tf_plan_routed stages at most (nemotron_ops.cu pk).
-pub const plan_rows = 32; // a shared round's or batched draft's parts: nemotron_ops.cu PARTS
+/// The maximum shared decode width; stacks keep each stream's own window limit.
+pub const plan_rows = 32;
+const plan_max_pairs = 2048; // nemotron_ops.cu's PLAN_MAX_PAIRS
+const plan_max_experts = 1024;
+
+pub fn planRoutedFits(rows: usize, slots: usize, count: usize) bool {
+    return rows > 0 and slots > 0 and slots <= plan_max_pairs / rows and count > 0 and count <= plan_max_experts;
+}
+
+fn planRoutedBlock(count: usize) u32 {
+    return @intCast(std.math.ceilPowerOfTwoAssert(usize, @max(count, 128)));
+}
 
 /// Mangled names of the instantiations the copies in zig/kernels/cuda export (cuobjdump -symbols of each fatbin).
 const sym = struct {
@@ -454,14 +464,15 @@ pub const Ops = struct {
         return o.k.router.route(o.s, picks, pairs, count, tile, p);
     }
 
-    /// experts.route's plan over the routed slots alone (rows <= 16, experts <= 128): the shared halves run apart.
+    /// experts.route's plan over the routed slots alone: the shared halves run apart.
     pub fn planRouted(o: Ops, picks: u64, rows: usize, slots: usize, routed: usize, count: usize, tile: usize, p: Plan) !void {
-        if (rows > @as(usize, if (o.k.wide) plan_rows else 16) or slots > 8 or count > 128) return error.PlanTooWide; // pk: 32 rows on
+        if (rows > @as(usize, if (o.k.wide) plan_rows else 16)) return error.PlanTooWide;
+        if (!planRoutedFits(rows, slots, count)) return error.PlanTooWide;
         var a: cuda.Args = .{};
         a.add(picks);
         for ([_]usize{ rows, slots, routed, count, tile }) |v| a.add(int(v));
         for ([_]u64{ p.members, p.items, p.counts }) |v| a.add(v);
-        try o.go(o.k.plan_routed, .{ 1, 1, 1 }, 128, 0, &a);
+        try o.go(o.k.plan_routed, .{ 1, 1, 1 }, planRoutedBlock(count), 0, &a);
     }
 
     /// prefill_attention (head dim 128): q (rows, heads, 128) at positions p0.. against caches filled through them.
@@ -530,4 +541,13 @@ test "items follow the Python shapes" {
 test "ModelOpt's floor refuses every card below sm_80 and admits Ampere up, the cards without clusters included" {
     for ([_]u32{ 70, 75 }) |c| try std.testing.expect(modeloptRefusal(c) != null);
     for ([_]u32{ 80, 86, 89, 90, 100, 120, 121 }) |c| try std.testing.expect(modeloptRefusal(c) == null);
+}
+
+test "routed planner covers Lightning and wider expert counts" {
+    try std.testing.expect(planRoutedFits(16, 8, 128));
+    try std.testing.expect(planRoutedFits(32, 24, 512));
+    try std.testing.expectEqual(@as(u32, 128), planRoutedBlock(128));
+    try std.testing.expectEqual(@as(u32, 512), planRoutedBlock(384));
+    try std.testing.expect(!planRoutedFits(16, 129, 512));
+    try std.testing.expect(!planRoutedFits(16, 24, 1025));
 }

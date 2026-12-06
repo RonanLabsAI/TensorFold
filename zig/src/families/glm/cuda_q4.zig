@@ -23,15 +23,18 @@ pub const Kernels = struct {
     group: cuda.Function,
     pack_dense: cuda.Function,
     transpose: cuda.Function,
-    gb10: bool, // qmm_group_cuda's programmatic dependent launch: on for GB10 (sm_121)
+    gb10: bool, // qmm_group_cuda's programmatic dependent launch: on for GB10 (sm_121) and GB300 (sm_103)
 
     /// From the qmm_group and affine4_pack modules.
     pub fn load(group: cuda.Module, ops: cuda.Module, ctx: *const cuda.Context) !Kernels {
+        const major = try ctx.attribute(.compute_capability_major);
+        const minor = try ctx.attribute(.compute_capability_minor);
         const k: Kernels = .{
             .group = try group.function(group_symbol),
             .pack_dense = try ops.function("tf_pack_dense"),
             .transpose = try ops.function("tf_transpose_pad16"),
-            .gb10 = try ctx.attribute(.compute_capability_major) == 12 and try ctx.attribute(.compute_capability_minor) == 1,
+            // PDL only overlaps the launch (the kernel waits itself, cuda_pdl still gates sm_90+): same bits on either path.
+            .gb10 = (major == 12 and minor == 1) or (major == 10 and minor == 3),
         };
         try k.group.allowDynamicShared(group_smem);
         return k;

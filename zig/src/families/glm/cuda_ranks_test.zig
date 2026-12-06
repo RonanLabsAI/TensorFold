@@ -37,6 +37,27 @@ fn graphsTypo(name: [:0]const u8) ?[]const u8 {
     return null;
 }
 
+fn graphsOff(name: [:0]const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "TF_GLM_GRAPHS")) return "0";
+    return null;
+}
+
+test "GLM graphs: unset defaults on for GB300 (sm_103) alone; an explicit TF_GLM_GRAPHS wins either way" {
+    var problem: []const u8 = "";
+    const unset = try Settings.read(&ringed, &problem); // ringed names no TF_GLM_GRAPHS
+    try std.testing.expect(!unset.graphs and !unset.graphs_set);
+    try std.testing.expect(unset.graphsOn(103));
+    try std.testing.expect(!unset.graphsOn(121)); // GB10 keeps eager windows unless asked
+    try std.testing.expect(!unset.graphsOn(120));
+    try std.testing.expect(!unset.graphsOn(null));
+    const off = try Settings.read(&graphsOff, &problem);
+    try std.testing.expect(!off.graphs and off.graphs_set);
+    try std.testing.expect(!off.graphsOn(103)); // explicit 0 opts out on GB300
+    const on = try Settings.read(&fake, &problem); // fake names TF_GLM_GRAPHS=1
+    try std.testing.expect(on.graphs and on.graphs_set);
+    try std.testing.expect(on.graphsOn(121) and on.graphsOn(103)); // explicit 1 forces graphs anywhere
+}
+
 fn typo(name: [:0]const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "TF_GLM_DENSE_BITS")) return "abc";
     return null;

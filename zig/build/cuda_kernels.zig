@@ -113,7 +113,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "experts_bf16", .flags = &.{"-O3"} }, // ours: grouped bf16 experts on the plan, mma fragment blocks
     .{ .name = "experts_mxfp4", .flags = &.{"-O3"}, .native_fp = true }, // ours: grouped MXFP4 experts as stored, experts_bf16's chain
     .{ .name = "ergo", .flags = glue }, // ours: Amazon Ergo 1.1T norms, float64 interleaved RoPE, residual gate, EP router & post-expert norm
-    .{ .name = "nvfp4_experts", .flags = &.{"-O3"} }, // nvfp4/experts.cu's device code, the NVFP4 expert kernels
+    .{ .name = "nvfp4_experts", .flags = &.{"-O3"}, .native_fp = true }, // nvfp4/experts.cu's device code, the NVFP4 expert kernels
     .{ .name = "nvfp4_experts32", .flags = &.{"-O3"} }, // ours: GLM's routed experts at block 32 with csf0 scales
     .{ .name = "rank_sum", .flags = &.{"-O3"} }, // ours: the rank-order sum of a reduce-scatter (rank_scatter.zig)
     .{ .name = "lane_gemv", .flags = &.{"-O3"} }, // ours: qmm_group's arithmetic, a column tile's K slices in one CTA
@@ -302,8 +302,8 @@ test "profile: arch-specific kernels take sm_<n>a from sm_120 on, others plain, 
     try std.testing.expectEqual(@as(?Profile, null), profile(plain, Target.parse("75")));
 }
 
-test "native_fp units: fp8_experts, experts_mxfp4, qmmf and prompt16 (without the flag native-fp only skips)" {
-    const want = [_][]const u8{ "fp8_experts", "experts_mxfp4", "qmmf", "prompt16" };
+test "native_fp units: fp8_experts, experts_mxfp4, nvfp4_experts, qmmf and prompt16 (without the flag native-fp only skips)" {
+    const want = [_][]const u8{ "fp8_experts", "experts_mxfp4", "nvfp4_experts", "qmmf", "prompt16" };
     var seen: usize = 0;
     for (kernels) |k| {
         if (!k.native_fp) continue;
@@ -313,6 +313,19 @@ test "native_fp units: fp8_experts, experts_mxfp4, qmmf and prompt16 (without th
         } else return error.UnexpectedNativeFpUnit;
     }
     try std.testing.expectEqual(want.len, seen);
+}
+
+test "-Dnative-fp-decode -Dsm=103,120 builds every native_fp unit as sm_103a and sm_120a with the define" {
+    for (kernels) |raw| {
+        if (!raw.native_fp) continue;
+        const k = nativeFp(std.testing.allocator, raw, true);
+        defer std.testing.allocator.free(k.flags);
+        try std.testing.expectEqualStrings("-DTF_NATIVE_FP_DECODE", k.flags[k.flags.len - 1]);
+        try std.testing.expectEqual(Profile{ .number = 103, .arch_specific = true }, profile(k, Target.parse("103")).?);
+        try std.testing.expectEqual(Profile{ .number = 120, .arch_specific = true }, profile(k, Target.parse("120")).?);
+        // without the flag the same unit stays plain on sm_103
+        try std.testing.expectEqual(Profile{ .number = 103, .arch_specific = false }, profile(raw, Target.parse("103")).?);
+    }
 }
 
 test "native FP decode on sm_103 selects its architecture-specific image" {

@@ -6,13 +6,19 @@
 
 ## Summary
 
-Enabling `sm_103` in TensorFold's `hy4_flash` W8A16 CUDA family (`zig/src/families/hy4_flash/fp8/native.zig`) unlocks **Tencent `Hy4-flash-FP8`** (`267.4 GiB`, 512 routed LatentMoE experts, 1M context window, built-in 5-layer `DFly2` speculative decoding, and host-resident Engram tables) across **2× NVIDIA GB300 (`sm_103`)** linked over dual-rail RoCE v2 (`TF_TP_ROCE_FAST=1`, `NCCL 2.30.7`).
+Enabling `sm_103a` Swap-AB FP8 MoE experts (`fp8_experts.cu`), `sm_103a` `qmmf`/`prompt16` hardware FP8 decode (`cvt.rn.bf16x2.e4m3x2`), and `sm_103` admission in `hy4_flash` unlocks **Tencent `Hy4-flash-FP8`** (`267.4 GiB`, 512 routed LatentMoE experts, 1M context window, built-in 5-layer `DFly2` speculative decoding, and host-resident Engram tables) across **2× NVIDIA GB300 (`sm_103a`)** linked over dual-rail RoCE v2 (`TF_TP_ROCE_FAST=1`):
 
-- **Single-stream with built-in 5-layer `DFly2` + Hardware FP8 (`-Dnative-fp-decode`, `sm_103a` `cvt.rn.bf16x2.e4m3x2`):** **`175.5 tok/s` math** (**+15.8%** over SW FP8, **`4.36×`** vs upstream `2× GB10`), **`147.5 tok/s` code** (**+16.2%**), **`136.8 tok/s` chat** (**+16.3%**)
-- **Concurrent throughput (C8, `-Dnative-fp-decode`):** **`494.1 tok/s` aggregate** (`64.5 tok/s` median/stream, **+19.0%** over `415.1 tok/s` SW FP8)
-- **Software FP8 baseline (`DFly2` / plain):** `152.2` math / `128.3` code / `118.3` chat drafted (`72.6–72.7` plain), `415.1` C8 aggregate
-- **Memory per GB300:** **`80.10 GiB` model (`88.4 GiB` VRAM)** — leaving **`160.3 GiB` free per GPU** (with a `77.9 GiB` prompt cache + resident Engram in host RAM)
-- **Exactness:** **100% SHA-256 bit-exact match** across Hardware FP8 (`sm_103a`) == Software FP8 == Plain (`--no-drafts`) on every prompt (`code`, `chat`, `math`) plus repeat determinism
+- **Single-stream with built-in 5-layer `DFly2` + Fleet v2 `sm_103a` Swap-AB FP8:**
+  - **C1 Math:** **`208.56 tok/s`** (**`+18.9%`** over initial HW FP8 `175.46`, **`+37.6%`** over SW FP8 `151.52`, **`5.19×`** vs upstream `2× GB10`)
+  - **C1 Code:** **`179.41 tok/s`** (**`+21.6%`** over initial HW FP8 `147.54`, **`+41.2%`** over SW FP8 `127.02`)
+  - **C1 Chat:** **`159.36 tok/s`** (**`+16.5%`** over initial HW FP8 `136.82`, **`+35.4%`** over SW FP8 `117.67`)
+- **Concurrent throughput (`2× GB300 TP=2`):**
+  - **`DFly2` C2:** **`233.97 tok/s` aggregate** (`118.89` med/stream, **`+20.2%`** over `194.63`)
+  - **`DFly2` C4:** **`392.18 tok/s` aggregate** (`104.27` med/stream, **`+16.3%`** over `337.23`, **`+40.2%`** over SW FP8)
+  - **`DFly2` C8:** **`555.40 tok/s` aggregate** (`73.89` med/stream, **`+12.4%`** over `494.10`, **`+33.8%`** over SW FP8)
+  - **Plain (`--no-drafts`) C1 / C4 / C8:** **`96.62` C1** (**`+32.9%`** over `72.72`), **`323.64` C4** (**`+32.7%`**), **`568.74 tok/s` C8** (**`+37.0%`** over `415.06`!)
+- **Memory per GB300:** **`80.10 GiB` model (`88.4 GiB` VRAM)** — leaving **`160.3 GiB` free per GPU** (with resident Engram in host RAM)
+- **Exactness:** **100% SHA-256 bit-exact match** across Fleet v2 Swap-AB FP8 (`DFly2`) == Fleet v2 Plain (`--no-drafts`) == Initial HW FP8 == Software FP8 on every prompt (`code`, `chat`, `math`) plus repeat determinism
 
 ---
 
@@ -20,40 +26,39 @@ Enabling `sm_103` in TensorFold's `hy4_flash` W8A16 CUDA family (`zig/src/famili
 
 | Component | Configuration |
 | :--- | :--- |
-| GPUs | `2× NVIDIA GB300` (`sm_103`, `256,703 MiB` HBM3e each), 1 per DGX Station |
-| Interconnect | Dual-rail RoCE v2 RDMA (`NCCL 2.30.7`, `TF_TP_ROCE_FAST=1`, 1 poller, 150 ns stagger) |
-| Driver / CUDA | NVIDIA `595.99.02` / CUDA Driver API `13.2` |
+| GPUs | `2× NVIDIA GB300` (`sm_103a`, `256,703 MiB` HBM3e each), 1 per DGX Station |
+| Interconnect | Dual-rail RoCE v2 RDMA (`NCCL 2.32.3`, `TF_TP_ROCE_FAST=1`, `TF_TP_MAILBOX_MAX_KB=1024`) |
+| Driver / CUDA | NVIDIA `595.99.02` / CUDA `13.2` |
 | Checkpoint | `tencent/Hy4-flash-FP8` (`148` shards, `267.4 GiB`, full W8A16 precision `--precision full`) |
-| Engram & KV | `TF_HY4_ENGRAM_MODE=resident` (in host RAM), `TF_HY4_SHARD_REP=1`, paged `bf16` KV (`1,032 × 256`-tok pages, `3.59 GiB` arena) |
-| Context / Parallel | `--context 32768 --parallel 8` (loaded in `57.9 s`) |
+| Engram & KV | `TF_HY4_ENGRAM_MODE=resident` (host RAM), `TF_HY4_SHARD_REP=1`, paged `bf16` KV |
+| Context / Parallel | `--context 32768 --parallel 8` (loaded in `~63 s`, zero kernel overrides) |
 
 ---
 
 ## Benchmark Results (Greedy `temperature=0`, `max_tokens=256`)
 
-| Workload | Plain (`--no-drafts`) | `DFly2` (Same-Commit SW FP8) | **`DFly2` + Hardware FP8 (`-Dnative-fp-decode`, `sm_103a`)** | HW FP8 Gain | SHA-256 (16-hex, 100% Bit-Exact) |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| **C1 Code** (Zig ring buffer) | 72.62 tok/s | 127.02 tok/s (`128.26`) | **147.54 tok/s** | **+16.2%** | `67ef9378f940bcde` (exact) |
-| **C1 Chat** (RoCE v2 RDMA) | 72.68 tok/s | 117.67 tok/s (`118.25`) | **136.82 tok/s** | **+16.3%** | `f77bfe1aa763fe99` (exact + repeat) |
-| **C1 Math** (`7^100 mod 13`) | 72.72 tok/s | 151.52 tok/s (`152.21`) | **175.46 tok/s** | **+15.8%** | `04d7352c0444ac8d` (exact) |
-| **Prefill 1.7k** (`1,655` in + `32` out) | `0.608 s` wall | **`0.418 s` wall** | — | — | `2aa0afe38bb94d7f` (exact) |
-| **C2 Concurrent** (2 × 256 tok) | 135.90 tok/s agg | 173.14 tok/s agg | **194.63 tok/s agg** (`98.2` med) | **+12.4%** | Exact |
-| **C4 Concurrent** (4 × 256 tok) | 243.96 tok/s agg | 279.73 tok/s agg | **337.23 tok/s agg** (`89.7` med) | **+20.6%** | Exact |
-| **C8 Concurrent** (8 × 256 tok) | 415.06 tok/s agg | 415.10 tok/s agg | **494.10 tok/s agg** (`64.5` med) | **+19.0%** | Exact |
+| Workload | SW FP8 (`DFly2`) | Initial HW FP8 (`DFly2`) | **Fleet v2 `sm_103a` Swap-AB (`DFly2`)** | **Fleet v2 Plain (`--no-drafts`)** | Gain vs SW FP8 | SHA-256 (16-hex, 100% Bit-Exact) |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **C1 Code** (Zig ring buffer) | `127.02 tok/s` | `147.54 tok/s` | **`179.41 tok/s`** | `96.33 tok/s` | **`+41.2%`** (`+21.6%` vs HW v1) | `67ef9378f940bcde` (exact) |
+| **C1 Chat** (RoCE v2 RDMA) | `117.67 tok/s` | `136.82 tok/s` | **`159.36 tok/s`** | `96.62 tok/s` | **`+35.4%`** (`+16.5%` vs HW v1) | `f77bfe1aa763fe99` (exact + repeat) |
+| **C1 Math** (`7^100 mod 13`) | `151.52 tok/s` | `175.46 tok/s` | **`208.56 tok/s`** | `96.62 tok/s` | **`+37.6%`** (`+18.9%` vs HW v1) | `04d7352c0444ac8d` (exact) |
+| **C2 Concurrent** (2 × 256 tok) | `173.14 tok/s` | `194.63 tok/s` | **`233.97 tok/s`** (`118.9` med) | — | **`+35.1%`** (`+20.2%` vs HW v1) | Exact |
+| **C4 Concurrent** (4 × 256 tok) | `279.73 tok/s` | `337.23 tok/s` | **`392.18 tok/s`** (`104.3` med) | `323.64 tok/s` | **`+40.2%`** (`+16.3%` vs HW v1) | Exact |
+| **C8 Concurrent** (8 × 256 tok) | `415.10 tok/s` | `494.10 tok/s` | **`555.40 tok/s`** (`73.9` med) | **`568.74 tok/s`** | **`+33.8%`** (`+37.0%` plain!) | Exact |
 
-See [gb300-speedups.md](gb300-speedups.md) for the same-commit A/B comparison across all GB300 models.
+See [gb300-speedups.md](gb300-speedups.md) for the full Fleet v2 A/B breakdown across all GB300 models.
 
 ---
 
 ## Reproducible Launch Recipe
 
-Build `tensorfold-native` for `sm_103a` with hardware FP8 decode (`nvcc 13.2+`):
+Build `tensorfold-native` for `sm_103a` with hardware FP8/FP4 decode (`nvcc 13.2+`):
 
 ```bash
-zig build native -Dnvcc=/usr/local/cuda/bin/nvcc -Dtp-nvcc=/usr/local/cuda/bin/nvcc -Dsm=103,120 -Dnative-fp-decode=true
+zig build native -Dnvcc=/usr/local/cuda/bin/nvcc -Dtp-nvcc=/usr/local/cuda/bin/nvcc -Dsm=103,120 -Dnative-fp-decode=true -Doptimize=ReleaseFast
 ```
 
-Stage a shared 32-byte rank secret (`chmod 600 /path/to/rank.key`) on both hosts, then launch rank 1 and rank 0:
+Stage a shared 32-byte rank secret (`chmod 600 /path/to/rank.key`) on both hosts, then launch rank 1 and rank 0 (all `sm_103a` Swap-AB FP8 kernels are auto-enabled with zero overrides; opt out via `TF_SM103_EXPERTS=0 TF_SM103_QMMF=0`):
 
 **Node 1 (Rank 1):**
 
@@ -81,4 +86,4 @@ tensorfold-native serve /path/to/Hy4-flash-FP8 \
   --host 127.0.0.1 --port 8081 --context 32768 --parallel 8
 ```
 
-Add `--no-drafts` on both ranks to verify bit-exact parity against plain decoding.
+Add `--no-drafts` on both ranks for highest C8 batch throughput (`568.7 tok/s`) or to verify bit-exact parity against plain decoding.

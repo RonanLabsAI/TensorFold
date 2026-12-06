@@ -20,7 +20,8 @@ pub fn main(init: std.process.Init) !void {
     defer driver.close();
     var ctx = try cuda.Context.init(&driver, 0);
     defer ctx.deinit();
-    if (try ctx.capability() != 121) return error.NeedGb10;
+    const sm = try ctx.capability();
+    if (sm != 121 and sm != 103) return error.NeedGb10; // GB10 (sm_121) or GB300 (sm_103), as the family's admit
     var s = try cuda.Stream.init(&driver, true);
     defer s.deinit();
     var kernels = try model.Kernels.load(a, &driver);

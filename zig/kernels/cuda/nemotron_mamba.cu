@@ -182,7 +182,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_nemo_scan(const __nv_bfloat
 }
 
 // Shared-window copies of tf_nemo_conv and tf_nemo_scan (a shared body slowed a lone stream): stream k's buffers.
-constexpr int MAXSEG = 8;
+constexpr int MAXSEG = 16;
 struct ConvSegs {
     const __nv_bfloat16* P[MAXSEG];
     __nv_bfloat16* BASE[MAXSEG];
@@ -201,6 +201,8 @@ struct ScanSegs {
     __nv_bfloat16* Y[MAXSEG];
     int R[MAXSEG];
 };
+
+static_assert(sizeof(ConvSegs) == 704 && sizeof(ScanSegs) == 832);
 
 extern "C" __global__ void __launch_bounds__(256) tf_nemo_conv_segs(const ConvSegs sg, const float* __restrict__ CW, const float* __restrict__ CB,
                                                                       int PROJ, int XOFF, int CD, int RMAX) {

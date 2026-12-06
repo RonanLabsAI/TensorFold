@@ -19,6 +19,7 @@ const train_ops = @import("cuda_train_ops.zig");
 const lesson_route = @import("living").lesson_route;
 const heat = @import("heat");
 const seq_graphs = @import("cuda_seq_graphs.zig");
+const shared_draw = @import("cuda_shared_draw.zig");
 const prompt_rows = @import("cuda_prompt_rows.zig");
 const prompt_pass = @import("cuda_prompt.zig");
 const marks = @import("cuda_marks.zig");
@@ -99,6 +100,8 @@ pub const Engine = struct {
     serial: ?cuda.graph.Exec = null,
     windows: [2][state.max_rows + 1]?cuda.graph.Exec = @splat(@splat(null)), // [greedy, sampled]: argmax or sample.cu
     stats: seq_graphs.Stats = .{},
+    shared_graphs: seq_graphs.SharedCache = .{},
+    par_shared: bool = true,
     epoch: u32 = 0, // cuda_slide's recapture moves it on: other sequences capture their graphs again
     mask_bits: u64 = 0, // the grammar bits a masked window's graphs read (one place for every single-stream window)
     done: [lookahead]cuda.Event = undefined,
@@ -169,9 +172,12 @@ pub const Engine = struct {
         };
         e.k = try kern.Kernels.load(gpa, io, ctx, triton_dir);
         const wide = @import("cuda_wide.zig");
+        e.shared_graphs.enabled = opts.graphs and wide.enabled("TF_NEMO_SHARED_GRAPH");
+        e.par_shared = wide.enabled("TF_NEMO_PAR_SHARED");
+        e.c.fleet_batch = wide.enabled("TF_NEMO_GB300_BATCH") and wide.fleetAllowed(e.c, try ctx.capability(), opts.slide);
         e.c.wide_rounds = wide.on() and wide.allowed(e.c, e.k.gb10, opts.slide); // before any buffer
         e.k.wide = e.c.wide_rounds;
-        if (wide.on()) if (wide.refusal(e.c, e.k.gb10, opts.slide)) |why| std.log.warn("TF_NEMOTRON_WIDE_ROUNDS is set but rounds stay at 8 streams: {s}", .{why});
+        if (wide.on()) if (wide.refusal(e.c, e.k.gb10, opts.slide)) |why| std.log.warn("TF_NEMOTRON_WIDE_ROUNDS is set but its 32-row mode is unavailable: {s}", .{why});
         errdefer if (!keep_owner) e.k.deinit();
         if (e.c.format == .modelopt) {
             if (opts.slide) return error.SlideNeedsMlx; // the learner reads MLX 4-bit projections
@@ -275,10 +281,11 @@ pub const Engine = struct {
         for (1..state.windowRows(e.c) + 1) |r| set[r] = try e.record(.{ .window = .{ .rows = r, .feed = false } });
     }
 
-    /// What a graph runs: a verify window (with the serial feed or the sampled download), or one MTP head level.
+    /// A graph body: a single or shared verify window, or one MTP head level.
     pub const Body = union(enum) {
         window: struct { rows: usize, feed: bool, mask: Mask = .{} },
         head: struct { h: *Head, rows: usize, j: usize, vocab: @import("cuda_mtp.zig").Vocab },
+        shared: shared_draw.Round,
     };
 
     pub const record = seq_graphs.record;
@@ -311,6 +318,7 @@ pub const Engine = struct {
         e.snaps.deinit();
         e.spares.deinit();
         if (e.serial) |*g| g.deinit();
+        e.shared_graphs.deinit();
         seq_graphs.free(e.gpa, &e.own.graphs); // masked windows'
         for (&e.windows) |*set| for (set) |*g| if (g.*) |*x| x.deinit();
         if (e.seg) |*s| s.deinit();
@@ -414,7 +422,8 @@ pub const Engine = struct {
         f.tp = if (e.tp) |*g| g else null;
         f.vision = e.vision;
         f.audio = e.audio;
-        if (dump == null and (e.c.latent > 0 or (e.c.experts <= 128 and e.c.slots() <= 8))) f.side = e.side; // tf_plan_routed's bounds; a latent MoE plans without it
+        const forkable = e.c.latent > 0 or kern.planRoutedFits(state.sharedRows(e.c), e.c.slots(), e.c.experts);
+        if (dump == null and e.par_shared and forkable) f.side = e.side;
         return f;
     }
 
@@ -482,7 +491,7 @@ pub const Engine = struct {
         return mask.bits == e.mask_bits;
     }
 
-    /// Several streams' windows in one forward (eager): each stream's rows read its own caches, state and rule.
+    /// Several streams' windows in one forward: each stream's rows read its own caches, state and rule.
     pub fn verifyShared(e: *Engine, parts: []const Shared) !void {
         if (parts.len < 1 or parts.len > @import("cuda_wide.zig").streams(e.c)) return error.BadWindow;
         var total: usize = 0;
@@ -509,25 +518,18 @@ pub const Engine = struct {
             parts_f[k] = .{ .b = &views[k], .row0 = row0, .rows = p.rows, .sampled = e.sampling != null, .mask = p.mask, .slot = p.seq.slot, .untaught = p.seq.untaught };
             row0 += p.rows;
         }
-        var sd: [max_streams]@import("cuda_shared_draw.zig").SharedDraw = undefined;
+        var sd: [max_streams]shared_draw.SharedDraw = undefined;
         var draw_row: usize = 0;
         for (parts, 0..) |p, k| {
             sd[k] = .{ .sampling = p.seq.sampling, .pos = p.seq.pos, .rows = p.rows };
             e.draw_at[k] = @intCast(draw_row);
             draw_row += p.rows;
         }
-        var batch = if (parts.len > 1) @import("cuda_shared_draw.zig").batch(sd[0..parts.len], e.pinned, e.b.draw_rules, e.b.draw_meta, e.b.draw_tokens, pinDraw(e.c), pinDraw(e.c) + draw_rules_words) else null;
-        if (batch) |b| try @import("cuda_shared_draw.zig").upload(b, e.ops());
+        const batch = if (parts.len > 1) shared_draw.batch(sd[0..parts.len], e.pinned, e.b.draw_rules, e.b.draw_meta, e.b.draw_tokens, pinDraw(e.c), pinDraw(e.c) + draw_rules_words) else null;
+        if (batch) |b| try shared_draw.upload(b, e.ops());
         try e.copied.record(e.stream);
-        var f = e.forward(null);
-        f.batch = if (batch) |*b| b else null;
-        try f.windowSegs(parts_f[0..parts.len]);
         const slab = e.pinned.slice(u32)[pinDraw(e.c) + draw_rules_words + draw_meta_words ..][0..draw_row];
-        if (batch != null) {
-            try e.ops().download(std.mem.sliceAsBytes(slab), e.b.draw_tokens);
-        } else for (parts, 0..) |p, k| {
-            try e.ops().download(std.mem.sliceAsBytes(slab[e.draw_at[k]..][0..p.rows]), views[k].sampled);
-        }
+        try e.shared_graphs.run(e, .{ .segs = parts_f[0..parts.len], .batch = batch, .tokens = slab });
         try e.sampled_ready.record(e.stream);
         for (parts) |p| {
             e.bind(p.seq);

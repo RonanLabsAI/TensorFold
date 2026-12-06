@@ -50,9 +50,9 @@ pub const Fns = struct {
             .attn_chunk = try m[2].function("tf_nemo_attn_chunk"),
             .attn_chunk_pf = try m[2].function("tf_nemo_attn_chunk_pf"),
             .attn_merge = try m[2].function("tf_nemo_attn_merge"),
-            .kv_write_segs = try m[2].function("tf_nemo_kv_write_segs"),
-            .attn_chunk_segs = try m[2].function("tf_nemo_attn_chunk_segs"),
-            .attn_merge_segs = try m[2].function("tf_nemo_attn_merge_segs"),
+            .kv_write_segs = try m[2].function("tf_nemo_kv_write_segs_16"),
+            .attn_chunk_segs = try m[2].function("tf_nemo_attn_chunk_segs_16"),
+            .attn_merge_segs = try m[2].function("tf_nemo_attn_merge_segs_16"),
             .keyed = try m[3].function("tf_nemo_keyed_greedy"),
         };
     }
@@ -69,8 +69,8 @@ fn cdiv(a: usize, b: usize) usize {
 /// A stream's Mamba buffers in a shared window, at one layer: its projection rows and its own state.
 pub const MambaSeg = struct { proj: u64, base: u64, raw: u64, xc: u64, dt: u64, state: u64, meta: u64, y: u64, rows: usize };
 
-/// Streams one conv or scan launch takes (nemotron_mamba.cu's MAXSEG).
-pub const max_segs = 8;
+/// Streams one Nemotron conv, scan or attention launch takes.
+pub const max_segs = 16;
 
 const ConvSegs = extern struct { p: [max_segs]u64, base: [max_segs]u64, raw: [max_segs]u64, xc: [max_segs]u64, meta: [max_segs]u64, r: [max_segs]c_int };
 const ScanSegs = extern struct { p: [max_segs]u64, xc: [max_segs]u64, dt: [max_segs]u64, s: [max_segs]u64, meta: [max_segs]u64, y: [max_segs]u64, r: [max_segs]c_int };
@@ -95,6 +95,12 @@ fn rowsAt(r0: u64, at: Attn, b: [6]u64) [6]u64 {
 }
 
 const AttnSegs = extern struct { kc: [max_segs]u64, vc: [max_segs]u64, meta: [max_segs]u64, pt: [max_segs]u64, ps: i64, row0: [max_segs]c_int, n: c_int };
+
+comptime {
+    std.debug.assert(@sizeOf(ConvSegs) == 704 and @sizeOf(ConvSegs) + 32 <= cuda.Args.max_bytes);
+    std.debug.assert(@sizeOf(ScanSegs) == 832 and @sizeOf(ScanSegs) + 64 <= cuda.Args.max_bytes);
+    std.debug.assert(@sizeOf(AttnSegs) == 592 and @sizeOf(AttnSegs) + 60 <= cuda.Args.max_bytes);
+}
 
 /// The router's K slices and the shared bytes its block stages: 16 rows and 16 experts of one slice, padded a word.
 pub fn routerShape(d: usize) struct { sk: usize, shared: u32 } {

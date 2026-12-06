@@ -152,10 +152,45 @@ pub const Weight = struct {
     }
 };
 
-/// Whether TF_EXL3_GB300_PLAN=1 is active (152-SM GB300 EXL3 decode linear tiling).
+/// The plan-time device Linear.load probed (0: none probed yet, e.g. host tests): capability (major * 10 + minor) and SM count.
+var noted_sm: std.atomic.Value(u32) = .init(0);
+var noted_sms: std.atomic.Value(u32) = .init(0);
+
+/// Record the device `defaultPlan` sizes for; called by Linear.load once a context exists.
+pub fn noteDevice(sm: u32, sms: u32) void {
+    noted_sm.store(sm, .release);
+    noted_sms.store(sms, .release);
+}
+
+/// Note the current context's device from the driver (best effort: a failed probe keeps the stock plan).
+fn probeDevice(d: *const Driver) void {
+    var dev: abi.Device = 0;
+    var major: c_int = 0;
+    var minor: c_int = 0;
+    var sms: c_int = 0;
+    if (d.api.cuCtxGetDevice(&dev) != abi.success) return;
+    if (d.api.cuDeviceGetAttribute(&major, .compute_capability_major, dev) != abi.success) return;
+    if (d.api.cuDeviceGetAttribute(&minor, .compute_capability_minor, dev) != abi.success) return;
+    if (d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev) != abi.success) return;
+    if (major < 0 or minor < 0 or sms < 0) return;
+    noteDevice(@intCast(major * 10 + minor), @intCast(sms));
+}
+
+/// The unset-env default for the 152-SM plan: on GB300 (sm_103) alone; with no capability known, 120+ SMs stand in for it.
+/// A known non-103 capability stays off however many SMs it has, so sm_120/sm_121 plans never change.
+pub fn gb300PlanDefault(sm: ?u32, sms: ?u32) bool {
+    if (sm) |s| return s == 103;
+    if (sms) |n| return n >= 120;
+    return false;
+}
+
+/// Whether the 152-SM GB300 EXL3 decode linear tiling is active: TF_EXL3_GB300_PLAN=1 forces it on, =0 (or any other
+/// set value) forces it off, and unset it follows the probed device (`gb300PlanDefault`: on for sm_103, off elsewhere).
 pub fn gb300PlanEnabled() bool {
-    const v = platform.c.getenv("TF_EXL3_GB300_PLAN") orelse return false;
-    return std.mem.eql(u8, std.mem.span(v), "1");
+    if (platform.c.getenv("TF_EXL3_GB300_PLAN")) |v| return std.mem.eql(u8, std.mem.span(v), "1");
+    const sm = noted_sm.load(.acquire);
+    const sms = noted_sms.load(.acquire);
+    return gb300PlanDefault(if (sm == 0) null else sm, if (sms == 0) null else sms);
 }
 
 /// High-SM (152-SM GB300) launch plan for one EXL3 linear shape.
@@ -187,7 +222,7 @@ pub fn planGb300(k: usize, n: usize) Plan {
     return .{ .sk = @intCast(sk), .wk = @intCast(wk) };
 }
 
-/// Default launch plan for one shape: 152-SM GB300 plan when TF_EXL3_GB300_PLAN=1, else stock plan.
+/// Default launch plan for one shape: the 152-SM GB300 plan when `gb300PlanEnabled` (sm_103 by default), else the stock plan.
 pub fn defaultPlan(k: usize, n: usize) Plan {
     if (gb300PlanEnabled()) return planGb300(k, n);
     return plan(k, n, 192, 8);
@@ -242,6 +277,7 @@ pub const Linear = struct {
         }
         l.group = .{ try l.mod.function("tf_exl3_group_8_2_4"), try l.mod.function("tf_exl3_group_8_2_8") };
         l.rot_group = try l.mod.function("tf_exl3_rot_group");
+        probeDevice(d); // defaultPlan's GB300 tiling follows this device unless TF_EXL3_GB300_PLAN says otherwise
         l.pdl = dependentLaunches(d); // sm_90 and newer; the kernels' waits compile to nothing below
         if (platform.c.getenv("TF_EXL3_PDL")) |v| l.pdl = !std.mem.eql(u8, std.mem.span(v), "0");
         return l;
@@ -534,6 +570,18 @@ test "planGb300 scales narrow and mid-width shapes for 152-SM GB300" {
     try std.testing.expectEqual(@as(@TypeOf(planGb300(0, 0)), .{ .sk = 16, .wk = 8 }), planGb300(6144, 256));
     try std.testing.expectEqual(@as(@TypeOf(planGb300(0, 0)), .{ .sk = 16, .wk = 4 }), planGb300(6144, 4096));
     try std.testing.expectEqual(@as(@TypeOf(planGb300(0, 0)), .{ .sk = 8, .wk = 4 }), planGb300(4096, 6144));
+}
+
+test "gb300PlanDefault: sm_103 alone, 120+ SMs only when capability is unknown, sm_120/sm_121 never" {
+    try std.testing.expect(gb300PlanDefault(103, 152)); // GB300
+    try std.testing.expect(gb300PlanDefault(103, null));
+    try std.testing.expect(!gb300PlanDefault(121, 48)); // GB10 keeps the stock plan
+    try std.testing.expect(!gb300PlanDefault(120, 188)); // a wide sm_120 keeps it too, SM count notwithstanding
+    try std.testing.expect(!gb300PlanDefault(90, 132));
+    try std.testing.expect(gb300PlanDefault(null, 152)); // capability unknown: 120+ SMs stand in
+    try std.testing.expect(gb300PlanDefault(null, 120));
+    try std.testing.expect(!gb300PlanDefault(null, 119));
+    try std.testing.expect(!gb300PlanDefault(null, null)); // nothing probed (host tests): the stock plan
 }
 
 test "the stored and strips strides of one layout" {

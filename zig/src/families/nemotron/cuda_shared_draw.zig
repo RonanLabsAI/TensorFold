@@ -39,3 +39,21 @@ pub fn upload(b: forward.Batch, ops: anytype) !void {
     try ops.upload(b.rules, b.host_rules);
     try ops.upload(b.meta, std.mem.sliceAsBytes(b.host_meta));
 }
+
+/// The graph records the forward and its download. Uploads stay on the caller's stream before replay.
+pub const Round = struct {
+    segs: []const forward.Seg,
+    batch: ?forward.Batch,
+    tokens: []u32,
+
+    pub fn run(round: Round, e: *@import("cuda_engine.zig").Engine) !void {
+        var f = e.forward(null);
+        f.batch = if (round.batch) |*b| b else null;
+        try f.windowSegs(round.segs);
+        if (round.batch) |b| {
+            try e.ops().download(std.mem.sliceAsBytes(round.tokens), b.tokens);
+        } else for (round.segs) |seg| {
+            try e.ops().download(std.mem.sliceAsBytes(round.tokens[seg.row0..][0..seg.rows]), seg.b.sampled);
+        }
+    }
+};

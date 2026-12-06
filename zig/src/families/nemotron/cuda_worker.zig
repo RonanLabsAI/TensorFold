@@ -411,7 +411,7 @@ pub fn serve(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: 
     const loaded = content.?;
     content = null;
     try load_cache.finishAfter(.{ io, try loaded.finish() }, cuda.tp_watch.ready);
-    const follower: Follower = .{ .link = .{ .g = &g, .s = stream, .peer = 0 }, .ops = ops, .side = side, .shared_plans = shared_plans, .scratch = scratch, .c = c, .out = out };
+    const follower: Follower = .{ .link = .{ .g = &g, .s = stream, .peer = 0 }, .ops = ops, .side = if (@import("cuda_wide.zig").enabled("TF_NEMO_PAR_SHARED")) side else null, .shared_plans = shared_plans, .scratch = scratch, .c = c, .out = out };
     const n = try follow(&follower, c, layers.blocks, layers.mtp, first, long);
     cuda.tp_watch.ended();
     try stream.synchronize();

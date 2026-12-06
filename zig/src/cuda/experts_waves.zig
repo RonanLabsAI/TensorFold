@@ -26,6 +26,7 @@ pub fn pick(gate: bool, items: usize, nb: usize, half: usize, classic: usize) ?u
 
 /// Nvfp4Experts.run's outputs, bit for bit: SwiGLU gate-up and fp32 down here, other epilogues through run.
 pub fn run(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
+    if (e.sm103.get() != null) return e.run(s, epi, in, l, p, out, items, skip);
     const gate = epi == .up;
     if ((gate and l.relu2) or (!gate and epi != .down_f32)) return e.run(s, epi, in, l, p, out, items, skip);
     const nb = (if (gate) l.width else l.dims) / Nvfp4Experts.cols;

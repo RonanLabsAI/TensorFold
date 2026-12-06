@@ -1,12 +1,25 @@
-//! TF_MINIMAX_GRAPHS=1: a one-stream decode verify window as a CUDA graph, recorded each round and updated in place.
+//! TF_MINIMAX_GRAPHS: a one-stream decode verify window as a CUDA graph, recorded each round and updated in place.
+//! On by default on GB300 (sm_103, bit-exact +4-6% on 2x GB300); TF_MINIMAX_GRAPHS=0 opts out, =1 forces it anywhere.
 const std = @import("std");
 const cuda = @import("cuda");
 const fw = @import("cuda_forward.zig");
 const gc = cuda.graph_cache;
 
-/// The switch; default off. The startup check refused every malformed value already, so a plain default stands here.
+/// The switch as set; default off. The startup check refused every malformed value already, so a plain default stands here.
 pub fn on() bool {
     return @import("sys").environment.read(bool, "TF_MINIMAX_GRAPHS", false) catch false;
+}
+
+/// The unset-env default by capability: on for GB300 (sm_103) alone; every other device keeps eager windows.
+pub fn defaultFor(sm: ?u32) bool {
+    return sm != null and sm.? == 103;
+}
+
+/// The switch for `f`'s device: an explicit TF_MINIMAX_GRAPHS wins (0 opts out on GB300, 1 forces graphs anywhere);
+/// unset, it follows `defaultFor` the forward's capability.
+fn enabled(f: *const fw.Forward) bool {
+    if (@import("sys").c.getenv("TF_MINIMAX_GRAPHS") != null) return on();
+    return defaultFor(f.d.currentCapability() catch null);
 }
 
 /// A window's launches, beside the arguments each refresh takes again: rows, sparse attention (index blocks), taps.
@@ -39,7 +52,7 @@ pub const Graphs = struct {
     /// `f.run(ids, segs)`: with the switch on and an eligible window, its launches through the graph cache.
     pub fn run(g: *Graphs, gpa: std.mem.Allocator, f: *const fw.Forward, ids: []const i32, segs: []const fw.Seg) !void {
         if (g.off or !eligible(f, segs)) return f.run(ids, segs);
-        if (g.state == null and !on()) { // read once, at the first eligible window
+        if (g.state == null and !enabled(f)) { // read once, at the first eligible window
             g.off = true;
             return f.run(ids, segs);
         }
@@ -95,6 +108,14 @@ const Agreement = struct {
         return v == 1;
     }
 };
+
+test "MiniMax graphs: unset, GB300 (sm_103) defaults on and every other capability stays eager" {
+    try std.testing.expect(defaultFor(103));
+    try std.testing.expect(!defaultFor(121)); // GB10: graphs stay opt-in
+    try std.testing.expect(!defaultFor(120));
+    try std.testing.expect(!defaultFor(90));
+    try std.testing.expect(!defaultFor(null)); // capability unreadable: eager
+}
 
 test "MiniMax graphs: the key separates rows, sparse attention and taps; the same launches share one" {
     const t = std.testing;

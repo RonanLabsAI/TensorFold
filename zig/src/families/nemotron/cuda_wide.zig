@@ -11,6 +11,17 @@ pub fn on() bool {
     return @import("sys").environment.read(bool, "TF_NEMOTRON_WIDE_ROUNDS", false) catch false;
 }
 
+/// The Fleet Turbo opt-outs: only an explicit 0 disables the optimization.
+pub fn enabled(name: [:0]const u8) bool {
+    const env = @import("sys").environment.Process{};
+    return !std.mem.eql(u8, env.get(name) orelse "", "0");
+}
+
+/// GB300 can use every stream slot within the row limit already qualified for each checkpoint.
+pub fn fleetAllowed(c: Config, capability: u32, slide: bool) bool {
+    return capability == 103 and c.world == 1 and !c.salm and !slide;
+}
+
 /// Where a 17-32-row round keeps each row's bits: GB10, one rank, non-latent, not Bolt, no e4m3/bf16 experts, no slide.
 pub fn allowed(c: Config, gb10: bool, slide: bool) bool {
     return refusal(c, gb10, slide) == null;
@@ -28,7 +39,8 @@ pub fn refusal(c: Config, gb10: bool, slide: bool) ?[]const u8 {
 
 /// Lessons attached after init (saved ones, which load without --slide): rounds back to 8 streams, and why; else null.
 pub fn withLessons(c: *Config) ?[]const u8 {
-    if (!c.wide_rounds) return null;
+    if (!c.wide_rounds and !c.fleet_batch) return null;
+    c.fleet_batch = false;
     c.wide_rounds = false; // every buffer was sized for 16 streams: 8 use less of each
     return "saved lessons route to 8 streams a pass";
 }
@@ -51,7 +63,7 @@ pub fn batches(c: Config, batched: usize, rows: usize, more: usize) bool {
 
 /// A shared round's streams at most.
 pub fn streams(c: Config) usize {
-    return if (c.wide_rounds) wide_streams else narrow_streams;
+    return if (c.wide_rounds or c.fleet_batch) wide_streams else narrow_streams;
 }
 
 /// The shared expert's 16-row items at `rows` (1-32), halves at members 0 and `half`; then (items, experts).
@@ -163,4 +175,28 @@ test "wide rounds: a draft call batches the switch's streams, main's 8 with it o
     c.wide_rounds = true;
     try std.testing.expect(batches(c, 15, 0, 1) and !batches(c, 16, 0, 1));
     try std.testing.expect(std.mem.indexOf(u8, @embedFile("cuda_lanes.zig"), "!@import(\"cuda_wide.zig\").batches(self.e.c, batched, rows, follow.len)") != null);
+}
+
+test "GB300 fleet batching fills 16 streams within each checkpoint's row limit" {
+    const state = @import("cuda_state.zig");
+    for ([_]Config{ small, bolt: {
+        var c = small;
+        c.latent = 1024;
+        c.bolt = true;
+        break :bolt c;
+    }, super: {
+        var c = small;
+        c.latent = 1024;
+        break :super c;
+    } }) |model| {
+        var c = model;
+        try std.testing.expect(fleetAllowed(c, 103, false));
+        try std.testing.expect(!fleetAllowed(c, 103, true));
+        try std.testing.expect(!fleetAllowed(c, 121, false));
+        c.fleet_batch = true;
+        try std.testing.expectEqual(wide_streams, streams(c));
+        try std.testing.expectEqual(state.windowRows(c), state.sharedRows(c));
+        try std.testing.expect(withLessons(&c) != null);
+        try std.testing.expectEqual(narrow_streams, streams(c));
+    }
 }

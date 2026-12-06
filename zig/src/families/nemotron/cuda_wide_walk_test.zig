@@ -148,7 +148,7 @@ test "wide round walk: with the switch off the 17-32-row kernel paths refuse as 
     // the dense call routes past 16 rows only with the switch (shared qlinear.decode is main's)
     try std.testing.expect(std.mem.indexOf(u8, src, "if (o.k.wide and q == .affine4 and rows > cuda.qlinear.Affine4Kernels.max_rows) return o.k.affine.verify(") != null);
     // the routed plan admits 32 rows only with it, main's 16 without
-    try std.testing.expect(std.mem.indexOf(u8, src, "if (rows > @as(usize, if (o.k.wide) plan_rows else 16) or slots > 8 or count > 128) return error.PlanTooWide;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "if (rows > @as(usize, if (o.k.wide) plan_rows else 16)) return error.PlanTooWide;") != null);
     // the kernels' flag is the switch's, set before any buffer, and false until then
     try std.testing.expect(std.mem.indexOf(u8, src, "var k: Kernels = undefined;\n        k.wide = false;") != null);
     try std.testing.expect(std.mem.indexOf(u8, @embedFile("cuda_engine.zig"), "e.k.wide = e.c.wide_rounds;") != null);

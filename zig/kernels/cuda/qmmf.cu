@@ -33,6 +33,53 @@ __device__ __forceinline__ uint32_t comp(const uint4& v, int c) { return c == 0 
 
 using tf_common::e4m3f;
 
+// The sm_103 forms' unpacking and scale chain (qmmf_fast, qmmf_fast_g; TF_SM103_QMMF): Blackwell's cvt of e2m1 and
+// e4m3 pairs where the image decodes natively (TF_FP_NATIVE: -Dnative-fp-decode on sm_103a / sm_120a), fp4pair and
+// fp8pair elsewhere; fma.rn.f32x2 from sm_100. Each the bits of the plain kernels' forms (cvt of a non-NaN code is
+// exact, f32x2 is two __fmaf_rn).
+// fp4pair(w, 8h) and fp4pair(w, 8h + 4) for both halves h.
+__device__ __forceinline__ void fp4quad(uint32_t w, uint32_t (&b)[2][2]) {
+#if TF_FP_NATIVE
+    constexpr uint32_t LO = 0x0F0F0F0Fu;
+    const uint32_t q = (w & LO) | ((w >> 12) & ~LO), r = ((w >> 4) & LO) | ((w >> 16) & ~LO);
+    asm("{ .reg .b8 a0, a1, a2, a3; mov.b32 {a0, a1, a2, a3}, %4; cvt.rn.bf16x2.e2m1x2 %0, a0; cvt.rn.bf16x2.e2m1x2 %1, a1;"
+        " mov.b32 {a0, a1, a2, a3}, %5; cvt.rn.bf16x2.e2m1x2 %2, a0; cvt.rn.bf16x2.e2m1x2 %3, a1; }"
+        : "=r"(b[0][0]), "=r"(b[1][0]), "=r"(b[0][1]), "=r"(b[1][1])
+        : "r"(q), "r"(r));
+#else
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        b[h][0] = fp4pair(w, 8 * h);
+        b[h][1] = fp4pair(w, 8 * h + 4);
+    }
+#endif
+}
+
+// fp8pair(w & 0xFFFF) and fp8pair(w >> 16).
+__device__ __forceinline__ void fp8pairs(uint32_t w, uint32_t& lo, uint32_t& hi) {
+#if TF_FP_NATIVE
+    asm("{ .reg .b16 l, h; mov.b32 {l, h}, %2; cvt.rn.bf16x2.e4m3x2 %0, l; cvt.rn.bf16x2.e4m3x2 %1, h; }"
+        : "=r"(lo), "=r"(hi)
+        : "r"(w));
+#else
+    lo = fp8pair(w & 0xFFFFu);
+    hi = fp8pair(w >> 16);
+#endif
+}
+
+// a[i] = __fmaf_rn(d[i], s[i], a[i]) for i 0, 1.
+__device__ __forceinline__ void fma2(float& a0, float& a1, float d0, float d1, float s0, float s1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm("{ .reg .b64 a, d, s; mov.b64 a, {%0, %1}; mov.b64 d, {%2, %3}; mov.b64 s, {%4, %5}; fma.rn.f32x2 a, d, s, a;"
+        " mov.b64 {%0, %1}, a; }"
+        : "+f"(a0), "+f"(a1)
+        : "f"(d0), "f"(d1), "f"(s0), "f"(s1));
+#else
+    a0 = __fmaf_rn(d0, s0, a0);
+    a1 = __fmaf_rn(d1, s1, a1);
+#endif
+}
+
 template <int MODE, int BM, int BN, int WM, int WN, int STAGES>
 struct Tile {
     static constexpr int THREADS = WM * WN * 32;
@@ -68,6 +115,39 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
     qmm_frag::grid_launch();  // a dependent launch: the body waits after its prologue's weight loads
 #define TF_QMMF_WFIRST
 #include "qmmf_body.cuh"
+#undef TF_QMMF_WFIRST
+}
+
+// The sm_103 forms of qmmf_kernel's 64-column tiles (Lane.fast, TF_SM103_QMMF): STAGES stages (8 at the 16-row tile,
+// 4 at 32 and 64 rows), the cvt and f32x2 math; the same tile, slices and sums, so the same bits; dependent as it is.
+template <int MODE, int BM, int STAGES, bool F32, bool CLUSTER, bool FUSE>
+__global__ void __launch_bounds__(128) qmmf_fast(
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+        float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
+        int group) {
+    constexpr int BN = 64, WM = 1, WN = 4;
+    qmm_frag::grid_launch();
+#define TF_QMMF_WFIRST
+#define TF_QMMF_FAST 1
+#include "qmmf_body.cuh"
+#undef TF_QMMF_FAST
+#undef TF_QMMF_WFIRST
+}
+
+// qmmf_fast with G groups a stage (STAGES stages of G groups, one barrier for G groups): the 16-row unfused tile when
+// a slice's groups divide by G (Lane.fast.g, TF_QMMF_G); the same per-element (group, k16) order, so the same bits.
+template <int MODE, int BM, int STAGES, int G, bool F32, bool CLUSTER>
+__global__ void __launch_bounds__(128) qmmf_fast_g(
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+        float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
+        int group) {
+    constexpr int BN = 64, WM = 1, WN = 4;
+    constexpr bool FUSE = false;
+    qmm_frag::grid_launch();
+#define TF_QMMF_WFIRST
+#define TF_QMMF_FAST G
+#include "qmmf_body.cuh"
+#undef TF_QMMF_FAST
 #undef TF_QMMF_WFIRST
 }
 
@@ -382,6 +462,33 @@ TF_QMMF_GROUP_ENTRY(tf_qmmf_group_bf16_half_c, BF16, 32, true)
 
 template __global__ void reduce_kernel<true>(const float* __restrict__, void* __restrict__, long long, int, float);
 template __global__ void reduce_kernel<false>(const float* __restrict__, void* __restrict__, long long, int, float);
+
+// The sm_103 forms (qmmf.zig Fast): the packed modes' 64-column tiles, bf16 and fp32 out, then qmmf_fast_g's 16-row
+// tile (3 stages of 4 groups), plain and with a cluster. BF16 has no unpacking to gain and loses residency to the
+// deeper stages on GB300, so it keeps qmmf_kernel.
+#define TF_QMMF_ARGS                                                                                                   \
+    const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float,         \
+        void* __restrict__, float* __restrict__, int, int, int, int, int, int, int
+#define TF_QMMF_FAST_SET(MODE, F32)                                                                                    \
+    template __global__ void qmmf_fast<MODE, 16, 8, F32, false, false>(TF_QMMF_ARGS);                                 \
+    template __global__ void qmmf_fast<MODE, 16, 8, F32, true, false>(TF_QMMF_ARGS);                                  \
+    template __global__ void qmmf_fast<MODE, 32, 4, F32, false, false>(TF_QMMF_ARGS);                                 \
+    template __global__ void qmmf_fast<MODE, 32, 4, F32, true, false>(TF_QMMF_ARGS);                                  \
+    template __global__ void qmmf_fast<MODE, 64, 4, F32, false, false>(TF_QMMF_ARGS);                                 \
+    template __global__ void qmmf_fast<MODE, 64, 4, F32, true, false>(TF_QMMF_ARGS);                                  \
+    template __global__ void qmmf_fast<MODE, 64, 4, F32, false, true>(TF_QMMF_ARGS);                                  \
+    template __global__ void qmmf_fast_g<MODE, 16, 3, 4, F32, false>(TF_QMMF_ARGS);                                   \
+    template __global__ void qmmf_fast_g<MODE, 16, 3, 4, F32, true>(TF_QMMF_ARGS);
+TF_QMMF_FAST_SET(FP4, false)
+TF_QMMF_FAST_SET(FP4, true)
+TF_QMMF_FAST_SET(FP8, false)
+TF_QMMF_FAST_SET(FP8, true)
+TF_QMMF_FAST_SET(MXFP8, false)
+TF_QMMF_FAST_SET(MXFP8, true)
+TF_QMMF_FAST_SET(FP8G, false)
+TF_QMMF_FAST_SET(FP8G, true)
+#undef TF_QMMF_FAST_SET
+#undef TF_QMMF_ARGS
 
 }
 

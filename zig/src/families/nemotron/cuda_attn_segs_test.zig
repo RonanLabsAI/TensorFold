@@ -233,7 +233,7 @@ test "wide round walk: 9 to 16 streams' attention reads and writes each stream's
         const want = try reference(g, l, n);
         try t.expectEqual(@as(usize, 0), want.corrupt);
         // whole, as the callers pass it now, and in the old callers' parts of 8
-        for ([_]?usize{ null, glue.max_segs }) |parts| try expectSame(l, n, want, try wideRound(g, l, n, parts, null));
+        for ([_]?usize{ null, 8 }) |parts| try expectSame(l, n, want, try wideRound(g, l, n, parts, null));
     };
 }
 

@@ -437,14 +437,7 @@ pub const Head = struct {
                 return x.depth > y.depth;
             }
         }.deeper);
-        try h.copied.synchronize();
-        const host = h.pinned.slice(u32)[host_metas..][0 .. parts.len * meta_words];
-        for (parts, 0..) |p, k| {
-            const m = host[k * meta_words ..][0..meta_words];
-            m[0] = @intCast(p.pos);
-            for (0..max_chain + 1) |j| m[1 + j] = @intCast(p.pos + p.keep + j);
-        }
-        try o.upload(h.metas, std.mem.sliceAsBytes(host));
+        try h.uploadMetas(parts);
         const sampled = parts[0].rule != null;
         var batched = e.k.triton == null and parts.len > 1;
         for (parts) |p| batched = batched and p.vocab == parts[0].vocab and (p.rule != null) == sampled and (!sampled or p.rule_host != null);
@@ -458,30 +451,7 @@ pub const Head = struct {
         }
         try h.copied.record(e.stream);
         var spans: [streams]Span = undefined;
-        var row0: usize = 0;
-        if (parts.len > 1) {
-            var g: kern.GatherRows = std.mem.zeroes(kern.GatherRows);
-            for (parts, 0..) |p, k| {
-                g.a[k] = p.hidden;
-                g.b[k] = p.sampled;
-                g.rows[k] = @intCast(p.keep);
-                g.row0[k] = @intCast(row0);
-                row0 += p.keep;
-            }
-            g.wa = @intCast(D * 2);
-            g.wb = 4;
-            try o.gatherRows(g, h.hin, h.tok, row0);
-        } else {
-            const p = parts[0];
-            try o.copy(h.hin, p.hidden, p.keep * D * 2);
-            try o.copy(h.tok, p.sampled, p.keep * 4);
-            row0 = p.keep;
-        }
-        row0 = 0;
-        for (parts, spans[0..parts.len]) |p, *s| {
-            s.* = .{ .row0 = row0, .rows = p.keep, .meta = 0, .k_cache = p.k_cache, .v_cache = p.v_cache, .table = p.table, .vocab = p.vocab };
-            row0 += p.keep;
-        }
+        try h.gatherKept(parts, spans[0..parts.len]);
         var live = parts.len;
         for (1..parts[0].depth + 1) |j| {
             while (parts[live - 1].depth < j) live -= 1;
@@ -504,6 +474,62 @@ pub const Head = struct {
                 const meta = h.metas + k * meta_words * 4;
                 try h.sample(h.logits + k * n * 2, p.rule, meta + 4, p.ids + j * 4, p.probs + (j - 1) * 4, j, p.vocab);
             }
+        }
+    }
+
+    /// Absorbs each part's kept rows into its own head cache in one forward.
+    pub fn absorbs(h: *Head, parts: []const Part) !void {
+        const c = h.e.c;
+        if (parts.len < 1 or parts.len > @import("cuda_wide.zig").streams(c)) return error.BadDraftRequest;
+        var total: usize = 0;
+        for (parts) |p| {
+            if (p.keep < 1 or p.keep > state.windowRows(c) or p.depth != 0) return error.BadDraftRequest;
+            total += p.keep;
+        }
+        if (total > state.sharedRows(c)) return error.BadDraftRequest;
+        try h.uploadMetas(parts);
+        try h.copied.record(h.e.stream);
+        var spans: [streams]Span = undefined;
+        try h.gatherKept(parts, spans[0..parts.len]);
+        try h.networkSpans(spans[0..parts.len], false);
+    }
+
+    fn uploadMetas(h: *Head, parts: []const Part) !void {
+        try h.copied.synchronize();
+        const host = h.pinned.slice(u32)[host_metas..][0 .. parts.len * meta_words];
+        for (parts, 0..) |p, k| {
+            const m = host[k * meta_words ..][0..meta_words];
+            m[0] = @intCast(p.pos);
+            for (0..max_chain + 1) |j| m[1 + j] = @intCast(p.pos + p.keep + j);
+        }
+        try h.e.ops().upload(h.metas, std.mem.sliceAsBytes(host));
+    }
+
+    fn gatherKept(h: *Head, parts: []const Part, spans: []Span) !void {
+        const o = h.e.ops();
+        const D: u64 = h.e.c.hidden;
+        var row0: usize = 0;
+        if (parts.len > 1) {
+            var g: kern.GatherRows = std.mem.zeroes(kern.GatherRows);
+            for (parts, 0..) |p, k| {
+                g.a[k] = p.hidden;
+                g.b[k] = p.sampled;
+                g.rows[k] = @intCast(p.keep);
+                g.row0[k] = @intCast(row0);
+                row0 += p.keep;
+            }
+            g.wa = @intCast(D * 2);
+            g.wb = 4;
+            try o.gatherRows(g, h.hin, h.tok, row0);
+        } else {
+            const p = parts[0];
+            try o.copy(h.hin, p.hidden, p.keep * D * 2);
+            try o.copy(h.tok, p.sampled, p.keep * 4);
+        }
+        row0 = 0;
+        for (parts, spans, 0..) |p, *s, k| {
+            s.* = .{ .row0 = row0, .rows = p.keep, .meta = h.metas + k * meta_words * 4, .k_cache = p.k_cache, .v_cache = p.v_cache, .table = p.table, .vocab = p.vocab };
+            row0 += p.keep;
         }
     }
 

@@ -1,4 +1,17 @@
 // Strided stores are instantiated only by the shared-slot entries.
+// TF_QMMF_FAST (qmmf_fast, qmmf_fast_g): the sm_103 forms, defined as the k groups a stage holds (1, or G for
+// qmmf_fast_g). They unpack e2m1 / e4m3 pairs with Blackwell's cvt where the image decodes natively (TF_FP_NATIVE)
+// and chain the fp32 scales with fma.rn.f32x2; a stage of G groups is G stages' bytes back to back, summed in the
+// same (group, k16) order. Every element's chain is the plain kernels', so its bits are too. Without it this body is
+// the plain kernels' token for token.
+#ifdef TF_QMMF_FAST
+#define TF_QMMF_G (TF_QMMF_FAST)
+#define TF_QMMF_ITERS iters
+#define TF_QMMF_NEXT continue
+#else
+#define TF_QMMF_ITERS per
+#define TF_QMMF_NEXT return
+#endif
 #ifdef TF_QMMF_K32
     using T = PromptK32Tile;
     static_assert(BK == 32 && MODE == BF16 && !CLUSTER && !FUSE && BN == 128, "unsplit BF16 K32");
@@ -29,6 +42,10 @@
     const int2 at = tile_of(blockIdx.x, M, N, BM, BN, group);
     const int m0 = at.x, n0 = at.y, slice = FUSE ? 0 : blockIdx.z, g0 = slice * per;
 #endif
+#ifdef TF_QMMF_FAST
+    static_assert(TF_QMMF_G >= 1 && (TF_QMMF_G == 1 || (!FUSE && T::BARRIERS == 0)), "G groups a stage: unfused, no bulk barriers");
+    const int iters = per / TF_QMMF_G;  // the host takes G only when a slice's groups divide by it
+#endif
 
 #ifndef TF_QMMF_STRIDED
     [[maybe_unused]] uint64_t* ready = reinterpret_cast<uint64_t*>(buf + STAGES * T::STAGE); // K32 has no barriers
@@ -44,9 +61,19 @@
     }
 #endif
 #endif
+#ifdef TF_QMMF_FAST
+    auto stage = [&](int s) { return buf + s * (TF_QMMF_G * T::STAGE); };
+    // g_: g0 plus the stage's ordinal, whose G groups follow g0 + G (g_ - g0); what: 1 the input rows, 2 the weights
+    auto load = [&](int s, int g_, int what = 3) {
+#pragma unroll
+      for (int gi = 0; gi < TF_QMMF_G; ++gi) {
+        unsigned char* p = stage(s) + gi * T::STAGE;
+        const int g = g0 + (g_ - g0) * TF_QMMF_G + gi;
+#else
     auto stage = [&](int s) { return buf + s * T::STAGE; };
     auto load = [&](int s, int g, int what = 3) {  // what: 1 the input rows, 2 the weights and scales
         unsigned char* p = stage(s);
+#endif
         if (what & 1)
         for (int c = tid; c < BM * T::CHUNKS; c += T::THREADS) {
             const int r = c / T::CHUNKS, ch = c % T::CHUNKS;
@@ -59,7 +86,7 @@
                   m0 + r < M);
 #endif
         }
-        if (!(what & 2)) return;
+        if (!(what & 2)) TF_QMMF_NEXT;
         unsigned char* pw = p + T::X;
         constexpr int TILE_BYTES = MODE == FP4 ? 64 * GS / 2 : MODE == BF16 ? 64 * GS * 2 : 64 * GS;
 #if (__CUDA_ARCH__ == 1030 || __CUDA_ARCH__ >= 1200) && !defined(TF_QMMF_STRIDED)
@@ -112,6 +139,9 @@
                 cp16(ps + c * 16, bs + (static_cast<size_t>(n0 / 64) * KG + g) * T::S + c * 16);
         }
         }
+#ifdef TF_QMMF_FAST
+      }
+#endif
     };
 
     float acc[T::MT][T::NT][4];
@@ -126,21 +156,21 @@
     // weights stream in while the kernel before ends; its outputs (the input rows) only after the wait
 #pragma unroll
     for (int s = 0; s < STAGES - 1; ++s)
-        if (s < per) load(s, g0 + s, 2);
+        if (s < TF_QMMF_ITERS) load(s, g0 + s, 2);
     qmm_frag::grid_wait();
 #pragma unroll
     for (int s = 0; s < STAGES - 1; ++s) {
-        if (s < per) load(s, g0 + s, 1);
+        if (s < TF_QMMF_ITERS) load(s, g0 + s, 1);
         commit();
     }
 #else
 #pragma unroll
     for (int s = 0; s < STAGES - 1; ++s) {
-        if (s < per) load(s, g0 + s);
+        if (s < TF_QMMF_ITERS) load(s, g0 + s);
         commit();
     }
 #endif
-    for (int it = 0; it < per; ++it) {
+    for (int it = 0; it < TF_QMMF_ITERS; ++it) {
         if constexpr (FUSE) {
             if (it > 0 && it % slice_groups == 0) {
 #pragma unroll
@@ -164,9 +194,15 @@
 #endif
         __syncthreads();
         const int next = it + STAGES - 1;
-        if (next < per) load(next % STAGES, g0 + next);
+        if (next < TF_QMMF_ITERS) load(next % STAGES, g0 + next);
         commit();
+#ifdef TF_QMMF_FAST
+#pragma unroll
+        for (int gi = 0; gi < TF_QMMF_G; ++gi) {
+        const unsigned char* p = stage(it % STAGES) + gi * T::STAGE;
+#else
         const unsigned char* p = stage(it % STAGES);
+#endif
         const unsigned char* pw = p + T::X;
         const uint8_t* ps = p + T::X + T::W;
         float d[T::MT][T::NT][4];
@@ -192,6 +228,16 @@
                 wq[j] = reinterpret_cast<const uint4*>(pw)[jj * 32 + lane];
             }
         }
+#ifdef TF_QMMF_FAST
+        uint32_t q4[MODE == FP4 ? T::NT : 1][2][2][2];  // [j][word x / y][h][pair]: the stage's codes, once
+        if constexpr (MODE == FP4) {
+#pragma unroll
+            for (int j = 0; j < T::NT; ++j) {
+                fp4quad(wq[j].x, q4[j][0]);
+                fp4quad(wq[j].y, q4[j][1]);
+            }
+        }
+#endif
 #pragma unroll
 #ifdef TF_QMMF_K32
         for (int kt = 0; kt < BK / 16; ++kt) {
@@ -209,12 +255,17 @@
             for (int j = 0; j < T::NT; ++j) {
                 uint32_t b0, b1;
                 if constexpr (MODE == FP4) {
+#ifdef TF_QMMF_FAST
+                    b0 = q4[j][kt >> 1][kt & 1][0];
+                    b1 = q4[j][kt >> 1][kt & 1][1];
+#else
                     const uint32_t word = kt < 2 ? wq[j].x : wq[j].y;
 #if TF_FP_NATIVE
                     tf_common::e2m1_pairs(word, kt & 1, b0, b1);
 #else
                     b0 = fp4pair(word, (kt & 1) * 8);
                     b1 = fp4pair(word, (kt & 1) * 8 + 4);
+#endif
 #endif
                 } else if constexpr (MODE == BF16) {
 #ifdef TF_QMMF_K32
@@ -225,9 +276,13 @@
                     b0 = v.x;
                     b1 = v.y;
                 } else {
+#ifdef TF_QMMF_FAST
+                    fp8pairs(comp(wq[j], kt), b0, b1);
+#else
                     const uint32_t word = comp(wq[j], kt);
                     b0 = fp8pair(word & 0xFFFFu);
                     b1 = fp8pair(word >> 16);
+#endif
                 }
 #pragma unroll
                 for (int i = 0; i < T::MT; ++i) {
@@ -255,12 +310,22 @@
                         }
 #pragma unroll
                         for (int i = 0; i < T::MT; ++i)
+#ifdef TF_QMMF_FAST
+                        {
+                            fma2(acc[i][j][0], acc[i][j][1], d[i][j][0], d[i][j][1], s0, s1);
+                            fma2(acc[i][j][2], acc[i][j][3], d[i][j][2], d[i][j][3], s0, s1);
+                        }
+#else
 #pragma unroll
                             for (int e = 0; e < 4; ++e) acc[i][j][e] = __fmaf_rn(d[i][j][e], (e & 1) ? s1 : s0, acc[i][j][e]);
+#endif
                     }
                 }
             }
         }
+#ifdef TF_QMMF_FAST
+        }  // gi
+#endif
     }
     wait<0>();
     __syncthreads();
@@ -349,3 +414,8 @@
                 }
             }
         }
+#undef TF_QMMF_ITERS
+#undef TF_QMMF_NEXT
+#ifdef TF_QMMF_G
+#undef TF_QMMF_G
+#endif

@@ -260,6 +260,128 @@ __global__ void __launch_bounds__(PWARPS * 32, PMIN)
   }
 }
 
+// The sm_103 decode form (fp8_expert_fast; Fp8Experts.fast, TF_SM103_EXPERTS), beside the kernels above, which stay
+// as they are: Blackwell's cvt of e4m3 pairs where the image decodes natively (TF_FP_NATIVE: -Dnative-fp-decode on
+// sm_103a / sm_120a) and fma.rn.f32x2 from sm_100. The same tiles, sums and order as fp8_expert_kernel (cvt of a
+// non-NaN code is exact, f32x2 is two fmaf), so the same bits. (The prompt form already takes the cvt natively; an
+// f32x2 copy of it measured within noise on GB300, so it has none.)
+namespace fast {
+
+// fp8pair(w) and fp8pair(w >> 16).
+__device__ __forceinline__ void fp8pairs(uint32_t w, uint32_t& lo, uint32_t& hi) {
+#if TF_FP_NATIVE
+  asm("{ .reg .b16 l, h; mov.b32 {l, h}, %2; cvt.rn.bf16x2.e4m3x2 %0, l; cvt.rn.bf16x2.e4m3x2 %1, h; }"
+      : "=r"(lo), "=r"(hi)
+      : "r"(w));
+#else
+  lo = fp8pair(w);
+  hi = fp8pair(w >> 16);
+#endif
+}
+
+// a[q] = fmaf(p[q], s, a[q]) for q 0 .. 3.
+__device__ __forceinline__ void fma4(float (&a)[4], const float (&p)[4], float s) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#pragma unroll
+  for (int q = 0; q < 4; q += 2)
+    asm("{ .reg .b64 a, p, s; mov.b64 a, {%0, %1}; mov.b64 p, {%2, %3}; mov.b64 s, {%4, %4}; fma.rn.f32x2 a, p, s, a;"
+        " mov.b64 {%0, %1}, a; }"
+        : "+f"(a[q]), "+f"(a[q + 1])
+        : "f"(p[q]), "f"(p[q + 1]), "f"(s));
+#else
+#pragma unroll
+  for (int q = 0; q < 4; ++q) a[q] = fmaf(p[q], s, a[q]);
+#endif
+}
+
+template <int M>
+__device__ __forceinline__ void compute_hw(float (&part)[M][NTW][4], const Stage<M>& st) {
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const uint32_t a0 = st.xa[h].x, a2 = st.xa[h].y, a1 = st.xb[h].x, a3 = st.xb[h].y;
+#pragma unroll
+      for (int j = 0; j < NTW; ++j) {
+        uint32_t b0, b1;
+        fp8pairs(comp(st.w[m][h], j), b0, b1);
+        mma(part[m][j], a0, a1, a2, a3, b0, b1);
+      }
+    }
+}
+
+template <int M>
+__device__ __forceinline__ void k_loop_hw(float (&acc)[M][1][NTW][4], const uint4* blk, const float* sc, int KG,
+                                       int lane, int t, const __nv_bfloat16* x0, const __nv_bfloat16* x1, bool v0,
+                                       bool v1, int sstride) {
+  constexpr int D = 2;
+  Stage<M> st[D];
+  float part[M][NTW][4];
+#pragma unroll
+  for (int d = 0; d < D; ++d)
+    if (d < KG) load_stage<M>(st[d], blk, d, lane, t, x0, x1, v0, v1);
+  for (int g0 = 0; g0 < KG; g0 += D) {
+#pragma unroll
+    for (int d = 0; d < D; ++d) {
+      const int g = g0 + d;
+      if (g < KG) {
+        if (g % PER_SCALE == 0) {
+#pragma unroll
+          for (int m = 0; m < M; ++m)
+#pragma unroll
+            for (int j = 0; j < NTW; ++j) part[m][j][0] = part[m][j][1] = part[m][j][2] = part[m][j][3] = 0.f;
+        }
+        compute_hw<M>(part, st[d]);
+        if (g + D < KG) load_stage<M>(st[d], blk, g + D, lane, t, x0, x1, v0, v1);
+        if (g % PER_SCALE == PER_SCALE - 1) {
+          const int sg = g / PER_SCALE;
+#pragma unroll
+          for (int m = 0; m < M; ++m) {
+            const float s = __ldg(sc + m * sstride + sg);
+#pragma unroll
+            for (int j = 0; j < NTW; ++j) fma4(acc[m][0][j], part[m][j], s);
+          }
+        }
+      }
+    }
+  }
+}
+
+}  // namespace fast
+
+template <int M, int EPI, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+    fp8_expert_fast(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                    const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                    const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
+                    float limit, int skip) {
+  const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+  const int units = __ldg(counts) * NB;
+  const int SG = KG / PER_SCALE, NR = (NB * COLS) / 128;
+  for (int unit = blockIdx.x * WARPS + (threadIdx.x >> 5); unit < units; unit += gridDim.x * WARPS) {
+    const int it = unit / NB, cb = unit - it * NB;
+    const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+    if (e == skip) continue;
+    const uint4* blk = W + ((size_t)e * NB + cb) * (size_t)KG * (M * BLOCK4);
+    const float* sc = scale + ((size_t)e * M * NR + (cb * COLS) / 128) * SG;
+    for (int r0 = 0; r0 < cnt; r0 += 16) {
+      const bool v0 = r0 + gq < cnt, v1 = r0 + gq + 8 < cnt;
+      const int pr0 = v0 ? __ldg(members + first + r0 + gq) : 0;
+      const int pr1 = v1 ? __ldg(members + first + r0 + gq + 8) : 0;
+      const int x0r = slots ? pr0 / slots : pr0, x1r = slots ? pr1 / slots : pr1;
+      const __nv_bfloat16* x0 = X + (size_t)x0r * x_stride;
+      const __nv_bfloat16* x1 = X + (size_t)x1r * x_stride;
+      float acc[M][1][NTW][4];
+#pragma unroll
+      for (int m = 0; m < M; ++m)
+#pragma unroll
+        for (int j = 0; j < NTW; ++j) acc[m][0][j][0] = acc[m][0][j][1] = acc[m][0][j][2] = acc[m][0][j][3] = 0.f;
+      fast::k_loop_hw<M>(acc, blk, sc, KG, lane, t, x0, x1, v0, v1, NR * SG);
+      epilogue<EPI, M, 1>(acc, 0, out, N, cb * COLS + 2 * t, pr0, pr1, v0, v1, limit);
+    }
+  }
+}
+
 // The instances fp8_experts_cuda and fp8_experts_prompt_cuda launch: SwiGLU gate-up, fp32 and bf16 down.
 template __global__ void fp8_expert_kernel<2, 2, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void fp8_expert_kernel<1, 0, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
@@ -267,4 +389,8 @@ template __global__ void fp8_expert_kernel<1, 3, 4>(const __nv_bfloat16* __restr
 template __global__ void fp8_expert_prompt_kernel<2, 2, 2, 2>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void fp8_expert_prompt_kernel<1, 0, 4, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void fp8_expert_prompt_kernel<1, 3, 4, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
+// The sm_103 decode forms of the first three (Fp8Experts.fast, TF_SM103_EXPERTS).
+template __global__ void fp8_expert_fast<2, 2, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
+template __global__ void fp8_expert_fast<1, 0, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
+template __global__ void fp8_expert_fast<1, 3, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 }

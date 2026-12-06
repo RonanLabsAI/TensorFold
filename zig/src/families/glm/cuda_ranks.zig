@@ -39,7 +39,16 @@ pub const Settings = struct {
     l2pf: l2pf.Options = .{}, // TF_GLM_L2PF and its knobs: a decode window's next weights read into L2 beside it
     kv_live_half: bool = false, // TF_GLM_KV_LIVE_HALF=1: a keep carries the live KDA half alone (cuda_snapshot_layout.zig)
     graphs: bool = false, // TF_GLM_GRAPHS: 1 (verify windows as CUDA graphs, cuda_window_graph) or 0
+    graphs_set: bool = false, // TF_GLM_GRAPHS was named at all: an explicit value outranks the sm_103 default (`graphsOn`)
     draft_split: bool = false, // TF_GLM_DRAFT_SPLIT=1: three ranks or more split the drafter MLP without TF_ROCE=1
+
+    /// Verify windows as CUDA graphs on capability `sm`: an explicit TF_GLM_GRAPHS wins (0 opts out anywhere);
+    /// unset, GB300 (sm_103) defaults on and every other device keeps eager windows. The engine's tail-device and
+    /// expert-record guards still turn graphs off after this, and `graphs` stays out of the rank fingerprint.
+    pub fn graphsOn(s: Settings, sm: ?u32) bool {
+        if (s.graphs_set) return s.graphs;
+        return sm != null and sm.? == 103;
+    }
 
     /// Whether three ranks or more split the DFlash2 drafter's MLP (dflash.mlpSplit's `wide`); two ranks always do.
     pub fn draftWide(s: Settings) bool {
@@ -191,6 +200,7 @@ pub const Settings = struct {
             problem.* = "TF_GLM_PROMPT_K=shape requires TF_GLM_MM=1";
             return error.BadSetting;
         }
+        s.graphs_set = get("TF_GLM_GRAPHS") != null;
         s.graphs = @import("sys").environment.value(bool, "TF_GLM_GRAPHS", get("TF_GLM_GRAPHS"), false) catch {
             problem.* = "TF_GLM_GRAPHS: 0 or 1";
             return error.BadSetting;

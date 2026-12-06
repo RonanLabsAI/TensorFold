@@ -121,7 +121,13 @@ pub const Linear = struct {
             .affine4 => |q| {
                 const a = l.affine4 orelse return error.FormatNotLoaded;
                 if (in.ldx != 0 and in.ldx != q.k) return error.RowStride;
-                return a.decode(s, in.x, in.sums, q, out, rows);
+                if (rows <= Affine4Kernels.max_rows) return a.decode(s, in.x, in.sums, q, out, rows);
+                // wide decode rounds in 16-row strips: every row keeps its bits at 1 .. 16 rows (a.decode's own)
+                var r0: usize = 0;
+                while (r0 < rows) : (r0 += Affine4Kernels.max_rows) {
+                    const at = strip(r0, q.k, q.n);
+                    try a.decode(s, in.x + at.x, in.sums + at.sums, q, out + at.out, @min(Affine4Kernels.max_rows, rows - r0));
+                }
             },
             .fp8g => |q| return l.onLane(s, q, .fp8g, in, out, rows),
             .mxfp8 => |q| return l.onLane(s, q, .mxfp8, in, out, rows),
@@ -327,6 +333,12 @@ fn u(x: usize) u32 {
 
 pub const Affine4Kernels = @import("affine4_kernels.zig").Affine4Kernels;
 
+/// Byte offsets of row r0 in a decode call's operands: bf16 rows of k inputs, their fp32 sums a 64 inputs (k / 64 a
+/// row, as Affine4Kernels.verifyManyRows steps them) and bf16 rows of n outputs.
+pub fn strip(r0: usize, k: usize, n: usize) struct { x: u64, sums: u64, out: u64 } {
+    return .{ .x = r0 * k * 2, .sums = r0 * (k / 64) * 4, .out = r0 * n * 2 };
+}
+
 /// affine8.cu's shared bytes a width: Tile<64, 64, 6, bits>::SMEM for gemv, Tile<64, 64, 4, bits>::SMEM for split.
 pub fn gemvSmem(bits: u8) u32 {
     return if (bits == 8) 38784 else 14208 + 3072 * @as(u32, bits);
@@ -444,9 +456,17 @@ pub const AffineNKernels = struct {
         try launch_.launch(a.widen_fn, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, s, &g);
     }
 
-    /// x (rows, k) bf16 with group sums xs -> out (rows, n) bf16; a row's bits the same at every row count up to 16.
+    /// x (rows, k) bf16 with group sums xs -> out (rows, n) bf16; a row's bits the same at every row count up to 16,
+    /// so wider rounds run in 16-row strips with those bits.
     pub fn decode(a: *const AffineNKernels, s: Stream, x: u64, xs: u64, q: AffineN, out: u64, rows: usize) !void {
-        if (rows > 16) return error.WindowTooWide;
+        if (rows > 16) {
+            var r0: usize = 0;
+            while (r0 < rows) : (r0 += 16) {
+                const at = strip(r0, q.k, q.n);
+                try a.decode(s, x + at.x, xs + at.sums, q, out + at.out, @min(16, rows - r0));
+            }
+            return;
+        }
         const at = try widthAt(q.bits);
         const sk = splitK(q.n, q.k);
         const tiles = (q.n + 63) / 64;
@@ -493,6 +513,14 @@ test "AffineN's tiles hold `bits` a weight over Affine4's padding" {
     try std.testing.expectEqual(@as(u32, 38784), gemvSmem(8));
     try std.testing.expectEqual(@as(u32, 14208 + 3072 * 2), gemvSmem(2));
     try std.testing.expectError(error.UnsupportedWidth, widthAt(4));
+}
+
+test "a wide decode round's 16-row strips start where verifyManyRows steps its operands" {
+    const at = strip(16, 2688, 10304);
+    try std.testing.expectEqual(@as(u64, 16 * 2688 * 2), at.x);
+    try std.testing.expectEqual(@as(u64, 16 * (2688 / 64) * 4), at.sums);
+    try std.testing.expectEqual(@as(u64, 16 * 10304 * 2), at.out);
+    try std.testing.expectEqual(@as(u64, 0), strip(0, 2688, 10304).out);
 }
 
 test "split_k follows the Python shapes" {

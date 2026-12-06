@@ -141,6 +141,57 @@ extern "C" __global__ void __launch_bounds__(256)
     Y[r * D + d] = __float2bfloat16_rn(__fadd_rn(bf(Y[r * D + d]), rbf(v)));
 }
 
+// Four elements per thread: float4 loads with the scalar kernel's per-element add and FMA order.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_super_combine4(const float* __restrict__ P, long long share_stride, long long pair_stride, int S,
+                      const float* __restrict__ WT, int K, __nv_bfloat16* __restrict__ OUT, int L) {
+    const int64_t r = blockIdx.x;
+    const int d = (blockIdx.y * 256 + threadIdx.x) * 4;
+    if (d >= L) return;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int k = 0; k < K; ++k) {
+        const float* p = P + (r * K + k) * pair_stride + d;
+        float4 v = *reinterpret_cast<const float4*>(p);
+        for (int s = 1; s < S; ++s) {
+            const float4 u = *reinterpret_cast<const float4*>(p + s * share_stride);
+            v.x = __fadd_rn(v.x, u.x);
+            v.y = __fadd_rn(v.y, u.y);
+            v.z = __fadd_rn(v.z, u.z);
+            v.w = __fadd_rn(v.w, u.w);
+        }
+        const float w = WT[r * K + k];
+        acc.x = __fmaf_rn(rbf(v.x), w, acc.x);
+        acc.y = __fmaf_rn(rbf(v.y), w, acc.y);
+        acc.z = __fmaf_rn(rbf(v.z), w, acc.z);
+        acc.w = __fmaf_rn(rbf(v.w), w, acc.w);
+    }
+    __nv_bfloat162* out = reinterpret_cast<__nv_bfloat162*>(OUT + r * L + d);
+    out[0] = __floats2bfloat162_rn(acc.x, acc.y);
+    out[1] = __floats2bfloat162_rn(acc.z, acc.w);
+}
+
+// tf_super_moe_out with four elements a thread, on the same terms as tf_super_combine4.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_super_moe_out4(__nv_bfloat16* __restrict__ Y, const float* __restrict__ SH, long long share_stride,
+                      long long row_stride, int S, int D) {
+    const int64_t r = blockIdx.x;
+    const int d = (blockIdx.y * 256 + threadIdx.x) * 4;
+    if (d >= D) return;
+    const float* p = SH + r * row_stride + d;
+    float4 v = *reinterpret_cast<const float4*>(p);
+    for (int s = 1; s < S; ++s) {
+        const float4 u = *reinterpret_cast<const float4*>(p + s * share_stride);
+        v.x = __fadd_rn(v.x, u.x);
+        v.y = __fadd_rn(v.y, u.y);
+        v.z = __fadd_rn(v.z, u.z);
+        v.w = __fadd_rn(v.w, u.w);
+    }
+    __nv_bfloat162* y = reinterpret_cast<__nv_bfloat162*>(Y + r * D + d);
+    const float2 y0 = __bfloat1622float2(y[0]), y1 = __bfloat1622float2(y[1]);
+    y[0] = __floats2bfloat162_rn(__fadd_rn(y0.x, rbf(v.x)), __fadd_rn(y0.y, rbf(v.y)));
+    y[1] = __floats2bfloat162_rn(__fadd_rn(y1.x, rbf(v.z)), __fadd_rn(y1.y, rbf(v.w)));
+}
+
 // tf_super_combine over share sums the prompt down kernels rounded already (bf16, a row a pick): 8 columns a thread.
 extern "C" __global__ void __launch_bounds__(128)
     tf_super_combine_sums(const __nv_bfloat16* __restrict__ Q, const float* __restrict__ WT, int K,

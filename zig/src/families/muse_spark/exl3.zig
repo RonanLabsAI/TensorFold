@@ -16,7 +16,7 @@ pub const DType = shared.DType;
 pub const Scratch = sx.Scratch;
 
 /// (K splits, warps a program) for a K x N layer: the shared linear's plan, the shape's alone.
-/// Under TF_EXL3_GB300_PLAN=1, scales K splits for 152-SM GB300 while keeping 4 warps on narrow projections so qkvg stays fused.
+/// With the GB300 plan on (TF_EXL3_GB300_PLAN=1, or unset on sm_103), scales K splits for 152-SM GB300 while keeping 4 warps on narrow projections so qkvg stays fused.
 pub fn plan(k: usize, n: usize) [2]usize {
     const p = if (shared.gb300PlanEnabled()) shared.plan(k, n, 512, 4) else shared.plan(k, n, 192, 8);
     return .{ p.sk, p.wk };

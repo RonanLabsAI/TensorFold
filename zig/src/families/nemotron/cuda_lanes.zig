@@ -457,15 +457,19 @@ pub const Cuda = struct {
         }
     }
 
-    /// Absorb kept rows with their following tokens, then draft: several drafting streams batched (Head.chains).
+    /// Absorb kept rows with their following tokens, batching chains and zero-depth absorbs separately.
     fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
         const self = of(ptr);
         const h = self.head orelse return error.NoDraftHead;
         var drafting: usize = 0;
         for (requests) |r| drafting += @intFromBool(r.depth > 0);
+        const absorbing = requests.len - drafting;
         var parts: [engine.max_streams]mtp.Part = undefined;
+        var absorbs: [engine.max_streams]mtp.Part = undefined;
         var batched: usize = 0;
+        var absorbed: usize = 0;
         var rows: usize = 0;
+        var absorb_rows: usize = 0;
         for (requests) |r| {
             const l = try self.bindLane(r.stream, if (r.rows) |path| path.len else null);
             if (r.position != self.e.pos + 1) return error.PositionMismatch;
@@ -478,19 +482,33 @@ pub const Cuda = struct {
                 break :blk first[0..];
             };
             const v = h.vocab(r.stream.context.items);
-            if (drafting < 2 or r.depth == 0 or !@import("cuda_wide.zig").batches(self.e.c, batched, rows, follow.len)) {
+            if (follow.len < 1 or follow.len > state.windowRows(self.e.c) or r.depth >= state.windowRows(self.e.c)) return error.BadDraftRequest;
+            const absorb = r.depth == 0;
+            if (absorb and absorbing > 1 and !@import("cuda_wide.zig").batches(self.e.c, absorbed, absorb_rows, follow.len)) {
+                try h.absorbs(absorbs[0..absorbed]);
+                absorbed = 0;
+                absorb_rows = 0;
+            }
+            if ((absorb and absorbing == 1) or (!absorb and (drafting < 2 or !@import("cuda_wide.zig").batches(self.e.c, batched, rows, follow.len)))) {
                 try h.chain(follow, r.depth, v);
                 l.keep = h.keep;
                 continue;
             }
-            if (r.depth >= state.windowRows(self.e.c)) return error.BadDraftRequest;
             try self.e.ops().upload(self.e.b.sampled, std.mem.sliceAsBytes(follow));
-            parts[batched] = .{ .k_cache = h.k_cache, .v_cache = h.v_cache, .table = self.e.b.table, .probs = h.probs, .ids = self.e.b.ids, .hidden = self.e.b.hidden, .sampled = self.e.b.sampled, .rule = if (self.e.sampling != null) self.e.b.rule else null, .rule_host = if (self.e.sampling) |x| sampler.rule(x) else null, .pos = h.pos, .keep = follow.len, .depth = r.depth, .vocab = v };
+            const part: mtp.Part = .{ .k_cache = h.k_cache, .v_cache = h.v_cache, .table = self.e.b.table, .probs = h.probs, .ids = self.e.b.ids, .hidden = self.e.b.hidden, .sampled = self.e.b.sampled, .rule = if (self.e.sampling != null) self.e.b.rule else null, .rule_host = if (self.e.sampling) |x| sampler.rule(x) else null, .pos = h.pos, .keep = follow.len, .depth = r.depth, .vocab = v };
             l.keep = follow.len; // as h.chain records h.keep: a reclaim begins this head again at these rows
             h.pos += follow.len;
+            if (absorb) {
+                absorbs[absorbed] = part;
+                absorbed += 1;
+                absorb_rows += follow.len;
+                continue;
+            }
+            parts[batched] = part;
             batched += 1;
             rows += follow.len;
         }
+        if (absorbed > 0) try h.absorbs(absorbs[0..absorbed]);
         if (batched > 0) try h.chains(parts[0..batched]);
     }
 
@@ -528,27 +546,33 @@ pub const Cuda = struct {
     }
 };
 
-test "latent Bolt allows copy drafts and shared rounds without an MTP head" {
+test "GB300 headless Super and Bolt batch 16 streams with their own row limits" {
     var e: Engine = undefined;
+    e.c = std.mem.zeroes(config.Config);
     e.c.latent = 128;
+    e.c.fleet_batch = true;
     var c: Cuda = undefined;
     c.e = &e;
     c.head = null;
-    c.copy_drafts = true;
+    c.copy_drafts = false;
     c.cost_count = 0;
     c.mtp_ms = 0;
     c.mtp_drafts = null;
     c.mtp_confidence = null;
-    const f = c.facts();
-    try std.testing.expectEqual(@as(u32, state.max_rows), f.exact_width);
-    try std.testing.expect(f.hidden_rows);
-    try std.testing.expect(f.max_streams > 1);
-    try std.testing.expect(!f.mtp);
+    for ([_]bool{ false, true }) |bolt| {
+        e.c.bolt = bolt;
+        const f = c.facts();
+        const rows: u32 = if (bolt) 16 else 32;
+        try std.testing.expectEqual(rows, f.exact_width);
+        try std.testing.expectEqual(rows, f.batch_rows);
+        try std.testing.expectEqual(@as(u32, 16), f.max_streams);
+        try std.testing.expect(f.hidden_rows and !f.mtp and !f.copy_drafts);
+    }
 }
 
 test "zero grant: Nemotron CUDA preserves later drafts through a long shared skip" {
     var e: Engine = undefined;
-    e.c.latent = 0;
+    e.c = std.mem.zeroes(config.Config);
     var b: Cuda = undefined;
     b.e = &e;
     b.head = @ptrFromInt(16);

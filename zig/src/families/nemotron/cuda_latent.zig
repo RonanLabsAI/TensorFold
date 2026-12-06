@@ -34,6 +34,9 @@ pub const Fns = struct {
     topk_few: cuda.Function,
     combine: cuda.Function,
     moe_out: cuda.Function,
+    combine4: cuda.Function,
+    moe_out4: cuda.Function,
+    vec4: bool,
     combine_sums: cuda.Function,
     moe_out_sums: cuda.Function,
     share_ids: cuda.Function,
@@ -47,6 +50,9 @@ pub const Fns = struct {
             .topk_few = try mod.function("tf_super_topk_few"),
             .combine = try mod.function("tf_super_combine"),
             .moe_out = try mod.function("tf_super_moe_out"),
+            .combine4 = try mod.function("tf_super_combine4"),
+            .moe_out4 = try mod.function("tf_super_moe_out4"),
+            .vec4 = @import("cuda_wide.zig").enabled("TF_NEMO_FUSE"),
             .combine_sums = try mod.function("tf_super_combine_sums"),
             .moe_out_sums = try mod.function("tf_super_moe_out_sums"),
             .share_ids = try mod.function("tf_super_share_ids"),
@@ -69,6 +75,10 @@ pub const Fns = struct {
         try go(x.topk, s, .{ rows, 1, 1 }, 32, 0, &t);
     }
 };
+
+fn vec4Fits(width: usize, share_stride: usize, row_stride: usize) bool {
+    return width >= 4 and width % 4 == 0 and share_stride % 4 == 0 and row_stride % 4 == 0;
+}
 
 /// Picks a row the wide top-k keeps (one a lane), and experts it ranks (32 a lane); config.parse refuses past them.
 pub const max_picks = @import("config.zig").latent_max_picks;
@@ -431,7 +441,9 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
         a.add(int(c.top_k));
         a.add(b.comb);
         a.add(int(c.latent));
-        try go(fns.combine, o.s, .{ rows, (c.latent + 255) / 256, 1 }, 256, 0, &a);
+        const vec4 = fns.vec4 and vec4Fits(c.latent, share_stride, pair_stride);
+        const block_width: usize = if (vec4) 1024 else 256;
+        try go(if (vec4) fns.combine4 else fns.combine, o.s, .{ rows, (c.latent + block_width - 1) / block_width, 1 }, 256, 0, &a);
     }
     try o.linear().decode(o.s, lt.out, .{ .x = b.comb, .part = o.part }, b.delta, rows);
     if (side) |sd| { // the shared rows' first reader is the add below
@@ -449,7 +461,9 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
     z.add(@as(i64, @intCast(shared_row)));
     z.add(int(n));
     z.add(int(c.hidden));
-    try go(fns.moe_out, o.s, .{ rows, (c.hidden + 255) / 256, 1 }, 256, 0, &z);
+    const vec4 = fns.vec4 and vec4Fits(c.hidden, shared_share, shared_row);
+    const block_width: usize = if (vec4) 1024 else 256;
+    try go(if (vec4) fns.moe_out4 else fns.moe_out, o.s, .{ rows, (c.hidden + block_width - 1) / block_width, 1 }, 256, 0, &z);
 }
 
 /// The shared expert's pair ids for up to `rows` rows (share i % own), written once at load.

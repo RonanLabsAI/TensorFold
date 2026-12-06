@@ -72,6 +72,7 @@ pub const Prompt = struct {
     lean_f32: Function, // and fp32 out
     lean_swiglu: Function, // a gate/up pair on the lean tile, bf16(silu(gate) * up) out
     sms: usize, // the current device's multiprocessors: prompt_lean's blocks (one a multiprocessor, tiles in turn)
+    fast: qmmf.Gated([3]Function) = .{}, // prompt_fast in symbols' order: the e2m1 / e4m3 cvt on sm_100 .. sm_109, the same bits
 
     pub const Tile = enum { lean, classic };
 
@@ -86,6 +87,30 @@ pub const Prompt = struct {
         std.fmt.comptimePrint(name, .{ 0, 1 }),
     };
     const bf16_threads = 256;
+
+    /// prompt16.cu's sm_103 forms of the three instances (TF_SM103_QMMF): the same tile, stages and sums.
+    pub const fast_symbols = [3][:0]const u8{
+        "_ZN11tf_prompt1611prompt_fastILi0ELb0EEEvPK13__nv_bfloat16PKhS5_fPviiiiii",
+        "_ZN11tf_prompt1611prompt_fastILi1ELb0EEEvPK13__nv_bfloat16PKhS5_fPviiiiii",
+        "_ZN11tf_prompt1611prompt_fastILi0ELb1EEEvPK13__nv_bfloat16PKhS5_fPviiiiii",
+    };
+
+    fn resolveFast(mod: Module) ![3]Function {
+        var f: [3]Function = undefined;
+        for (&f, fast_symbols, [3]qmmf.Mode{ .fp4, .fp8, .fp4 }) |*x, sym, mode| {
+            x.* = try mod.function(sym);
+            const sass = try x.attribute(.binary_version);
+            if (sass < 100 or sass > 109) return error.NotDatacenterBlackwell;
+            try x.allowDynamicShared(sharedBytes(mode));
+        }
+        return f;
+    }
+
+    /// Whether an FP4 call takes the classic tile's sm_103 form over the lean tile: its 128 x 128 blocks one wave of
+    /// at most one a multiprocessor (GB300: +21..25% there; past it the lean tile's persistent blocks win).
+    pub fn fastOverLean(m: usize, n: usize, sms: usize) bool {
+        return (m + bm - 1) / bm * ((n + bn - 1) / bn) <= sms;
+    }
 
     /// prompt16.cu Tile<BF16, 128, 128, 2, 4, 3>::SMEM: x and the bf16 words of 64 inputs, three stages.
     pub fn bf16Shared() u32 {
@@ -142,7 +167,8 @@ pub const Prompt = struct {
         try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
         var sms: c_int = 0;
         try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
-        return .{ .mod = mod, .fp4 = fp4, .fp8 = fp8, .fp4_f32 = fp4_f32, .bf16 = bf16, .bf16_f32 = bf16_f32, .lean = lean, .lean_f32 = lean_f32, .lean_swiglu = lean_swiglu, .sms = @intCast(@max(sms, 1)) };
+        const fast: qmmf.Gated([3]Function) = if (!qmmf.sm103Enabled()) .{} else if (resolveFast(mod)) |f| .of(f) else |_| .{};
+        return .{ .mod = mod, .fp4 = fp4, .fp8 = fp8, .fp4_f32 = fp4_f32, .bf16 = bf16, .bf16_f32 = bf16_f32, .lean = lean, .lean_f32 = lean_f32, .lean_swiglu = lean_swiglu, .sms = @intCast(@max(sms, 1)), .fast = fast };
     }
 
     pub fn unload(p: *Prompt) void {
@@ -162,12 +188,16 @@ pub const Prompt = struct {
 
     /// matmulOut() on a chosen FP4 tile (FP8 has the classic one only); both write the same bits.
     pub fn matmulTile(p: Prompt, s: Stream, x: u64, ldx: usize, m: usize, w: qmmf.Weight, y: u64, out: qmmf.Out, tile: Tile) !void {
-        if (w.mode == .fp4 and tile == .lean) return run(s, x, ldx, m, w, y, if (out == .f32) p.lean_f32 else p.lean, p.leanShape(lean_bn), null);
-        const f = switch (w.mode) {
-            .fp4 => if (out == .f32) p.fp4_f32 else p.fp4,
-            .fp8 => if (out == .f32) return error.EpilogueNotBuilt else p.fp8,
+        // the classic tile's sm_103 form where it beats the lean tile on this device: the same bits either way
+        const fast = p.fast.get();
+        const lean = tile == .lean and !(fast != null and fastOverLean(m, w.n, p.sms));
+        if (w.mode == .fp4 and lean) return run(s, x, ldx, m, w, y, if (out == .f32) p.lean_f32 else p.lean, p.leanShape(lean_bn), null);
+        const i: usize = switch (w.mode) {
+            .fp4 => if (out == .f32) 2 else 0,
+            .fp8 => if (out == .f32) return error.EpilogueNotBuilt else 1,
             else => return error.FormatMismatch,
         };
+        const f = if (fast) |set| set[i] else ([3]Function{ p.fp4, p.fp8, p.fp4_f32 })[i];
         return run(s, x, ldx, m, w, y, f, .{ .bm = bm, .bn = bn, .threads = threads, .shared = sharedBytes(w.mode) }, null);
     }
 
@@ -255,6 +285,15 @@ test "the prompt tile's shared bytes and instance names" {
         "_ZN11tf_prompt1613prompt_kernelILi0ELi128ELi128ELi2ELi2ELi2ELb1EEEvPK13__nv_bfloat16PKhS5_fPviiiiii",
         Prompt.symbols[2],
     );
+}
+
+test "the sm_103 prompt forms' names and the FP4 calls they take over the lean tile" {
+    try std.testing.expectEqualStrings("_ZN11tf_prompt1611prompt_fastILi1ELb0EEEvPK13__nv_bfloat16PKhS5_fPviiiiii", Prompt.fast_symbols[1]);
+    for (Prompt.fast_symbols, Prompt.symbols) |fast, plain| try std.testing.expectEqualStrings(plain["_ZN11tf_prompt1613prompt_kernelILi0ELi128ELi128ELi2ELi2ELi2E".len..], fast["_ZN11tf_prompt1611prompt_fastILi0E".len..]);
+    // GB300's 152 SMs: 300 rows of a 4096-wide projection (96 blocks) take it, 1024 rows (256 blocks) stay lean
+    try std.testing.expect(Prompt.fastOverLean(300, 4096, 152));
+    try std.testing.expect(!Prompt.fastOverLean(1024, 4096, 152));
+    try std.testing.expect(!Prompt.fastOverLean(128, 27648, 152));
 }
 
 test "word tiling reads each nibble where qmm.pack puts it" {

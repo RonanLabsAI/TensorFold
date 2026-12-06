@@ -167,7 +167,8 @@ extern "C" __global__ void __launch_bounds__(256) tf_nemo_attn_merge(const float
 }
 
 // Shared-window copies of the kernels above (a shared body slowed a lone stream): stream k's rows from ROW0[k] on.
-extern "C" __global__ void tf_nemo_kv_write_segs(const AttnSegs sg, const __nv_bfloat16* __restrict__ QKV, int NQKV, int QD, int KVD) {
+template <typename Segs>
+__device__ __forceinline__ void write_segs(const Segs& sg, const __nv_bfloat16* __restrict__ QKV, int NQKV, int QD, int KVD) {
     const int rq = blockIdx.x, k = seg_of(sg, rq);
     __nv_bfloat16* __restrict__ KC = sg.KC[k];
     __nv_bfloat16* __restrict__ VC = sg.VC[k];
@@ -176,6 +177,10 @@ extern "C" __global__ void tf_nemo_kv_write_segs(const AttnSegs sg, const __nv_b
         KC[at + o] = QKV[static_cast<int64_t>(rq) * NQKV + QD + o];
         VC[at + o] = QKV[static_cast<int64_t>(rq) * NQKV + QD + KVD + o];
     }
+}
+
+extern "C" __global__ void tf_nemo_kv_write_segs(const AttnSegs sg, const __nv_bfloat16* __restrict__ QKV, int NQKV, int QD, int KVD) {
+    write_segs(sg, QKV, NQKV, QD, KVD);
 }
 
 #define SEG_HD HD
@@ -191,6 +196,39 @@ extern "C" __global__ void tf_nemo_kv_write_segs(const AttnSegs sg, const __nv_b
 #define SEG_CHUNK tf_paged_attn_chunk_segs_64
 #define SEG_MERGE tf_paged_attn_merge_segs_64
 #include "paged_attn_segs.cuh"
+
+// The generic paged-attention exports keep their 8-stream argument ABI.
+constexpr int NEMO_MAXSEG = 16;
+struct NemoAttnSegs {
+    __nv_bfloat16* KC[NEMO_MAXSEG];
+    __nv_bfloat16* VC[NEMO_MAXSEG];
+    const int* META[NEMO_MAXSEG];
+    const int* PT[NEMO_MAXSEG];
+    long long PS;
+    int ROW0[NEMO_MAXSEG];
+    int N;
+};
+static_assert(sizeof(NemoAttnSegs) == 592);
+
+__device__ __forceinline__ int seg_of(const NemoAttnSegs& sg, int rq) {
+    int k = 0;
+    while (k + 1 < sg.N && sg.ROW0[k + 1] <= rq) ++k;
+    return k;
+}
+
+extern "C" __global__ void tf_nemo_kv_write_segs_16(const NemoAttnSegs sg, const __nv_bfloat16* __restrict__ QKV,
+                                                  int NQKV, int QD, int KVD) {
+    write_segs(sg, QKV, NQKV, QD, KVD);
+}
+
+#define AttnSegs NemoAttnSegs
+#define SEG_HD HD
+#define SEG_KW KW
+#define SEG_WIDE 1
+#define SEG_CHUNK tf_nemo_attn_chunk_segs_16
+#define SEG_MERGE tf_nemo_attn_merge_segs_16
+#include "paged_attn_segs.cuh"
+#undef AttnSegs
 
 // tf_nemo_attn_chunk with the next key tile loading into registers while this one computes (same values, same order).
 extern "C" __global__ void __launch_bounds__(256, 2) tf_nemo_attn_chunk_pf(const __nv_bfloat16* __restrict__ QKV, const __nv_bfloat16* __restrict__ KC,

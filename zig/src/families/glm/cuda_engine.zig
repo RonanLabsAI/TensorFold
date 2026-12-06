@@ -195,8 +195,9 @@ pub const Engine = struct {
             for (tl, 0..) |*l, i| l.* = @intCast(sp.from + i);
             break :blk tl;
         } else &[_]u32{};
-        e.* = .{ .gpa = gpa, .io = io, .heat_gate = .{ .bands = o.settings.heat, .root = @import("cuda_engine_prof.zig").heatRoot() }, .shared_buf = undefined, .d = d, .c = c, .share = share, .spans = spans, .lib = lib, .comm = comm, .group = null, .mesh = place, .backend = backend, .collective = backend.collective(), .checkpoint_digest = checkpoint_digest, .settings = o.settings, .m = m, .stream = stream, .pieces = pieces, .w = undefined, .capacity = o.capacity, .bp = undefined, .bd = undefined, .bm = undefined, .pairs = undefined, .smp = undefined, .prompt_out = undefined, .mtp = o.mtp, .graphs = if (o.settings.graphs and tail_spec == null) .{} else null };
-        if (tail_spec != null and o.settings.graphs and rank == 0) {
+        const graphs_on = o.settings.graphsOn(ctx.capability() catch null); // TF_GLM_GRAPHS, or on by default on sm_103
+        e.* = .{ .gpa = gpa, .io = io, .heat_gate = .{ .bands = o.settings.heat, .root = @import("cuda_engine_prof.zig").heatRoot() }, .shared_buf = undefined, .d = d, .c = c, .share = share, .spans = spans, .lib = lib, .comm = comm, .group = null, .mesh = place, .backend = backend, .collective = backend.collective(), .checkpoint_digest = checkpoint_digest, .settings = o.settings, .m = m, .stream = stream, .pieces = pieces, .w = undefined, .capacity = o.capacity, .bp = undefined, .bd = undefined, .bm = undefined, .pairs = undefined, .smp = undefined, .prompt_out = undefined, .mtp = o.mtp, .graphs = if (graphs_on and tail_spec == null) .{} else null };
+        if (tail_spec != null and graphs_on and rank == 0) {
             std.log.info("glm: TF_GLM_TAIL_DEVICE disables TF_GLM_GRAPHS in phase 1", .{});
         }
         e.keep_seqs = o.settings.keep_seqs; // release keeps a slot's sequence with TF_GLM_KEEP_SEQS=1

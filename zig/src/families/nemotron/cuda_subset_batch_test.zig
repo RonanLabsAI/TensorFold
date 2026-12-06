@@ -37,6 +37,7 @@ const Frame = struct {
     var stride: usize = 0;
     var draws: usize = 0;
     var samples: usize = 0;
+    var absorbs: usize = 0;
     var errors: usize = 0;
     var activations: [2]f32 = .{ 1, 2 };
     fn reset() void {
@@ -44,11 +45,24 @@ const Frame = struct {
         live = @splat(0);
         draws = 0;
         samples = 0;
+        absorbs = 0;
         errors = 0;
         activations = .{ 1, 2 };
     }
     fn network(head: *Head, spans: []const mtp.Span, tail: bool) !void {
-        try t.expect(tail and spans.len <= 2 and level < 3);
+        if (!tail) {
+            try t.expectEqual(@as(usize, 2), spans.len);
+            for (spans, 0..) |span, k| {
+                try t.expectEqual(@intFromPtr(&buffers[k].hk), span.k_cache);
+                try t.expectEqual(@as(u32, @intCast(positions[k])), mem(u32, span.meta)[0]);
+                try t.expectEqual(k, span.row0);
+                try t.expectEqual(@as(usize, 1), span.rows);
+                try t.expectEqual(@as(u32, 1), mem(u32, head.tok)[k]);
+            }
+            absorbs += 1;
+            return;
+        }
+        try t.expect(spans.len <= 2 and level < 3);
         h = head;
         live[level] = spans.len;
         level += 1;
@@ -243,6 +257,7 @@ test "restored head: 15 and 16 token transitions reach mixed shrinking real chai
     Fake.e = e;
     Fake.used = @splat(false);
     e.* = undefined;
+    e.par_shared = false;
     e.usage = null;
     e.gpa = t.allocator;
     e.ctx = &ctx;
@@ -373,6 +388,14 @@ test "restored head: 15 and 16 token transitions reach mixed shrinking real chai
         try t.expectEqual(@as(u32, 0xf00dbaad), own.ids[0]);
         for (own.ids[4..]) |v| try t.expectEqual(@as(u32, 0xf00dbaad), v);
         for (other.ids[3..]) |v| try t.expectEqual(@as(u32, 0xf00dbaad), v);
+        try restore(e, &h, &e.own, &s);
+        try restore(e, &h, &neighbor, &n);
+        Frame.reset();
+        try b.backend().draft(&.{ request(&s, 0), request(&n, 0) });
+        try t.expectEqual(@as(usize, 1), Frame.absorbs);
+        try t.expectEqual(@as(usize, 0), Frame.samples);
+        try t.expectEqual(Frame.positions[0] + 1, e.own.head_pos);
+        try t.expectEqual(Frame.positions[1] + 1, h.pos);
         try e.stream.synchronize();
     }
     for (Fake.used) |live| try t.expect(!live);
@@ -409,6 +432,7 @@ test "batched draws: eight parts take 15 or fewer greedy draw-side launches a le
     Fake.e = e;
     Fake.used = @splat(false);
     e.* = undefined;
+    e.par_shared = false;
     e.gpa = t.allocator;
     e.ctx = &ctx;
     e.stream = .{ .d = &d, .handle = null };
