@@ -3021,6 +3021,307 @@ tf_dsv41_mxfp4_dn_tk_split(const __nv_bfloat16* __restrict__ xd,
 }
 
 // --------------------------------------------------------------------------------------------------------------------
+// V13 low-R swap-AB decode kernels (R <= 8: every expert has at most 8 tokens, one n8 token tile). TF_DS_MXFP4_V13=0
+// keeps gu_sc1 / dn_sc1 and their split forms. On GB300 the one-warp sc1 CTAs at R = 1 are bound by each warp's
+// serial instruction stream and dependent-load latency, not by DRAM (hot L2 runs as fast as cold; ~4 cycles an
+// instruction with ~1.4 warps a scheduler), so the R <= 8 kernels give a 16-column tile more warps and less latency:
+//  1. Gate and up run in separate warps (one weight matrix a warp, 4 warps a 32-column CTA); the up warp hands its
+//     accumulators to the gate warp through SMEM for the SwiGLU.
+//  2. A warp's whole scale block (rows x K / 32 contiguous bytes) is copied once with the first K chunk as 16-byte
+//     cp.async words instead of 4-byte copies every chunk.
+//  3. The X words of a lane's own token and K group ride in the per-lane cp.async ring (L1-allocating: every column
+//     tile of an expert reads the same rows), never copied for tokens past cnt (their words stay zero).
+//  4. The four expert-map words are loaded together (one dependent round trip less before the first copies).
+//  5. The down kernels map their expert and issue the first weight chunks before griddepcontrol.wait: the grouping
+//     that wrote the expert map finished before the gate/up grid (their predecessor) passed its own wait, and the
+//     weights are constant, so those copies overlap the gate/up tail; xd is read only after the wait.
+// Every output keeps its single sequential FP32 MMA chain over K with the same A rows and B fragments as sc_warp, so
+// gate/up and down outputs are bit-identical to gu_sc1 / dn_sc1 (and to every V10-V12 kernel) for any R. Measured and
+// dropped: TMA bulk weight stages (fewer resident CTAs), 8-row warps, a software-pipelined chunk loop, and an intra-CTA
+// warp split-K (2 / 4 / 8 K slices summed in fixed order: no faster, and not bit-identical).
+// --------------------------------------------------------------------------------------------------------------------
+namespace dsv41_mxfp4 {
+
+__device__ __forceinline__ void cpa16ca(void* smem, const void* g) {
+    const uint32_t sa = (uint32_t)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(sa), "l"(g) : "memory");
+}
+
+constexpr int LO_KG = 160;  // max scale bytes per row (K <= 5120): a 16-row block is <= 160 uint4
+constexpr int LO_DN_ST = 3;        // down ring depth
+constexpr int LO_GU_SPLIT_ST = 4;  // gate/up ring depth of the split kernel
+
+template <int ST>
+struct LoSmem {
+    uint4 w[ST][2][32];  // lane-own code chunks (rows gq, gq + 8)
+    uint4 x[ST][4][32];  // lane-own X words (token gq, K group t)
+    uint4 s[LO_KG];      // 16 rows x KG scale bytes
+};
+
+// One warp: one weight matrix's rows [row0, row0 + 16) of HBM expert `e` (output columns of the decode) for its
+// cnt <= 8 members. lo_start issues the weight copies of chunks 0 .. ST - 2 (and the scale block) without reading any
+// earlier kernel's output; lo_run adds the X copies and runs the MMA chain into acc ([0] (row gq, token 2t),
+// [1] (row gq, token 2t+1), [2] (row gq+8, token 2t), [3] (row gq+8, token 2t+1)).
+template <int ST>
+__device__ __forceinline__ void lo_issue_w(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, int K,
+                                           int N, int e, int row0, int c, LoSmem<ST>& sm) {
+    const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+    if (c >= (K >> 7)) return;
+    const int st = c % ST;
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+        cpa16(&sm.w[st][h][lane],
+              reinterpret_cast<const uint4*>(codes + ((size_t)e * N + row0 + gq + 8 * h) * (size_t)(K >> 1)) + t + 4 * c);
+    if (c == 0) {
+        const uint4* src = reinterpret_cast<const uint4*>(scales + ((size_t)e * N + row0) * (size_t)(K >> 5));
+        for (int v = lane; v < (K >> 5); v += 32) cpa16(&sm.s[v], src + v);
+    }
+}
+
+template <int ST>
+__device__ __forceinline__ void lo_start(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, int K,
+                                         int N, int e, int row0, LoSmem<ST>& sm) {
+#pragma unroll
+    for (int c = 0; c < ST - 1; ++c) lo_issue_w<ST>(codes, scales, K, N, e, row0, c, sm);
+}
+
+template <bool GU, int ST>
+__device__ __forceinline__ void lo_run(
+    const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
+    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, int K, int N, int e, int cnt, int first,
+    const int* __restrict__ members, int row0, LoSmem<ST>& sm, float (&acc)[4]) {
+    const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+    const int KG = K >> 5, KG4 = K >> 7;
+    const bool xv = gq < cnt;
+    const int pr = xv ? members[first + gq] : 0;
+    const uint4* xr = (GU ? reinterpret_cast<const uint4*>(X + (size_t)((unsigned)pr / (unsigned)top_k) * x_stride)
+                          : reinterpret_cast<const uint4*>(X + (size_t)pr * K)) + 4 * t;
+    auto issue_x = [&](int c) {
+        if (c < KG4 && xv) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) cpa16ca(&sm.x[c % ST][k][lane], xr + 16 * c + k);
+        }
+    };
+    if (!xv) {  // tokens past cnt read zeros: their ring words are never copied
+#pragma unroll
+        for (int q = 0; q < ST; ++q)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sm.x[q][k][lane] = make_uint4(0u, 0u, 0u, 0u);
+    }
+    // group q = {X of chunk q} (+ the weights of chunks 0 .. ST - 2 issued by lo_start before group 0), then
+    // group c = {weights + X of chunk c}: waiting for group c covers chunk c's copies either way.
+#pragma unroll
+    for (int q = 0; q < ST - 1; ++q) {
+        issue_x(q);
+        cpa_commit();
+    }
+    acc[0] = acc[1] = acc[2] = acc[3] = 0.f;
+    const uint8_t* sb = reinterpret_cast<const uint8_t*>(sm.s) + gq * KG + t;
+    auto load = [&](int c, uint4& w0, uint4& w1, uint32_t& s0, uint32_t& s1, uint4 (&xx)[4]) {
+        lo_issue_w<ST>(codes, scales, K, N, e, row0, c + ST - 1, sm);
+        issue_x(c + ST - 1);
+        cpa_commit();
+        cpa_wait<ST - 1>();
+        if (c == 0) __syncwarp();  // the scale block is copied by all lanes
+        const int st = c % ST;
+        w0 = sm.w[st][0][lane];
+        w1 = sm.w[st][1][lane];
+        s0 = ue8m0_to_bf16x2(sb[4 * c]);
+        s1 = ue8m0_to_bf16x2(sb[8 * KG + 4 * c]);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) xx[k] = sm.x[st][k][lane];
+    };
+    auto deq = [&](const uint4& w0, const uint4& w1, uint32_t s0, uint32_t s1, uint32_t (&A)[8][4]) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t wl = u4_word(w0, j >> 1) >> ((j & 1) * 16);
+            const uint32_t wh = u4_word(w1, j >> 1) >> ((j & 1) * 16);
+            A[j][0] = mul2(e2m1x2_to_bf16x2(wl), s0);
+            A[j][1] = mul2(e2m1x2_to_bf16x2(wh), s1);
+            A[j][2] = mul2(e2m1x2_to_bf16x2(wl >> 8), s0);
+            A[j][3] = mul2(e2m1x2_to_bf16x2(wh >> 8), s1);
+        }
+    };
+    uint4 w0, w1, xc[4];
+    uint32_t s0, s1, A[8][4];
+    for (int c = 0; c < KG4; ++c) {
+        load(c, w0, w1, s0, s1, xc);
+        deq(w0, w1, s0, s1, A);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            mma_m16n8k16(acc, A[j][0], A[j][1], A[j][2], A[j][3], u4_word(xc[j >> 1], (j & 1) * 2),
+                         u4_word(xc[j >> 1], (j & 1) * 2 + 1));
+    }
+    cpa_wait<0>();
+}
+
+// Gate/up: a CTA of 2 * TPC warps owns TPC column tiles of 16 columns; warp 2 * tile runs the gate matrix and
+// warp 2 * tile + 1 the up matrix. All threads of the CTA must call it (one CTA barrier).
+template <int ST, int TPC>
+__device__ __forceinline__ void lo_gu_cta(
+    const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
+    const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
+    const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,
+    int D, int I, float limit, int e, int cnt, int first, const int* __restrict__ members,
+    __nv_bfloat16* __restrict__ xd, int col_cta, LoSmem<ST>* sm, float (*xu)[4][32]) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+    const int tile = warp >> 1, m = warp & 1;
+    const int col0 = col_cta + 16 * tile;
+    const uint8_t* cb = m ? w3_codes : w1_codes;
+    const uint8_t* sbp = m ? w3_scales : w1_scales;
+    float acc[4];
+    lo_start<ST>(cb, sbp, D, I, e, col0, sm[warp]);
+    lo_run<true, ST>(X, x_stride, top_k, cb, sbp, D, I, e, cnt, first, members, col0, sm[warp], acc);
+    if (m) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) xu[tile][k][lane] = acc[k];
+    }
+    __syncthreads();
+    if (!m) {
+#pragma unroll
+        for (int s2 = 0; s2 < 2; ++s2) {
+            const int i = 2 * t + s2;
+            if (i < cnt) {
+                const int pr = members[first + i];
+                xd[(size_t)pr * I + col0 + gq] = __float2bfloat16_rn(swiglu_f32(acc[s2], xu[tile][s2][lane], limit));
+                xd[(size_t)pr * I + col0 + gq + 8] = __float2bfloat16_rn(swiglu_f32(acc[2 + s2], xu[tile][2 + s2][lane], limit));
+            }
+        }
+    }
+}
+
+// Down: after lo_start (issued before griddepcontrol.wait), one warp owns columns [col0, col0 + 16).
+template <int ST>
+__device__ __forceinline__ void lo_dn_finish(
+    const __nv_bfloat16* __restrict__ xd, const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
+    int I, int D, int e, int cnt, int first, const int* __restrict__ members, float* __restrict__ y, int col0,
+    LoSmem<ST>& sm) {
+    const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+    float acc[4];
+    lo_run<false, ST>(xd, 0, 1, w2_codes, w2_scales, I, D, e, cnt, first, members, col0, sm, acc);
+#pragma unroll
+    for (int s2 = 0; s2 < 2; ++s2) {
+        const int i = 2 * t + s2;
+        if (i < cnt) {
+            const int pr = members[first + i];
+            y[(size_t)pr * D + col0 + gq] = acc[s2];
+            y[(size_t)pr * D + col0 + gq + 8] = acc[2 + s2];
+        }
+    }
+}
+
+}  // namespace dsv41_mxfp4
+
+// HBM-only low-R kernels (R <= 8). Gate/up grid: (maxu, I / 32), Block: 128, dynamic SMEM lo_gu_smem(ST) (two
+// 16-column tiles of a gate and an up warp). Down grid: (maxu, D / 32), Block: 64 (two 16-column warps). Same arguments
+// as gu_sc1 / dn_sc1.
+#define DEF_GU_LO(NAME, ST)                                                                                           \
+    extern "C" __global__ void __launch_bounds__(128) NAME(                                                           \
+        const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,                                                 \
+        const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,                                  \
+        const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,                                  \
+        int D, int I, float limit,                                                                                    \
+        const int* __restrict__ active_ids, const int* __restrict__ active_count,                                     \
+        const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                       \
+        const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {                                            \
+        extern __shared__ __align__(16) uint8_t lo_dsm[];                                                             \
+        __shared__ float xu[2][4][32];                                                                                \
+        const int u = blockIdx.x; /* < maxu <= E: the expert-map words are in bounds (unused past nact) */            \
+        dsv41_mxfp4::pdl_wait();                                                                                      \
+        const int nact = active_count[0], cnt = member_cnt[u], e = active_ids[u], first = member_off[u];              \
+        if (u >= nact || cnt <= 0) return;                                                                            \
+        dsv41_mxfp4::lo_gu_cta<ST, 2>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I,      \
+                                             limit, e, cnt, first, members, xd, blockIdx.y * 32,                      \
+                                             reinterpret_cast<dsv41_mxfp4::LoSmem<ST>*>(lo_dsm), xu);          \
+        dsv41_mxfp4::pdl_launch();                                                                                    \
+    }
+DEF_GU_LO(tf_dsv41_mxfp4_gu_lo4, 4)
+DEF_GU_LO(tf_dsv41_mxfp4_gu_lo3, 3)
+
+extern "C" __global__ void __launch_bounds__(64)
+tf_dsv41_mxfp4_dn_lo(const __nv_bfloat16* __restrict__ xd,
+                     const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
+                     int I, int D,
+                     const int* __restrict__ active_ids, const int* __restrict__ active_count,
+                     const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+                     const int* __restrict__ members, float* __restrict__ y) {
+    __shared__ dsv41_mxfp4::LoSmem<dsv41_mxfp4::LO_DN_ST> sm[2];
+    // the expert map and the weights may be read before the wait (see 5. above); xd only after it
+    const int u = blockIdx.x;  // < maxu <= E
+    const int nact = active_count[0], cnt = member_cnt[u], e = active_ids[u], first = member_off[u];
+    if (u >= nact || cnt <= 0) return;
+    const int warp = threadIdx.x >> 5, col0 = blockIdx.y * 32 + warp * 16;
+    dsv41_mxfp4::lo_start<dsv41_mxfp4::LO_DN_ST>(w2_codes, w2_scales, I, D, e, col0, sm[warp]);
+    dsv41_mxfp4::pdl_wait();
+    dsv41_mxfp4::lo_dn_finish<dsv41_mxfp4::LO_DN_ST>(xd, w2_codes, w2_scales, I, D, e, cnt, first, members, y,
+                                                            col0, sm[warp]);
+    dsv41_mxfp4::pdl_launch();
+}
+
+// Split HBM3e + Grace NVLink-C2C low-R kernels (R <= 8). Grids and arguments as gu_sc1_split / dn_sc1_split: host
+// experts run the C2C staging tiles on every 32-column CTA; HBM experts run gu_lo's two 16-column gate/up tiles on
+// every CTA (dynamic SMEM lo_gu_split_smem) and dn_lo's warps four to a 64-column CTA on the first D / 64 CTAs.
+extern "C" __global__ void __launch_bounds__(128)
+tf_dsv41_mxfp4_gu_lo_split(const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
+                           const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
+                           const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,
+                           const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,
+                           const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,
+                           int hbm_e, int D, int I, float limit,
+                           const int* __restrict__ active_ids, const int* __restrict__ active_count,
+                           const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+                           const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {
+    extern __shared__ __align__(16) uint8_t lo_dsm[];
+    __shared__ float xu[2][4][32];
+    const int u = blockIdx.x;  // < maxu <= E
+    dsv41_mxfp4::pdl_wait();
+    const int nact = active_count[0], cnt = member_cnt[u], slot = active_ids[u], first = member_off[u];
+    if (u >= nact || cnt <= 0) return;
+    if (slot >= hbm_e) {
+        dsv41_mxfp4::host_gate_up_tile<false>(
+            X, x_stride, top_k, host_w1_codes, host_w1_scales, host_w3_codes, host_w3_scales, D, I, limit,
+            slot - hbm_e, cnt, first, members, xd, reinterpret_cast<uint4(*)[8][32]>(lo_dsm),
+            reinterpret_cast<uint8_t(*)[8 * 160]>(lo_dsm + 4 * 8 * 32 * sizeof(uint4)));
+    } else {
+        dsv41_mxfp4::lo_gu_cta<dsv41_mxfp4::LO_GU_SPLIT_ST, 2>(
+            X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, limit, slot, cnt, first, members, xd,
+            blockIdx.y * 32, reinterpret_cast<dsv41_mxfp4::LoSmem<dsv41_mxfp4::LO_GU_SPLIT_ST>*>(lo_dsm), xu);
+    }
+    dsv41_mxfp4::pdl_launch();
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_dsv41_mxfp4_dn_lo_split(const __nv_bfloat16* __restrict__ xd,
+                           const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
+                           const uint8_t* __restrict__ host_w2_codes, const uint8_t* __restrict__ host_w2_scales,
+                           int hbm_e, int I, int D,
+                           const int* __restrict__ active_ids, const int* __restrict__ active_count,
+                           const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+                           const int* __restrict__ members, float* __restrict__ y) {
+    constexpr size_t LO_B = 4 * sizeof(dsv41_mxfp4::LoSmem<dsv41_mxfp4::LO_DN_ST>);
+    constexpr size_t HO_B = 4 * 576 * sizeof(uint4) + 4 * 8 * 72;
+    __shared__ __align__(16) uint8_t smem[LO_B > HO_B ? LO_B : HO_B];
+    const int u = blockIdx.x;  // < maxu <= E
+    const int nact = active_count[0], cnt = member_cnt[u], slot = active_ids[u], first = member_off[u];
+    if (u >= nact || cnt <= 0) return;
+    if (slot >= hbm_e) {
+        dsv41_mxfp4::pdl_wait();
+        dsv41_mxfp4::host_down_tile<false>(xd, host_w2_codes, host_w2_scales, I, D, slot - hbm_e, cnt, first, members,
+                                           y, reinterpret_cast<uint4(*)[576]>(smem),
+                                           reinterpret_cast<uint8_t(*)[8 * 72]>(smem + 4 * 576 * sizeof(uint4)));
+    } else {
+        if ((int)blockIdx.y >= (D >> 6)) return;
+        const int warp = threadIdx.x >> 5, col0 = blockIdx.y * 64 + warp * 16;
+        auto& sm = reinterpret_cast<dsv41_mxfp4::LoSmem<dsv41_mxfp4::LO_DN_ST>*>(smem)[warp];
+        dsv41_mxfp4::lo_start<dsv41_mxfp4::LO_DN_ST>(w2_codes, w2_scales, I, D, slot, col0, sm);
+        dsv41_mxfp4::pdl_wait();
+        dsv41_mxfp4::lo_dn_finish<dsv41_mxfp4::LO_DN_ST>(xd, w2_codes, w2_scales, I, D, slot, cnt, first,
+                                                                members, y, col0, sm);
+    }
+    dsv41_mxfp4::pdl_launch();
+}
+
+// --------------------------------------------------------------------------------------------------------------------
 // TF_DS_MXFP4_TC: Blackwell tcgen05 block-scaled tensor-core decode MoE (sm_100a / sm_103a only).
 // sm_103a has no warp-level block-scaled or FP4 mma.sync (ptxas rejects them; FP8 mma.sync lowers to F2FP + HMMA.F16),
 // so this path issues `tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X` (UTCQMMA): A = 128 weight
