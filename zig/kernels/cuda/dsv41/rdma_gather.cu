@@ -2,7 +2,7 @@
 // kernel copies this rank's fp32 slice into a pinned host ring slot and rings a doorbell; the host's proxy thread
 // (rdma.zig) RDMA-writes the slot to every peer with an immediate and publishes a peer's flag once all its parts
 // are in; the collecting kernels wait for the flags and copy the slots out in rank order, or straight into the caller's
-// views (gather_into). The kernel bodies are the served build's; only their names are the family's.
+// views (gather_into).
 // v7: a nonzero `pdl` makes each kernel wait for the one before it and let the next one launch (programmatic dependent
 // launches, sm_90+), so the pair does not break a chain of early launches.
 
@@ -13,6 +13,7 @@
 namespace {
 constexpr int STAGE_THREADS = 512;
 constexpr int COLLECT_THREADS = 256;
+constexpr uint64_t FORCE_STRIPE = uint64_t(1) << 63;  // host size word only (rdma_seq.zig)
 
 __device__ __forceinline__ uint64_t load_sys(const uint64_t* p) {
     uint64_t v;
@@ -52,7 +53,19 @@ __device__ __forceinline__ unsigned pack_pair(float a, float b) {
 }
 
 __device__ __forceinline__ uint4 pack8(const float4* src, int i) {
-    const float4 a = src[2 * i], b = src[2 * i + 1];
+    const float4* in = src + 2 * i;
+    float4 a, b;
+#if __CUDA_ARCH__ == 1030
+    if ((reinterpret_cast<uintptr_t>(src) & 31) == 0) {
+        asm("ld.global.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+            : "=f"(a.x), "=f"(a.y), "=f"(a.z), "=f"(a.w), "=f"(b.x), "=f"(b.y), "=f"(b.z), "=f"(b.w)
+            : "l"(in) : "memory");
+    } else
+#endif
+    {
+        a = in[0];
+        b = in[1];
+    }
     return make_uint4(pack_pair(a.x, a.y), pack_pair(a.z, a.w), pack_pair(b.x, b.y), pack_pair(b.z, b.w));
 }
 
@@ -61,15 +74,24 @@ __device__ __forceinline__ void widen8(float4* dst, int i, uint4 v) {
     const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
     const float2 c = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
     const float2 d = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
-    dst[2 * i] = make_float4(a.x, a.y, b.x, b.y);
-    dst[2 * i + 1] = make_float4(c.x, c.y, d.x, d.y);
+    float4* out = dst + 2 * i;
+#if __CUDA_ARCH__ == 1030
+    if ((reinterpret_cast<uintptr_t>(dst) & 31) == 0) {
+        asm("st.global.v8.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};" ::
+            "l"(out), "f"(a.x), "f"(a.y), "f"(b.x), "f"(b.y), "f"(c.x), "f"(c.y), "f"(d.x), "f"(d.y)
+            : "memory");
+        return;
+    }
+#endif
+    out[0] = make_float4(a.x, a.y, b.x, b.y);
+    out[1] = make_float4(c.x, c.y, d.x, d.y);
 }
 
 // Each block: wait until the slot's last writes are done, copy its share of the partial in; the last block to finish
 // (a counter) publishes the size and the doorbell. (One block took ~6 us for a 6-row window's 120 KB and ~35 us for a
 // 6-row head's 1.5 MB into the pinned ring on GB10; 8-16 blocks 2.5 and 9.) Every block reads the sequence before it
 // counts itself in, and only the last one, after every block has, advances it.
-template <bool Bf16>
+template <bool Bf16, bool Chunk = false>
 __device__ __forceinline__ void stage(const float4* __restrict__ src, int n4,
         char* send_ring, uint64_t* sizes, uint64_t* doorbell, const uint64_t* sent, uint64_t* seq, int slots,
         uint64_t max_bytes, uint64_t* probe, const uint64_t* abort_word, unsigned* staged, int fence_mode,
@@ -78,6 +100,7 @@ __device__ __forceinline__ void stage(const float4* __restrict__ src, int n4,
     __shared__ int s_last;
     pdl_enter(pdl);                              // before anything reads the partial or this gather's sequence
     const uint64_t t0 = now_ns();
+    const uint64_t size = (uint64_t)n4 * 16 | (Chunk ? FORCE_STRIPE : 0);
     if (threadIdx.x == 0) {
         const uint64_t q = *seq + 1;
         const int slot = (int)(q % slots);
@@ -86,7 +109,7 @@ __device__ __forceinline__ void stage(const float4* __restrict__ src, int n4,
                 if ((i & 1023) == 0 && load_sys(abort_word)) break;
         s_seq = q;
         // fence_mode 1: the size is written before this block's release below, so the publish needs no second fence
-        if (fence_mode && blockIdx.x == 0) store_relaxed_sys(sizes + slot, (uint64_t)n4 * 16);
+        if (fence_mode && blockIdx.x == 0) store_relaxed_sys(sizes + slot, size);
     }
     __syncthreads();
     const uint64_t q = s_seq;
@@ -120,12 +143,12 @@ __device__ __forceinline__ void stage(const float4* __restrict__ src, int n4,
             // the fence above acquired every block's release (data and size) and orders them before this strong store
             store_relaxed_sys(doorbell, q);
         } else {
-            store_sys(sizes + slot, (uint64_t)n4 * 16);
+            store_sys(sizes + slot, size);
             store_sys(doorbell, q);
         }
         if (probe) {
             probe[0] += now_ns() - t0;
-            probe[4] = now_ns();
+            probe[4 + (q & 1)] = now_ns();
         }
     }
     if (own_dst) {
@@ -164,13 +187,29 @@ extern "C" __global__ void __launch_bounds__(STAGE_THREADS) dsv41_rdma_stage_bf1
                 probe, abort_word, staged, fence_mode, reinterpret_cast<float4*>(own_dst), 0, 0, pdl);
 }
 
+extern "C" __global__ void __launch_bounds__(STAGE_THREADS) dsv41_rdma_stage_chunk(const float4* src, int n4,
+        char* send_ring, uint64_t* sizes, uint64_t* doorbell, const uint64_t* sent, uint64_t* seq, int slots,
+        uint64_t max_bytes, uint64_t* probe, const uint64_t* abort_word, unsigned* staged, int fence_mode,
+        float4* own_dst, int own_row4, long long own_stride4, int pdl) {
+    stage<false, true>(src, n4, send_ring, sizes, doorbell, sent, seq, slots, max_bytes, probe, abort_word, staged,
+                       fence_mode, own_dst, own_row4, own_stride4, pdl);
+}
+
+extern "C" __global__ void __launch_bounds__(STAGE_THREADS) dsv41_rdma_stage_bf16_chunk(const float* src, int n8,
+        char* send_ring, uint64_t* sizes, uint64_t* doorbell, const uint64_t* sent, uint64_t* seq, int slots,
+        uint64_t max_bytes, uint64_t* probe, const uint64_t* abort_word, unsigned* staged, int fence_mode,
+        float* own_dst, int pdl) {
+    stage<true, true>(reinterpret_cast<const float4*>(src), n8, send_ring, sizes, doorbell, sent, seq, slots, max_bytes,
+                      probe, abort_word, staged, fence_mode, reinterpret_cast<float4*>(own_dst), 0, 0, pdl);
+}
+
 // Wait for every peer's flag at this sequence, then copy the slots (and this rank's own source) out in rank order.
-extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect(const float4* __restrict__ own,
+static __device__ __forceinline__ void collect(const float4* __restrict__ own,
         float4* __restrict__ dst, int n4, const char* recv_ring, const uint64_t* flags, const uint64_t* seq, int rank,
         int world, int slots, uint64_t max_bytes, uint64_t* probe, const uint64_t* abort_word, int skip_own, int unroll,
-        int pdl) {
+        int pdl, int rank_n4, int seq_back) {
     pdl_enter(pdl);                              // the staging kernel's sequence and own slice are written
-    const uint64_t q = *seq;
+    const uint64_t q = *seq - seq_back;
     const int slot = (int)(q % slots);
     if (threadIdx.x < world && threadIdx.x != rank)
         for (uint32_t i = 1; load_sys(flags + (size_t)slot * world + threadIdx.x) < q; ++i)
@@ -178,7 +217,7 @@ extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect
     __syncthreads();
     const uint64_t t2 = now_ns();
     for (int p = 0; p < world; ++p) {
-        float4* out = dst + (size_t)p * n4;
+        float4* out = dst + (size_t)p * rank_n4;
         if (p == rank) {
             if (skip_own) continue;              // the staging kernel wrote it
             for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) out[i] = own[i];
@@ -206,11 +245,27 @@ extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect
     if (probe && blockIdx.x == 0) {
         __syncthreads();
         if (threadIdx.x == 0) {
-            probe[1] += t2 - probe[4];
+            probe[1] += t2 - probe[4 + (q & 1)];
             probe[2] += now_ns() - t2;
             probe[3] += 1;
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect(const float4* own,
+        float4* dst, int n4, const char* recv_ring, const uint64_t* flags, const uint64_t* seq, int rank,
+        int world, int slots, uint64_t max_bytes, uint64_t* probe, const uint64_t* abort_word, int skip_own, int unroll,
+        int pdl) {
+    collect(own, dst, n4, recv_ring, flags, seq, rank, world, slots, max_bytes, probe, abort_word, skip_own, unroll,
+            pdl, n4, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect_chunk(const float4* own,
+        float4* dst, int n4, const char* recv_ring, const uint64_t* flags, const uint64_t* seq, int rank,
+        int world, int slots, uint64_t max_bytes, uint64_t* probe, const uint64_t* abort_word, int skip_own, int unroll,
+        int pdl, int rank_n4, int seq_back) {
+    collect(own, dst, n4, recv_ring, flags, seq, rank, world, slots, max_bytes, probe, abort_word, skip_own, unroll,
+            pdl, rank_n4, seq_back);
 }
 
 
@@ -263,7 +318,7 @@ extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect
     if (probe && blockIdx.x == 0) {
         __syncthreads();
         if (threadIdx.x == 0) {
-            probe[1] += t2 - probe[4];
+            probe[1] += t2 - probe[4 + (q & 1)];
             probe[2] += now_ns() - t2;
             probe[3] += 1;
         }
@@ -271,11 +326,12 @@ extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect
 }
 
 // BF16 on the ring, contiguous FP32 output in rank order. The local slice gets the same BF16 rounding as every peer.
-extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect_into_bf16(const float* own,
+static __device__ __forceinline__ void collect_bf16(const float* own,
         float* dst, int n8, const char* recv_ring, const uint64_t* flags, const uint64_t* seq, int rank, int world,
-        int slots, uint64_t max_bytes, uint64_t* probe, const uint64_t* abort_word, int skip_own, int unroll, int pdl) {
+        int slots, uint64_t max_bytes, uint64_t* probe, const uint64_t* abort_word, int skip_own, int unroll, int pdl,
+        int rank_n8, int seq_back) {
     pdl_enter(pdl);
-    const uint64_t q = *seq;
+    const uint64_t q = *seq - seq_back;
     const int slot = (int)(q % slots);
     if (threadIdx.x < world && threadIdx.x != rank)
         for (uint32_t i = 1; load_sys(flags + (size_t)slot * world + threadIdx.x) < q; ++i)
@@ -285,7 +341,7 @@ extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect
     const int start = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
     for (int p = 0; p < world; ++p) {
-        float4* out = reinterpret_cast<float4*>(dst) + (size_t)p * n8 * 2;
+        float4* out = reinterpret_cast<float4*>(dst) + (size_t)p * rank_n8 * 2;
         if (p == rank) {
             if (skip_own) continue;
             for (int i = start; i < n8; i += stride) widen8(out, i, pack8(reinterpret_cast<const float4*>(own), i));
@@ -309,9 +365,24 @@ extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect
     if (probe && blockIdx.x == 0) {
         __syncthreads();
         if (threadIdx.x == 0) {
-            probe[1] += t2 - probe[4];
+            probe[1] += t2 - probe[4 + (q & 1)];
             probe[2] += now_ns() - t2;
             probe[3] += 1;
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect_into_bf16(const float* own,
+        float* dst, int n8, const char* recv_ring, const uint64_t* flags, const uint64_t* seq, int rank, int world,
+        int slots, uint64_t max_bytes, uint64_t* probe, const uint64_t* abort_word, int skip_own, int unroll, int pdl) {
+    collect_bf16(own, dst, n8, recv_ring, flags, seq, rank, world, slots, max_bytes, probe, abort_word, skip_own,
+                 unroll, pdl, n8, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect_bf16_chunk(const float* own,
+        float* dst, int n8, const char* recv_ring, const uint64_t* flags, const uint64_t* seq, int rank, int world,
+        int slots, uint64_t max_bytes, uint64_t* probe, const uint64_t* abort_word, int skip_own, int unroll, int pdl,
+        int rank_n8, int seq_back) {
+    collect_bf16(own, dst, n8, recv_ring, flags, seq, rank, world, slots, max_bytes, probe, abort_word, skip_own,
+                 unroll, pdl, rank_n8, seq_back);
 }
