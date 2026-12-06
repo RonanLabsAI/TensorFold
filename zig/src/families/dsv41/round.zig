@@ -35,7 +35,7 @@ const Chunk = prompt.Chunk;
 const Caches = prompt.Caches;
 
 /// kernels.ROUND_ROWS (TF_DS_ROUND_ROWS unset: TF_DS_DECODE_ROWS, 16): a round's rows at most.
-pub const max_rows = 64; // the most rows any round-row setting (Engine.round_rows) gives a round
+pub const max_rows = 128; // the most rows any round-row setting (Engine.round_rows) gives a round
 /// The served round-row bound when TF_DS_ROUND_ROWS is unset (kernels.DECODE_ROWS); the four-node lane serves 48.
 pub const default_rows = 16;
 /// graph.py BUCKET_MIN (TF_DS_BUCKET_MIN unset).
@@ -160,6 +160,8 @@ pub const Round = struct {
     u: u64, // bf16 [R, groups * o_lora]
     pa: u64, // fp32 [R, D]
     ga: u64, // fp32 [world, R, D]
+    pa16: u64, // bf16 [R, D]: TF_RDMA_BF16=1 half-bandwidth decode all-gather staging
+    ga16: u64, // bf16 [world, R, D]: TF_RDMA_BF16=1 half-bandwidth decode all-gather output
     // MoE
     gl: u64, // fp32 [R, D / 256, experts]: the gate's chunk sums
     pick: u64, // int32 [R, slots]
@@ -288,6 +290,8 @@ pub const Round = struct {
         rd.u = try a.take(R * l0.groups * l0.wo_a[0].n * 2);
         rd.pa = try a.take(R * d * 4);
         rd.ga = try a.take(e.world * R * d * 4);
+        rd.pa16 = try a.take(R * d * 2);
+        rd.ga16 = try a.take(e.world * R * d * 2);
         rd.gl = try a.take(R * (d / 256) * c.experts * 4);
         rd.pick = try a.take(R * e.slots() * 4);
         rd.mw = try a.take(R * e.slots() * 4);
@@ -850,12 +854,12 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     const c = e.c;
     const R = rd.r;
     const sl = e.slots();
-    const kc: usize = if (R > 32 and e.fp8 != null) blk: {
-        if (lay.gate_w_bf16 != 0) {
-            try e.blas.linearBf16Strided(rd.x, c.hidden, lay.gate_w_bf16, rd.gl, c.experts, true, R, c.hidden, c.experts);
-        } else {
-            try fp8_linear.routerGate(e.fp8.?, e.s, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
-        }
+    const kc: usize = if (lay.gate_w_bf16 != 0) blk: {
+        // Deterministic cublasLt tcgen05 BF16 (fixed sk=4, ~6 us flat across R=1..128, 0 bit diffs row-invariant!)
+        try e.blas.linearBf16Strided(rd.x, c.hidden, lay.gate_w_bf16, rd.gl, c.experts, true, R, c.hidden, c.experts);
+        break :blk 0;
+    } else if (R > 32 and e.fp8 != null) blk: {
+        try fp8_linear.routerGate(e.fp8.?, e.s, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
         break :blk 0;
     } else try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
     try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - 1, rd.pick, rd.mw, R, c.experts, sl);
@@ -904,6 +908,29 @@ fn linearBytes(l: weights.Linear, use_bf16: bool) [2]u64 {
     return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
 }
 
+
+/// Halve decode RoCE v2 RDMA all-gather payload (f32 -> bf16 -> gather -> f32) for attn/MoE partials (TF_RDMA_BF16=0|1).
+pub var rdma_bf16: bool = false;
+
+/// Decode all-gather of attention / MoE partials [R, D] fp32 into [world, R, D] fp32.
+/// When rdma_bf16 is active on TP=2, converts f32->bf16, gathers half the bytes over RDMA/NCCL, and widens back to f32.
+fn gatherDecode(e: *const Engine, rd: *const Round, src: u64, dst: u64, count: usize) !void {
+    if (rdma_bf16 and e.world == 2 and e.two == null and count % 8 == 0) {
+        try e.ops.f32ToBf16Vec8(e.s, src, rd.pa16, count);
+        if (e.ring) |r| {
+            if (count * 2 <= r.s.max_bytes) {
+                try r.gather(e.s, rd.pa16, @intCast(count / 8), rd.ga16);
+            } else {
+                try e.comm.allGather(rd.pa16, rd.ga16, count * 2, .u8, e.s);
+            }
+        } else {
+            try e.comm.allGather(rd.pa16, rd.ga16, count * 2, .u8, e.s);
+        }
+        try e.ops.bf16ToF32Vec8(e.s, rd.ga16, dst, e.world * count);
+        return;
+    }
+    try e.gatherF32(src, dst, count);
+}
 
 /// A measurement's L2 prefetches left out (TF_DS_L2_SKIP, read at Model.open: bit 1 the "attn" fork after q, 2 the "moe"
 /// fork after wo_b, 4 the "next" fork after the experts); 0 in service.
@@ -1185,7 +1212,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try attention(e, rd, ch, cs, rings, &sh, l);
         try rd.mark(e, .attn);
         try Probe.check(probe, .attn_out, l, rd.pa);
-        if (e.two) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try e.gatherF32(rd.pa, rd.ga, R * d);
+        if (e.two) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try gatherDecode(e, rd, rd.pa, rd.ga, R * d);
         try rd.mark(e, .gather_a);
         try Probe.check(probe, .attn_gather, l, rd.ga);
         pending = rd.ga;
@@ -1195,7 +1222,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try moe(e, rd, ch, l);
         try rd.mark(e, .moe);
         try Probe.check(probe, .moe_out, l, rd.pm);
-        if (e.two) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try e.gatherF32(rd.pm, rd.gm, R * d);
+        if (e.two) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try gatherDecode(e, rd, rd.pm, rd.gm, R * d);
         try rd.mark(e, .gather_m);
         if (rd.clk_layers) try rd.clock(e, @intCast(64 + l));
         try Probe.check(probe, .moe_gather, l, rd.gm);

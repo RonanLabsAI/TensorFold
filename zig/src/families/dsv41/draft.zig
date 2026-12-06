@@ -45,8 +45,8 @@ pub const ring_extra = 16;
 /// The stages (DSpark blocks) and a stream's block rows at most.
 pub const max_stages = 4;
 pub const max_block = 8;
-/// absorb_many's rows at most: every drafting stream's verify window (16 rows a round).
-pub const max_absorb = 64; // a round's drafting rows at most (round.max_rows)
+/// absorb_many's rows at most: every drafting stream's verify window (up to round.max_rows).
+pub const max_absorb = 128; // a round's drafting rows at most (round.max_rows)
 
 /// DraftPool: one ring plane a stage, bf16 [slots * ring, head_dim]; slot s's rows [s * ring, (s + 1) * ring). Positions
 /// below `absorbed[s]` are in slot s's rings.
@@ -756,10 +756,10 @@ pub const Drafter = struct {
 };
 
 /// MultiDecoder._depth: the most drafts a stream verifies in a round of `live` streams (TF_DS_PARALLEL_DEPTH unset:
-/// 5, 5, 3, 3), at most the engine's drafts and the rows a stream may take of a round (max_rows / live - 1).
+/// 5, 5, 3, 3 for round_rows <= 64; full `drafts` up to round_rows / live - 1 when round_rows > 64, e.g. 96/128).
 pub fn depth(live: usize, drafts: usize, round_rows: usize) usize {
     const by = [_]usize{ 5, 5, 3, 3 };
-    const k = by[@min(live, by.len) - 1];
+    const k = if (round_rows > 64) drafts else by[@min(live, by.len) - 1];
     return @min(@min(k, drafts), (round_rows / @max(live, 1)) -| 1);
 }
 
@@ -835,6 +835,9 @@ test "draft depths and pass steps as multi.py takes them" {
     for (1..gb300_fp8_round_ms.len) |i| try std.testing.expect(gb300_fp8_round_ms[i] > gb300_fp8_round_ms[i - 1]);
     const high_conf = [_]f32{ 3.0, 2.5, 2.0 };
     try std.testing.expectEqual(@as(usize, 3), chooseKWith(&high_conf, 3, 16, 5, 64, &gb300_fp8_round_ms, gb300_fp8_draft_ms));
+    // ROUND_ROWS = 96 / 128 unlocks full k=5 drafts even at C16
+    try std.testing.expectEqual(@as(usize, 5), depth(16, 5, 96));
+    try std.testing.expectEqual(@as(usize, 5), depth(16, 5, 128));
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).

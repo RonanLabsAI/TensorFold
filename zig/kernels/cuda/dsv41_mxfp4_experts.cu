@@ -205,7 +205,7 @@ __device__ __forceinline__ uint32_t ld_stream_u8(const uint8_t* p) {
 // 1. Grouping: builds deterministic routed-expert work list (ignoring slot == top_k, i.e., expert == E_routed).
 // --------------------------------------------------------------------------------------------------------------------
 
-// Fully parallel single-CTA grouping for decode windows (R <= 64, E_routed <= 512, top_k <= 8).
+// Fully parallel single-CTA grouping for decode windows (R <= 128, E_routed <= 512, P <= 1024).
 // Runs in ~2 us (vs 12-36 us serial)! Deterministic ascending expert IDs and ascending pair order!
 extern "C" __global__ void __launch_bounds__(512)
 tf_dsv41_mxfp4_group_decode(const int* __restrict__ pick, int R, int slots, int top_k, int E_routed,
@@ -215,6 +215,7 @@ tf_dsv41_mxfp4_group_decode(const int* __restrict__ pick, int R, int slots, int 
     __shared__ int off[512];
     __shared__ int w_sum_c[16];
     __shared__ int w_sum_u[16];
+    __shared__ int p_exp[1024];
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -228,6 +229,7 @@ tf_dsv41_mxfp4_group_decode(const int* __restrict__ pick, int R, int slots, int 
         const int r = p / top_k;
         const int s = p - r * top_k;
         const int e = pick[r * slots + s];
+        p_exp[p] = e;
         if (e >= 0 && e < E_routed) atomicAdd(&cnt[e], 1);
     }
     __syncthreads();
@@ -269,21 +271,14 @@ tf_dsv41_mxfp4_group_decode(const int* __restrict__ pick, int R, int slots, int 
     }
     __syncthreads();
 
-    // Parallel deterministic placement: each thread p < P counts how many earlier q < p have the same expert!
-    // Since P <= 384 (R <= 64, top_k = 6), cache pick_flat in shared memory (using u_idx[0..383] after sync!)
-    __shared__ int p_exp[512];
-    if (tid < P) {
-        const int r = tid / top_k;
-        const int s = tid - r * top_k;
-        p_exp[tid] = pick[r * slots + s];
-    }
-    __syncthreads();
-    if (tid < P) {
-        const int e = p_exp[tid];
+    // Parallel deterministic placement (supports P <= 1024, e.g. R=128 x top_k=6 = 768):
+    // p_exp[0..P-1] is already populated in shared memory from the histogram pass above.
+    for (int p = tid; p < P; p += 512) {
+        const int e = p_exp[p];
         if (e >= 0 && e < E_routed) {
             int rank = 0;
-            for (int q = 0; q < tid; ++q) rank += (p_exp[q] == e);
-            members[off[e] + rank] = tid;
+            for (int q = 0; q < p; ++q) rank += (p_exp[q] == e);
+            members[off[e] + rank] = p;
         }
     }
     dsv41_mxfp4::pdl_launch();

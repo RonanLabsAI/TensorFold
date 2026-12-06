@@ -741,6 +741,12 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
                             ls.len,
                         );
                     }
+                    // Non-batched multi-linear groups (e.g. wq_a + wkv [+ comp_wkv + comp_wgate]):
+                    // deterministic cublasLt tcgen05 beats 2-pass dsv41_fp8 r4 cleanly at M >= 12..128.
+                    for (ls, 0..) |l, i| {
+                        try e.blas.linearBf16Strided(xs[i], ldxs[i], fp8_linear.bf16Ptr(l), outs[i], ldos[i], types[i] == .f32, m, l.k, l.n);
+                    }
+                    return;
                 } else {
                     const l = ls[0];
                     return e.blas.linearBf16Strided(xs[0], ldxs[0], fp8_linear.bf16Ptr(l), outs[0], ldos[0], types[0] == .f32, m, l.k, l.n);

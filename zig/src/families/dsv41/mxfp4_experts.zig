@@ -88,7 +88,7 @@ pub const Scratch = struct {
 
     pub fn sizes(max_rows: usize, top_k: usize, d: usize, i: usize, e: usize) [17]usize {
         const p: usize = max_rows * top_k;
-        const r_dec: usize = @min(max_rows, 64);
+        const r_dec: usize = @min(max_rows, 128);
         const p_dec: usize = r_dec * top_k;
         return .{
             4 * e, // active_ids
@@ -128,7 +128,7 @@ fn runSharedBf16(k: *const Kernels, blas: *const cublas.Blas, st: cuda.Stream, m
     try blas.linearBf16Strided(sc.xd_sh, i, mx.sh_w2.bf16, sc.y_sh, d, true, r, i, d);
 }
 
-/// Decode MoE (P = R * top_k <= 512): routed MXFP4 + shared FP8/BF16 (overlapped on optional `par_s` stream) + deterministic combine into `out [R, D]` fp32.
+/// Decode MoE (P = R * top_k <= 768, R <= 128): routed MXFP4 + shared FP8/BF16 (overlapped on optional `par_s` stream) + deterministic combine into `out [R, D]` fp32.
 pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const cublas.Blas, par_blas: ?*const cublas.Blas, s: cuda.Stream, par_s: ?cuda.Stream, par_fork: ?cuda.Event, par_join: ?cuda.Event, ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, slots: usize, limit: f32) !void {
     const mx = ex.mxfp4 orelse return error.NotMxfp4;
     const d: usize = ex.dims;
@@ -136,13 +136,12 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
     const e: usize = mx.e_routed;
     const top_k = slots - 1;
     const p = r * top_k;
-    if (r == 0 or r > sc.max_rows or p > 512) return error.NotADecodeWindow;
+    if (r == 0 or r > sc.max_rows or r > 128 or p > 768) return error.NotADecodeWindow;
     const maxu = @min(p, e);
     const sk_s: usize = 10;
 
     const sh_blas = if (par_s != null) par_blas else blas;
     const use_bf16_sh = r >= fp8_linear.bf16_min_m and sh_blas != null and mx.sh_w1.bf16 != 0 and mx.sh_w3.bf16 != 0 and mx.sh_w2.bf16 != 0;
-    if (r > 64 and !use_bf16_sh) return error.NotADecodeWindow;
 
     // Fork shared expert onto parallel stream (overlaps completely with group_decode + routed MXFP4!)
     const sh_stream = if (par_s) |ps| blk: {
@@ -183,7 +182,7 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         try par_join.?.record(sh_stream);
     }
 
-    // 1. Parallel single-CTA deterministic grouping (supports P <= 512)
+    // 1. Parallel single-CTA deterministic grouping (supports P <= 1024)
     a = .{};
     a.add(pick);
     for ([_]usize{ r, slots, top_k, e }) |v| i32a(&a, v);
@@ -258,7 +257,7 @@ pub fn prompt(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: *const c
     const mx = ex.mxfp4 orelse return error.NotMxfp4;
     const top_k = slots - 1;
     const p = r * top_k;
-    if (r <= 64 or (p <= 512 and mx.sh_w1.bf16 != 0 and mx.sh_w3.bf16 != 0 and mx.sh_w2.bf16 != 0)) {
+    if (r <= 128 and p <= 768) {
         return decode(k, fp8k, blas, null, s, null, null, null, ex, sc, x, x_stride, pick, wts, out, r, slots, limit);
     }
     if (r > sc.max_rows) return error.ChunkTooLong;
@@ -327,6 +326,6 @@ pub fn prompt(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: *const c
 
 test "mxfp4 Scratch.sizes does not narrow-overflow z_sh" {
     const sz = Scratch.sizes(4096, 6, 5120, 1152, 384);
-    try std.testing.expectEqual(@as(usize, 26_214_400), sz[15]);
+    try std.testing.expectEqual(@as(usize, 52_428_800), sz[15]);
     try std.testing.expectEqual(@as(usize, 640), sz[16]);
 }

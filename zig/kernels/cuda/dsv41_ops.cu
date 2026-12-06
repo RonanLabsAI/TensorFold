@@ -621,3 +621,56 @@ extern "C" __global__ void tf_dsv41_hc_post_w1(const float* __restrict__ g, cons
         *reinterpret_cast<uint2*>(orow + (size_t)s * D + c) = ou;
     }
 }
+
+// Vectorized 8-element f32 -> bf16 cast (round to nearest even) with Blackwell PDL overlap for BF16 RDMA decode gather.
+// count8 = total_elements / 8; pointers must be 16-byte aligned.
+extern "C" __global__ void __launch_bounds__(256)
+tf_ds_f32_to_bf16_vec8(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, unsigned long long count8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+    const float4* __restrict__ src = reinterpret_cast<const float4*>(in);
+    uint4* __restrict__ dst = reinterpret_cast<uint4*>(out);
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < count8;
+         i += (unsigned long long)gridDim.x * blockDim.x) {
+        const float4 a = src[2 * i];
+        const float4 b = src[2 * i + 1];
+        uint4 v;
+        const __nv_bfloat162 p0 = __floats2bfloat162_rn(a.x, a.y);
+        const __nv_bfloat162 p1 = __floats2bfloat162_rn(a.z, a.w);
+        const __nv_bfloat162 p2 = __floats2bfloat162_rn(b.x, b.y);
+        const __nv_bfloat162 p3 = __floats2bfloat162_rn(b.z, b.w);
+        v.x = *reinterpret_cast<const unsigned int*>(&p0);
+        v.y = *reinterpret_cast<const unsigned int*>(&p1);
+        v.z = *reinterpret_cast<const unsigned int*>(&p2);
+        v.w = *reinterpret_cast<const unsigned int*>(&p3);
+        dst[i] = v;
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
+// Vectorized 8-element bf16 -> f32 lossless widen with Blackwell PDL overlap for BF16 RDMA decode gather.
+// count8 = total_elements / 8; pointers must be 16-byte aligned.
+extern "C" __global__ void __launch_bounds__(256)
+tf_ds_bf16_to_f32_vec8(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, unsigned long long count8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(in);
+    float4* __restrict__ dst = reinterpret_cast<float4*>(out);
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < count8;
+         i += (unsigned long long)gridDim.x * blockDim.x) {
+        const uint4 v = src[i];
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+        dst[2 * i] = make_float4(f0.x, f0.y, f1.x, f1.y);
+        dst[2 * i + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}

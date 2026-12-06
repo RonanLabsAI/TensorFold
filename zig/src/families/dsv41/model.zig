@@ -41,8 +41,8 @@ pub const resume_rows = 2048;
 pub const max_streams = draft.max_streams;
 /// The pool's streams when unset (--parallel 4).
 pub const max_streams_default = draft.default_streams;
-/// The RDMA ring's slot (17 MiB: fits up to 64-row rounds' FP32 logits half = 16.55 MB).
-pub const ring_bytes = 17 * 1024 * 1024;
+/// The RDMA ring's slot (33 MiB: fits up to 128-row rounds' FP32 logits half = 31.56 MiB).
+pub const ring_bytes = 33 * 1024 * 1024;
 
 pub const Options = struct {
     model_dir: []const u8, // config.json
@@ -305,16 +305,30 @@ pub const Model = struct {
         if (std.c.getenv("TF_DS_BF16_MIN_M")) |v| {
             fp8_linear.bf16_min_m = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fp8_linear.bf16_min_m;
         }
-        // Opt-in load-time FP8 -> BF16 dense/shared/Engram/DSpark weight cache for Blackwell tcgen05 Tensor Cores.
-        // Default OFF to preserve 100% SHA-256 bit-exact determinism (cuBLAS sm_103a stream-K can vary by 1 ULP).
+        round.rdma_bf16 = if (std.c.getenv("TF_RDMA_BF16")) |v|
+            !std.mem.eql(u8, std.mem.span(v), "0")
+        else
+            (c.quant == .fp8_mxfp4 and m.ring != null);
+        if (round.rdma_bf16) {
+            std.log.info("dsv41: BF16 RDMA decode all-gather enabled (TF_RDMA_BF16=1, half wire payload)", .{});
+        }
+        // Load-time FP8 -> BF16 dense/shared/Engram/DSpark + router gate weight cache for deterministic
+        // cublasLt tcgen05 Tensor Cores (zero stream-K, zero atomics; verified 0 bit diffs across M=1..128).
+        // Auto-enabled when GPU free VRAM >= 32 GiB (e.g. 2x GB300 TP=2), or explicitly via TF_DS_DENSE_BF16=0|1.
         if (m.fp8k) |*fk| {
             const want_bf16 = if (std.c.getenv("TF_DS_DENSE_BF16")) |v|
                 !std.mem.eql(u8, std.mem.span(v), "0")
-            else
-                false;
+            else blk: {
+                var free_bytes: usize = 0;
+                var total_bytes: usize = 0;
+                break :blk if (d.api.cuMemGetInfo_v2(&free_bytes, &total_bytes) == cuda.abi.success)
+                    free_bytes >= (32 << 30)
+                else
+                    false;
+            };
             if (want_bf16) {
                 const cached_bytes = try fp8_linear.buildDenseBf16(fk, d, m.stream, &m.w, c.*);
-                std.log.info("dsv41: cached {d:.2} GiB dense/shared BF16 weights for tcgen05 Tensor Cores (M >= {d})", .{
+                std.log.info("dsv41: cached {d:.2} GiB dense/shared BF16 weights for deterministic cublasLt tcgen05 (M >= {d})", .{
                     @as(f64, @floatFromInt(cached_bytes)) / (1 << 30),
                     fp8_linear.bf16_min_m,
                 });

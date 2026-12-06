@@ -46,6 +46,8 @@ pub const Ops = struct {
     assemble_rest: cuda.Function,
     keys_rebase: cuda.Function,
     hc_post_w1: cuda.Function,
+    f32_to_bf16_vec8: cuda.Function,
+    bf16_to_f32_vec8: cuda.Function,
 
     /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
     pub fn load(d: *const cuda.Driver, pointwise: []const u8, movement: []const u8, family: []const u8) !Ops {
@@ -82,6 +84,8 @@ pub const Ops = struct {
             .assemble_rest = try fm.function("tf_ds_assemble_rest_kernel"),
             .keys_rebase = try fm.function("tf_ds_keys_rebase_kernel"),
             .hc_post_w1 = try fm.function("tf_dsv41_hc_post_w1"),
+            .f32_to_bf16_vec8 = try fm.function("tf_ds_f32_to_bf16_vec8"),
+            .bf16_to_f32_vec8 = try fm.function("tf_ds_bf16_to_f32_vec8"),
         };
     }
 
@@ -371,6 +375,28 @@ pub const Ops = struct {
         for ([_]u64{ g, h, post, comb, out }) |v| a.add(v);
         a.add(@as(c_int, @intCast(d)));
         try cuda.launch.launch(o.hc_post_w1, .{ .grid = .{ .x = blocks(d / 4, 128), .y = @intCast(rows) }, .block = .{ .x = 128 } }, s, &a);
+    }
+
+    /// Vectorized 8-element f32 -> bf16 cast with Blackwell PDL overlap (count must be divisible by 8).
+    pub fn f32ToBf16Vec8(o: *const Ops, s: cuda.Stream, in: u64, out: u64, count: usize) !void {
+        if (count == 0) return;
+        const count8 = count / 8;
+        var a: cuda.Args = .{};
+        a.add(in);
+        a.add(out);
+        a.add(@as(u64, count8));
+        try cuda.launch.launch(o.f32_to_bf16_vec8, .{ .grid = .{ .x = blocks(count8, 256) }, .block = .{ .x = 256 }, .pdl = true }, s, &a);
+    }
+
+    /// Vectorized 8-element bf16 -> f32 lossless widen with Blackwell PDL overlap (count must be divisible by 8).
+    pub fn bf16ToF32Vec8(o: *const Ops, s: cuda.Stream, in: u64, out: u64, count: usize) !void {
+        if (count == 0) return;
+        const count8 = count / 8;
+        var a: cuda.Args = .{};
+        a.add(in);
+        a.add(out);
+        a.add(@as(u64, count8));
+        try cuda.launch.launch(o.bf16_to_f32_vec8, .{ .grid = .{ .x = blocks(count8, 256) }, .block = .{ .x = 256 }, .pdl = true }, s, &a);
     }
 
     /// dst row i = src row idx[i] (int64 indices, rows of `bytes` bytes); an index outside [0, src_rows) sets the
