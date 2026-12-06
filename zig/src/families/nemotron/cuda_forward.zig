@@ -150,7 +150,8 @@ pub const Forward = struct {
         const D: u64 = c.hidden;
         var rows: usize = 0;
         for (segs) |s| rows += s.rows;
-        if (rows > state.max_rows) return error.WindowTooWide;
+        if (rows > state.decode_max_rows) return error.WindowTooWide; // every stream's rows together; a segment's own stay <= max_rows for its Mamba scan
+        for (segs) |s| if (s.rows > state.max_rows) return error.WindowTooWide;
         for (segs) |s| try f.embed(s.b.ids, b.emb + s.row0 * D * 2, s.rows);
         try f.mark(.embed);
         var x = b.emb;

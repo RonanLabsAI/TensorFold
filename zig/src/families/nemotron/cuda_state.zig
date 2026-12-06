@@ -1,6 +1,7 @@
 //! Device buffers of one Nemotron sequence: its caches and recurrent state, and the scratch a window or chunk uses.
 
 const std = @import("std");
+const core = @import("core");
 const lesson_route = @import("lesson_route.zig");
 const cuda = @import("cuda");
 const Config = @import("config.zig").Config;
@@ -10,12 +11,48 @@ const seq_graphs = @import("cuda_seq_graphs.zig");
 const latent = @import("cuda_latent.zig");
 const worker = @import("cuda_worker.zig");
 
-pub const max_rows = 16; // a verify window's rows (the row tile of the row-parallel kernels)
+pub const max_rows = 16; // one stream's verify-window rows: the Mamba scan steps at most MR=32 kept+window rows (cuda_glue's ScanShape check), so a stream's window and its kept replay each stay at 16
+/// Rows of every stream together in one decode round. Capped at 32: tf_plan_routed stages rows*slots picks
+/// (32*24 = 768 <= its 2048), the shared plans tile at 16 pairs an item, and a stream's own window above
+/// never grows, so the Mamba MR=32 staging is untouched. Follows core's cap: while draft_depth.max_rows is
+/// 16 this is 16 and every layout below is byte-identical to the old one; at 64 it unlocks 32 on its own.
+pub const decode_max_rows = @min(32, core.draft_depth.max_rows);
+pub const shared_tile = 16; // pairs an expert-plan item holds, as the generic plan tiles them
+
+/// The runtime row cap a round runs under: TF_NEMO_WIDE_ROWS=0 restores the one-stream width of 16,
+/// TF_NEMO_MAX_ROWS=n clamps into 1..decode_max_rows; unparsable values keep the comptime width.
+pub fn decodeRowsFor(wide_off: bool, cap: ?usize) usize {
+    if (wide_off) return max_rows;
+    if (cap) |n| return @max(1, @min(n, decode_max_rows));
+    return decode_max_rows;
+}
+
+pub fn effectiveDecodeRows() usize {
+    const wide = std.c.getenv("TF_NEMO_WIDE_ROWS");
+    const off = if (wide) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    const cap: ?usize = if (std.c.getenv("TF_NEMO_MAX_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch null else null;
+    return decodeRowsFor(off, cap);
+}
 pub const prefill_rows = 2048; // rows of a staggered segment's chunk, and of a pass under dumps or lessons
 pub const pass_rows = 2 * prefill_rows; // rows a serial prompt pass runs at most (a row's bits are the same at any cut)
 pub const yield_rows = 256; // rows of a background pass's chunk: a request that arrives waits for one at most
 pub const chunk_keys = 512; // keys an attention chunk holds, at fixed absolute positions
-const shared_words = 2 * max_rows + 8 * max_rows; // the shared expert's members, then (items, counts) a row count
+/// Words the classic shared plans take: decode_max_rows members a half, then (items, counts) a row count,
+/// each item tiling shared_tile pairs as the generic plan does (one item a half while rows <= shared_tile).
+fn classicSharedWordsUsed() usize {
+    var n: usize = 2 * decode_max_rows;
+    for (1..decode_max_rows + 1) |rows| n += 3 * (2 * ((rows + shared_tile - 1) / shared_tile)) + 2;
+    return n;
+}
+
+/// The word the classic shared plan's items sit at for `rows` rows (counts follow its two halves' items).
+pub fn classicSharedItemsAt(rows: usize) usize {
+    var n: usize = 2 * decode_max_rows;
+    for (1..rows) |r| n += 3 * (2 * ((r + shared_tile - 1) / shared_tile)) + 2;
+    return n;
+}
+
+const shared_words = classicSharedWordsUsed(); // Buffers.shared holds the classic and latent fixed plans alike
 
 /// Sub-allocations of one device allocation, 256-byte aligned like the driver's own.
 const Arena = struct {
@@ -88,7 +125,7 @@ const scratch_count = 43;
 /// Scratch windows and chunks share on one stream: window logits, chunk io, activations, the expert plan.
 fn scratchSizes(c: Config, nch: usize) [scratch_count]usize {
     const R: usize = pass_rows;
-    const W: usize = max_rows;
+    const W: usize = decode_max_rows; // window logits and attention partials: every stream's rows together
     const D: usize = c.hidden;
     const ns: usize = c.slots();
     const qd: usize = c.heads * c.head_dim;
@@ -231,7 +268,7 @@ pub const Buffers = struct {
     act: u64,
     ymoe: u64,
     rule: u64, // the sequence's sampled rule, as sample.cu reads it
-    shared: u64, // the shared expert's fixed plans: 32 members, then (items, counts) for 1..16 rows
+    shared: u64, // the shared expert's fixed plans: members, then (items, counts) for 1..decode_max_rows rows
     pocket: u64, // the pocket's activations, fp32 [rows, pocket_width]
     lat: u64, // a latent MoE's rows in the latent width (bf16)
     comb: u64, // its routed pairs' latent sum a row (bf16)
@@ -292,13 +329,15 @@ pub const Buffers = struct {
     /// A latent MoE's shared expert plan at `rows` rows: share s's pairs (pair p reads row p / own) in order.
     pub fn latentSharedPlan(b: *const Buffers, rows: usize, own: usize) kern.Plan {
         const items = b.shared + latentSharedItemsAt(rows, own) * 4;
-        return .{ .members = b.shared, .items = items, .counts = items + 3 * @as(u64, own) * 4, .rank = 0, .hist = 0 };
+        const tiles = (rows + shared_tile - 1) / shared_tile;
+        return .{ .members = b.shared, .items = items, .counts = items + 3 * @as(u64, own * tiles) * 4, .rank = 0, .hist = 0 };
     }
 
     /// The shared expert's plan at `rows` rows: halves `experts` and `experts + 1` over slots top_k and top_k + 1.
     pub fn sharedPlan(b: *const Buffers, rows: usize) kern.Plan {
-        const items = b.shared + (2 * max_rows + 8 * @as(u64, rows - 1)) * 4;
-        return .{ .members = b.shared, .items = items, .counts = items + 6 * 4, .rank = 0, .hist = 0 };
+        const items = b.shared + classicSharedItemsAt(rows) * 4;
+        const n_items = 2 * ((rows + shared_tile - 1) / shared_tile);
+        return .{ .members = b.shared, .items = items, .counts = items + 3 * @as(u64, n_items) * 4, .rank = 0, .hist = 0 };
     }
 
     /// Writes every row count's shared plan (pairs in row order, one item a half since rows <= 16).
@@ -313,15 +352,22 @@ pub const Buffers = struct {
             }
             return ops.s.synchronize();
         }
-        var w: [shared_words]u32 = undefined;
-        for (0..max_rows) |r| {
+        var w: [shared_words]u32 = @splat(0);
+        for (0..decode_max_rows) |r| {
             w[r] = @intCast(r * c.slots() + c.top_k);
-            w[max_rows + r] = @intCast(r * c.slots() + c.top_k + 1);
+            w[decode_max_rows + r] = @intCast(r * c.slots() + c.top_k + 1);
         }
-        for (1..max_rows + 1) |rows| {
-            const at = 2 * max_rows + 8 * (rows - 1);
-            const n: u32 = @intCast(rows);
-            w[at..][0..8].* = .{ @intCast(c.experts), 0, n, @intCast(c.experts + 1), max_rows, n, 2, 2 };
+        for (1..decode_max_rows + 1) |rows| {
+            const at = classicSharedItemsAt(rows);
+            const tiles = (rows + shared_tile - 1) / shared_tile;
+            for (0..2) |half| for (0..tiles) |t| {
+                const it = at + 3 * (half * tiles + t);
+                w[it] = @intCast(c.experts + half);
+                w[it + 1] = @intCast(half * decode_max_rows + t * shared_tile);
+                w[it + 2] = @intCast(@min(shared_tile, rows - t * shared_tile));
+            };
+            w[at + 6 * tiles] = @intCast(2 * tiles);
+            w[at + 6 * tiles + 1] = 2;
         }
         try ops.upload(b.shared, std.mem.sliceAsBytes(&w));
         try ops.s.synchronize();
@@ -376,9 +422,12 @@ pub const Buffers = struct {
     }
 };
 
-/// Words a latent shared plan takes: `own` member blocks of max_rows, then (items, counts) a row count.
+/// Words a latent shared plan takes: `own` member blocks of decode_max_rows, then (items, counts) a row
+/// count, each item tiling shared_tile pairs (one item a share while rows <= shared_tile).
 fn latentSharedWordsUsed(own: usize) usize {
-    return max_rows * own + max_rows * (3 * own + 2);
+    var n: usize = decode_max_rows * own;
+    for (1..decode_max_rows + 1) |rows| n += 3 * own * ((rows + shared_tile - 1) / shared_tile) + 2;
+    return n;
 }
 
 /// Whether the fixed latent shared plans fit Buffers.shared (a decode window's rows, one item a share).
@@ -386,27 +435,31 @@ pub fn latentSharedFits(own: usize) bool {
     return own >= 1 and latentSharedWordsUsed(own) <= shared_words;
 }
 
-/// The word latentSharedPlan's items sit at for `rows` rows (counts follow its `own` items).
+/// The word latentSharedPlan's items sit at for `rows` rows (counts follow its items).
 pub fn latentSharedItemsAt(rows: usize, own: usize) usize {
-    return max_rows * own + (rows - 1) * (3 * own + 2);
+    var n: usize = decode_max_rows * own;
+    for (1..rows) |r| n += 3 * own * ((r + shared_tile - 1) / shared_tile) + 2;
+    return n;
 }
 
 /// Every decode row count's latent shared plan: share s's members are pairs s, s + own, ... in pair
-/// order (the generic plan of cuda_latent's share ids), one item a share since a window's rows <= 16.
+/// order (the generic plan of cuda_latent's share ids), its items tiling shared_tile pairs a share.
 pub fn latentSharedWords(own: usize) [shared_words]u32 {
     var w: [shared_words]u32 = @splat(0);
-    for (0..own) |s| for (0..max_rows) |i| {
-        w[s * max_rows + i] = @intCast(i * own + s);
+    for (0..own) |s| for (0..decode_max_rows) |i| {
+        w[s * decode_max_rows + i] = @intCast(i * own + s);
     };
-    for (1..max_rows + 1) |rows| {
+    for (1..decode_max_rows + 1) |rows| {
         const at = latentSharedItemsAt(rows, own);
-        for (0..own) |s| {
-            w[at + 3 * s] = @intCast(s);
-            w[at + 3 * s + 1] = @intCast(s * max_rows);
-            w[at + 3 * s + 2] = @intCast(rows);
-        }
-        w[at + 3 * own] = @intCast(own);
-        w[at + 3 * own + 1] = @intCast(own);
+        const tiles = (rows + shared_tile - 1) / shared_tile;
+        for (0..own) |s| for (0..tiles) |t| {
+            const it = at + 3 * (s * tiles + t);
+            w[it] = @intCast(s);
+            w[it + 1] = @intCast(s * decode_max_rows + t * shared_tile);
+            w[it + 2] = @intCast(@min(shared_tile, rows - t * shared_tile));
+        };
+        w[at + 3 * own * tiles] = @intCast(own * tiles);
+        w[at + 3 * own * tiles + 1] = @intCast(own);
     }
     return w;
 }
@@ -419,12 +472,37 @@ test "latent shared plans group each share's pairs in order, one item a share" {
     const w = latentSharedWords(2);
     // share 0's members, then share 1's: pair p of row p / 2, share p % 2
     try std.testing.expectEqualSlices(u32, &.{ 0, 2, 4, 6 }, w[0..4]);
-    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 5, 7 }, w[max_rows..][0..4]);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 5, 7 }, w[decode_max_rows..][0..4]);
     // three rows: items (expert, first member, pairs) a share, then counts (items, experts used)
     const at = latentSharedItemsAt(3, 2);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 3, 1, max_rows, 3, 2, 2 }, w[at..][0..8]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 3, 1, decode_max_rows, 3, 2, 2 }, w[at..][0..8]);
     const one = latentSharedWords(1);
-    const at1 = latentSharedItemsAt(max_rows, 1);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 0, max_rows, 1, 1 }, one[at1..][0..5]);
-    try std.testing.expectEqual(@as(u32, max_rows - 1), one[max_rows - 1]);
+    const at1 = latentSharedItemsAt(decode_max_rows, 1);
+    if (decode_max_rows <= shared_tile) {
+        try std.testing.expectEqualSlices(u32, &.{ 0, 0, decode_max_rows, 1, 1 }, one[at1..][0..5]);
+    } else {
+        // past a tile the share's pairs split into tile-sized items, as the generic plan splits them
+        try std.testing.expectEqualSlices(u32, &.{ 0, 0, shared_tile, 0, shared_tile, decode_max_rows - shared_tile, 2, 1 }, one[at1..][0..8]);
+    }
+    try std.testing.expectEqual(@as(u32, decode_max_rows - 1), one[decode_max_rows - 1]);
+}
+
+test "wide decode rows follow core's cap, a stream's window never does, and plans fit their words" {
+    // the total width is core's, capped at 32; today (core at 16) every layout is the old 16-row one
+    try std.testing.expectEqual(@as(usize, @min(32, core.draft_depth.max_rows)), decode_max_rows);
+    try std.testing.expectEqual(@as(usize, 16), max_rows); // Mamba MR=32 kept+window staging binds a stream
+    try std.testing.expect(decode_max_rows >= max_rows and decode_max_rows <= 32);
+    // classic and latent fixed plans share Buffers.shared: both must fit it at the widest row count
+    try std.testing.expectEqual(shared_words, classicSharedWordsUsed());
+    try std.testing.expect(latentSharedWordsUsed(2) <= shared_words);
+    try std.testing.expect(latentSharedWordsUsed(1) <= shared_words);
+    // item offsets are strictly increasing in rows and the last plan ends inside the allocation
+    for (1..decode_max_rows) |r| try std.testing.expect(classicSharedItemsAt(r) < classicSharedItemsAt(r + 1));
+    for (1..decode_max_rows) |r| try std.testing.expect(latentSharedItemsAt(r, 2) < latentSharedItemsAt(r + 1, 2));
+    // the opt-outs: wide off restores 16, an explicit cap clamps into the comptime width
+    try std.testing.expectEqual(@as(usize, max_rows), decodeRowsFor(true, null));
+    try std.testing.expectEqual(@as(usize, decode_max_rows), decodeRowsFor(false, null));
+    try std.testing.expectEqual(@as(usize, decode_max_rows), decodeRowsFor(false, 10_000));
+    try std.testing.expectEqual(@as(usize, 1), decodeRowsFor(false, 0));
+    try std.testing.expectEqual(@as(usize, @min(7, decode_max_rows)), decodeRowsFor(false, 7));
 }

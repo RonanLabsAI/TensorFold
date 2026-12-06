@@ -81,7 +81,7 @@ pub const Head = struct {
         const kv: usize = @as(usize, e.max_len) * c.kv_heads * c.head_dim * 2;
         const n = e.w.draft_count;
         const S: usize = streams;
-        const sizes = [_]usize{ kv, kv, 17 * 4, state.max_rows * D * 2, state.max_rows * 4, max_chain * 4, D * 2, R * D * 2, R * 2 * D * 2, R * 2 * D / 64 * 4, R * D * 2, S * D * 2, S * D * 2, S * D * 2, S * D / 64 * 4, S * n * 2, n * 4, sampler.max_candidates * 4, sampler.max_candidates * 8, sampler.max_candidates * 8, 32, S * D * 2, S * meta_words * 4, R * 4, torch_ops.topkScratchBytes(1, n), 4 };
+        const sizes = [_]usize{ kv, kv, 17 * 4, state.decode_max_rows * D * 2, state.decode_max_rows * 4, max_chain * 4, D * 2, R * D * 2, R * 2 * D * 2, R * 2 * D / 64 * 4, R * D * 2, S * D * 2, S * D * 2, S * D * 2, S * D / 64 * 4, S * n * 2, n * 4, sampler.max_candidates * 4, sampler.max_candidates * 8, sampler.max_candidates * 8, 32, S * D * 2, S * meta_words * 4, R * 4, torch_ops.topkScratchBytes(1, n), 4 }; // hin/tok: every stream's kept rows together (chains, absorbs)
         var total: usize = 0;
         for (sizes) |s| total += std.mem.alignForward(usize, s, 256);
         const h = try e.gpa.create(Head);
@@ -312,7 +312,7 @@ pub const Head = struct {
             if (p.keep < 1 or p.depth < 1 or p.depth > max_chain) return error.BadDraftRequest;
             total += p.keep;
         }
-        if (total > state.max_rows) return error.BadDraftRequest;
+        if (total > state.decode_max_rows) return error.BadDraftRequest;
         // the deepest first: the streams still drafting at a level are the leading rows of the last level's output
         std.mem.sort(Part, parts, {}, struct {
             fn deeper(_: void, x: Part, y: Part) bool {
@@ -354,6 +354,41 @@ pub const Head = struct {
                 try h.sample(h.logits + k * n * 2, p.rule, meta + 4, p.ids + j * 4, p.probs + (j - 1) * 4, j);
             }
         }
+    }
+
+    /// Several streams' absorbs in one forward: each part's kept rows enter its head cache and no level
+    /// drafts (the batched form of chain's launch(0) a stream). At full concurrency every stream's depth
+    /// is 0; absorbing them a stream at a time reread the head's weights a stream, which is what made
+    /// drafted rounds slower than draftless ones there. One pass over all kept rows costs one read.
+    pub fn absorbs(h: *Head, parts: []const Part) !void {
+        const e = h.e;
+        const o = e.ops();
+        const D: u64 = e.c.hidden;
+        if (parts.len < 1 or parts.len > streams) return error.BadDraftRequest;
+        var total: usize = 0;
+        for (parts) |p| {
+            if (p.keep < 1 or p.keep > state.max_rows or p.depth != 0) return error.BadDraftRequest;
+            total += p.keep;
+        }
+        if (total > state.decode_max_rows) return error.BadDraftRequest;
+        try h.copied.synchronize();
+        const host = h.pinned.slice(u32)[host_metas..][0 .. parts.len * meta_words];
+        for (parts, 0..) |p, k| {
+            const m = host[k * meta_words ..][0..17];
+            m[0] = @intCast(p.pos);
+            for (0..max_chain + 1) |j| m[1 + j] = @intCast(p.pos + p.keep + j);
+        }
+        try o.upload(h.metas, std.mem.sliceAsBytes(host));
+        try h.copied.record(e.stream);
+        var spans: [streams]Span = undefined;
+        var row0: usize = 0;
+        for (parts, spans[0..parts.len], 0..) |p, *s, k| {
+            try o.copy(h.hin + row0 * D * 2, p.hidden, p.keep * D * 2);
+            try o.copy(h.tok + row0 * 4, p.sampled, p.keep * 4);
+            s.* = .{ .row0 = row0, .rows = p.keep, .meta = h.metas + k * meta_words * 4, .k_cache = p.k_cache, .v_cache = p.v_cache };
+            row0 += p.keep;
+        }
+        try h.forwardSpans(spans[0..parts.len], false);
     }
 
     /// Draft j's confidence: its share of the head's top-k, at temperature 1 or the request's (waits for level j).

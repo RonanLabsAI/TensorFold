@@ -17,8 +17,8 @@ extern "C" __global__ void tf_serial_feed(const int* __restrict__ sampled, int* 
 
 namespace {
 
-constexpr int PLAN_MAX_PAIRS = 1024;  // picks staged in shared memory (cuda_kernels.zig's plan_max_pairs)
-static_assert(PLAN_MAX_PAIRS == 1024, "tf_plan_routed's staged picks and the host's plan_max_pairs must agree");
+constexpr int PLAN_MAX_PAIRS = 2048;  // picks staged in shared memory (cuda_kernels.zig's plan_max_pairs): 64 rows of 24 slots
+static_assert(PLAN_MAX_PAIRS == 2048, "tf_plan_routed's staged picks and the host's plan_max_pairs must agree");
 
 // Exclusive prefix sum over the whole block (128 to 1024 threads); `total` gets the sum. The scan order is
 // thread order at any block width, so a wider block writes the same items and members a 128-thread one did.
