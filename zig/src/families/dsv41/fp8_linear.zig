@@ -81,9 +81,12 @@ pub const Kernels = struct {
     kv_norm_rope: cuda.Function,
     rope_heads: cuda.Function,
     router_gate: cuda.Function,
+    route_rows: cuda.Function,
     split_bf16_rows: cuda.Function,
+    split_row_pair: cuda.Function,
     sparse_merge_rope: cuda.Function,
     sparse_decode_rope: [2]cuda.Function,
+    sparse_decode_rope_hd512_split: cuda.Function,
 
     pub fn load(d: *const cuda.Driver, fatbin: []const u8) !Kernels {
         var mod = try cuda.Module.load(d, fatbin);
@@ -109,12 +112,15 @@ pub const Kernels = struct {
             .kv_norm_rope = try mod.function("tf_dsv41_kv_norm_rope"),
             .rope_heads = try mod.function("tf_dsv41_rope_heads"),
             .router_gate = try mod.function("tf_dsv41_router_gate"),
+            .route_rows = try mod.function("tf_dsv41_route"),
             .split_bf16_rows = try mod.function("tf_dsv41_split_bf16_rows"),
+            .split_row_pair = try mod.function("tf_dsv41_split_row_pair"),
             .sparse_merge_rope = try mod.function("tf_dsv41_sparse_attn_merge_rope"),
             .sparse_decode_rope = .{
                 try mod.function("tf_dsv41_sparse_attn_decode_rope"),
                 try mod.function("tf_dsv41_sparse_attn_decode_rope_hd512"),
             },
+            .sparse_decode_rope_hd512_split = try mod.function("tf_dsv41_sparse_attn_decode_rope_hd512_split"),
         };
     }
 
@@ -647,6 +653,15 @@ pub fn splitBf16Rows(k: *const Kernels, stream: cuda.Stream, src: u64, rows: usi
     }, stream, &args);
 }
 
+/// Split two same-dtype projections with 16-byte aligned rows.
+pub fn splitRowPair(k: *const Kernels, stream: cuda.Stream, src: u64, rows: usize, slices: [2]Bf16RowSlice, out_f32: bool) !void {
+    var args: cuda.Args = .{};
+    args.add(src);
+    args.add(slices);
+    args.add(@as(c_int, @intFromBool(out_f32)));
+    try cuda.launch.launch(k.split_row_pair, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 128 }, .pdl = true }, stream, &args);
+}
+
 const SparseMerge = extern struct {
     pm: u64,
     pl: u64,
@@ -739,9 +754,12 @@ pub fn sparseAttnDecodeRope(k: *const Kernels, stream: cuda.Stream, a: tri_attn.
     const splits = @min(blocks, tri_attn.attn_splits);
     // Keep the same logical splits in both launch paths so the BF16 probability
     // rounding and the merge's accumulation order are independent of R.
-    const direct = splits == 1 or (a.rows * groups >= 128 and blocks <= 16);
+    const split_hd512 = a.hd == 512 and n_idx >= 256;
+    const have_parts = a.parts.pm != 0 and a.parts.pl != 0 and a.parts.po != 0;
+    const direct_min = if (split_hd512 and have_parts) @as(usize, 256) else 128;
+    const direct = splits == 1 or (a.rows * groups >= direct_min and blocks <= 16);
     const merge = SparseMerge.init(a, cos, sin, splits, split_heads, true);
-    if (!direct and (merge.pm == 0 or merge.pl == 0 or merge.po == 0)) return error.MissingAttentionParts;
+    if (!direct and !have_parts) return error.MissingAttentionParts;
     var args: cuda.Args = .{};
     args.add(SparseDecode{
         .q = a.q,
@@ -758,7 +776,8 @@ pub fn sparseAttnDecodeRope(k: *const Kernels, stream: cuda.Stream, a: tri_attn.
         .scale = a.scale,
         .direct = @intFromBool(direct),
     });
-    try cuda.launch.launch(k.sparse_decode_rope[@intFromBool(a.hd == 512)], .{
+    const f = if (split_hd512 and !direct) k.sparse_decode_rope_hd512_split else k.sparse_decode_rope[@intFromBool(a.hd == 512)];
+    try cuda.launch.launch(f, .{
         .grid = .{ .x = @intCast(a.rows), .y = @intCast(groups), .z = if (direct) 1 else @intCast(splits) },
         .block = .{ .x = 128 },
         .pdl = true,
@@ -776,6 +795,24 @@ pub fn routerGate(k: *const Kernels, stream: cuda.Stream, x: u64, ldx: usize, w:
     args.add(out);
     for ([_]usize{ rows, kk, n }) |v| args.add(@as(c_int, @intCast(v)));
     try cuda.launch.launch(k.router_gate, .{ .grid = .{ .x = @intCast(gx), .y = @intCast(rows) }, .block = .{ .x = 128 }, .pdl = true }, stream, &args);
+}
+
+/// Route from FP32 logits [R, NE] or ordered 256-column chunk sums [R, KC, NE].
+/// Returns false for layouts that require the Triton fallback.
+pub fn route(k: *const Kernels, stream: cuda.Stream, logits: u64, kc: usize, bias: u64, topk: usize, scale: f32, shared_id: usize, pick: u64, wts: u64, rows: usize, ne: usize, slots: usize) !bool {
+    if (rows == 0 or (kc != 0 and kc != 20) or
+        !((ne == 384 and topk == 6) or (ne == 128 and topk == 3)) or slots != topk + 1) return false;
+    var args: cuda.Args = .{};
+    args.add(logits);
+    args.add(bias);
+    args.add(scale);
+    args.add(@as(c_int, @intCast(shared_id)));
+    args.add(pick);
+    args.add(wts);
+    args.add(@as(c_int, @intCast(ne)));
+    args.add(@as(c_int, @intCast(kc)));
+    try cuda.launch.launch(k.route_rows, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 128 }, .pdl = true }, stream, &args);
+    return true;
 }
 
 test "fp8 planSk targets GB300 152-SM saturation" {

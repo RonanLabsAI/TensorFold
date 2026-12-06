@@ -19,6 +19,10 @@ pub const max_devices = seqs.max_devices;
 const recv_depth = 256; // receive requests kept posted on every QP (a write with immediate consumes one)
 const send_depth = 512;
 const cq_depth = 4096;
+const inline_request = 256;
+// The 224-256-byte inline writes were slower on the GB300 ring.
+const inline_limit: u32 = 208;
+const send_inline = 1 << 3; // IBV_SEND_INLINE
 const collect_threads = 256;
 const chunk_early_bytes = 320 * 1024;
 const chunk_default_bytes = 640 * 1024;
@@ -148,6 +152,7 @@ const Nic = struct {
     mr_recv: *vabi.Mr,
     gid: [16]u8,
     qps: [2][max_ranks]?*vabi.Qp = @splat(@splat(null)),
+    inline_max: [2][max_ranks]u32 = @splat(@splat(0)),
     psns: [2][max_ranks]u32 = @splat(@splat(0)),
 };
 
@@ -269,9 +274,16 @@ pub const Ring = struct {
         for (0..if (whole_slot) @as(usize, 2) else 1) |kind| {
             for (0..r.world) |p| {
                 if (p == r.rank) continue;
-                var init: vabi.QpInitAttr = .{ .send_cq = cq, .recv_cq = cq, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = recv_depth, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 0 }, .qp_type = vabi.qpt_rc };
-                const qp = api.ibv_create_qp(pd, &init) orelse return error.VerbsFailed;
+                const request: vabi.QpInitAttr = .{ .send_cq = cq, .recv_cq = cq, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = recv_depth, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = if (r.gb300) inline_request else 0 }, .qp_type = vabi.qpt_rc };
+                var init = request;
+                const qp = api.ibv_create_qp(pd, &init) orelse blk: {
+                    if (request.cap.max_inline_data == 0) return error.VerbsFailed;
+                    init = request;
+                    init.cap.max_inline_data = 0;
+                    break :blk api.ibv_create_qp(pd, &init) orelse return error.VerbsFailed;
+                };
                 nic.qps[kind][p] = qp;
+                nic.inline_max[kind][p] = @min(init.cap.max_inline_data, if (request.cap.max_inline_data != 0) inline_limit else 0);
                 var a: vabi.QpAttr = .{ .qp_state = vabi.qps_init, .port_num = 1, .qp_access_flags = vabi.access_remote_write };
                 const m = vabi.mask;
                 if (api.ibv_modify_qp(qp, &a, m.state | m.pkey_index | m.port | m.access_flags) != 0) return error.VerbsFailed;
@@ -420,7 +432,7 @@ pub const Ring = struct {
                         if (p == r.rank) continue;
                         const local = r.send.mem[slot * r.s.max_bytes + off ..][0..len];
                         const at: u64 = @intCast((slot * r.world + r.rank) * r.s.max_bytes + off);
-                        postWrite(nic.ctx, nic.qps[qp_kind][p].?, local, nic.mr_send.lkey, r.peers[p].recv + at, r.peers[p].rkey[d], q) catch {
+                        postWrite(nic.ctx, nic.qps[qp_kind][p].?, local, nic.mr_send.lkey, r.peers[p].recv + at, r.peers[p].rkey[d], q, nic.inline_max[qp_kind][p]) catch {
                             r.fail("ibv_post_send failed");
                             return;
                         };
@@ -640,9 +652,10 @@ fn postRecv(ctx: *vabi.Context, qp: *vabi.Qp) Error!void {
     if (ctx.ops.post_recv(qp, &wr, &bad) != 0) return error.PostFailed;
 }
 
-fn postWrite(ctx: *vabi.Context, qp: *vabi.Qp, local: []const u8, lkey: u32, remote: u64, rkey: u32, q: u64) Error!void {
+fn postWrite(ctx: *vabi.Context, qp: *vabi.Qp, local: []const u8, lkey: u32, remote: u64, rkey: u32, q: u64, inline_max: u32) Error!void {
     var sge: vabi.Sge = .{ .addr = @intFromPtr(local.ptr), .length = @intCast(local.len), .lkey = lkey };
     var wr: vabi.SendWr = .{ .wr_id = q, .sg_list = @ptrCast(&sge), .num_sge = @intFromBool(local.len > 0), .opcode = vabi.wr_rdma_write_imm, .send_flags = vabi.send_signaled, .imm_data = seqs.immediate(q), .remote_addr = remote, .rkey = rkey };
+    if (local.len > 0 and local.len <= inline_max) wr.send_flags |= send_inline;
     var bad: ?*vabi.SendWr = null;
     if (ctx.ops.post_send(qp, &wr, &bad) != 0) return error.PostFailed;
 }

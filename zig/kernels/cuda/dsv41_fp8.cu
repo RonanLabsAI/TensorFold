@@ -8,6 +8,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <limits.h>
 
 #if defined(TF_NATIVE_FP_DECODE) && ((defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1200) || \
     defined(__CUDA_ARCH_FEAT_SM103_ALL))
@@ -649,6 +650,118 @@ tf_dsv41_router_gate(const __nv_bfloat16* __restrict__ X, int ldx, const __half*
     dsv41_fp8::pdl_launch();
 }
 
+// Each warp keeps its best TOPK candidates. A final warp merges the four lists,
+// breaking score ties by expert ID and accumulating weights in Triton's order.
+template<int N, int TOPK, bool PARTS>
+__device__ __forceinline__ void route_row(const float* logits, const float* bias, float scale,
+                                         int shared_id, int* pick, float* weights) {
+    constexpr unsigned mask = 0xffffffffu;
+    constexpr int invalid = INT_MIN;
+    constexpr int negative_infinity = ~0x7f800000;
+    constexpr int per_lane = N / 128;
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    const int row = blockIdx.x;
+    float weight[per_lane];
+    int key[per_lane];
+    __shared__ int keys[4 * TOPK], ids[4 * TOPK];
+    __shared__ float values[4 * TOPK], first_weight;
+    dsv41_fp8::pdl_wait();
+#pragma unroll
+    for (int j = 0; j < per_lane; ++j) {
+        const int e = j * 128 + threadIdx.x;
+        float v = 0.f;
+        if constexpr (PARTS) {
+#pragma unroll
+            for (int k = 0; k < 20; ++k) v += logits[(size_t(row) * 20 + k) * N + e];
+        } else {
+            v = logits[size_t(row) * N + e];
+        }
+        float exp_v, root;
+        asm("ex2.approx.f32 %0, %1;" : "=f"(exp_v) : "f"(v * 1.4426950408889634f));
+        const float sp = v > 20.f ? v : logf(1.f + exp_v);
+        asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(root) : "f"(sp));
+        const float score = root + bias[e];
+        // Monotonic signed integer representation for the warp max instruction.
+        const int bits = __float_as_int(score == 0.f ? 0.f : score);
+        weight[j] = root;
+        key[j] = bits < 0 ? bits ^ 0x7fffffff : bits;
+    }
+    if (threadIdx.x == 0) first_weight = weight[0];
+#pragma unroll
+    for (int j = 0; j < TOPK; ++j) {
+        int best = key[0], pos = 0;
+        float value = weight[0];
+#pragma unroll
+        for (int z = 1; z < per_lane; ++z) {
+            if (key[z] > best) {
+                best = key[z];
+                pos = z;
+                value = weight[z];
+            }
+        }
+        const int highest = __reduce_max_sync(mask, best);
+        const int my_id = pos * 128 + threadIdx.x;
+        const int winner = __reduce_min_sync(mask, best == highest ? my_id : N);
+        if (my_id == winner) {
+            keys[warp * TOPK + j] = best;
+            values[warp * TOPK + j] = value;
+            ids[warp * TOPK + j] = winner;
+        }
+#pragma unroll
+        for (int z = 0; z < per_lane; ++z) {
+            if (z * 128 + threadIdx.x == winner) key[z] = invalid;
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        int k = lane < 4 * TOPK ? keys[lane] : invalid;
+        int e = lane < 4 * TOPK ? ids[lane] : N;
+        const float w = lane < 4 * TOPK ? values[lane] : 0.f;
+        int selected = shared_id;
+        float total = 0.f, selected_weight = 0.f;
+#pragma unroll
+        for (int j = 0; j < TOPK; ++j) {
+            const int highest = __reduce_max_sync(mask, k);
+            const int winner = __reduce_min_sync(mask, k == highest ? e : N);
+            const int source = __ffs(__ballot_sync(mask, e == winner)) - 1;
+            const float candidate_weight = __shfl_sync(mask, w, source);
+            // Triton marks selected logits -inf, so if only -inf remains it chooses expert zero.
+            const bool exhausted = highest == negative_infinity;
+            const float winner_weight = exhausted ? first_weight : candidate_weight;
+            total += winner_weight;
+            if (lane == j) {
+                selected = exhausted ? 0 : winner;
+                selected_weight = winner_weight;
+            }
+            if (lane == source && !exhausted) {
+                k = invalid;
+                e = N;
+            }
+        }
+        if (lane <= TOPK) {
+            const int i = row * (TOPK + 1) + lane;
+            float w;
+            asm("div.full.f32 %0, %1, %2;" : "=f"(w) : "f"(selected_weight), "f"(total + 1e-20f));
+            pick[i] = selected;
+            weights[i] = lane < TOPK ? w * scale : 1.f;
+        }
+    }
+    dsv41_fp8::pdl_launch();
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_dsv41_route(const float* logits, const float* bias, float scale, int shared_id,
+               int* pick, float* weights, int n, int kc) {
+    if (n == 384) {
+        if (kc == 0) route_row<384, 6, false>(logits, bias, scale, shared_id, pick, weights);
+        else route_row<384, 6, true>(logits, bias, scale, shared_id, pick, weights);
+    } else {
+        if (kc == 0) route_row<128, 3, false>(logits, bias, scale, shared_id, pick, weights);
+        else route_row<128, 3, true>(logits, bias, scale, shared_id, pick, weights);
+    }
+}
+
 // cuBLASLt VEC32_UE8M0 scales are 128x4 tiles. The four K-scales for each group of 32 outer
 // rows are adjacent, so one 16-byte store repeats the four checkpoint scale words across those rows.
 __device__ __forceinline__ size_t mxfp8_scale_offset(int row, int kg, int g) {
@@ -1275,14 +1388,15 @@ __device__ __forceinline__ void attn_decode(const SparseDecode& a, __nv_bfloat16
     pdl_launch();
 }
 
-template<int HD>
+template<int HD, bool SPLIT_ONLY = false>
 __device__ __forceinline__ void attn_entry(const SparseDecode& a) {
     __shared__ __align__(16) __nv_bfloat16 kv[ATTN_KEYS * HD];
     __shared__ __align__(16) __nv_bfloat16 probabilities[ATTN_HEADS][ATTN_KEYS];
     __shared__ float totals[4][ATTN_HEADS];
     __shared__ int valid[ATTN_KEYS];
     __shared__ __align__(16) __nv_bfloat16 q_shared[HD == 512 ? ATTN_HEADS * HD : 1];
-    if (a.direct) attn_decode<HD, true>(a, kv, probabilities, totals, valid, q_shared);
+    if constexpr (SPLIT_ONLY) attn_decode<HD, false>(a, kv, probabilities, totals, valid, q_shared);
+    else if (a.direct) attn_decode<HD, true>(a, kv, probabilities, totals, valid, q_shared);
     else attn_decode<HD, false>(a, kv, probabilities, totals, valid, q_shared);
 }
 
@@ -1296,6 +1410,12 @@ tf_dsv41_sparse_attn_decode_rope(dsv41_fp8::SparseDecode a) {
 extern "C" __global__ void __launch_bounds__(128)
 tf_dsv41_sparse_attn_decode_rope_hd512(dsv41_fp8::SparseDecode a) {
     dsv41_fp8::attn_entry<512>(a);
+}
+
+// The split-only path removes the direct path's live merge tile and fits three CTAs per SM.
+extern "C" __global__ void __launch_bounds__(128, 3)
+tf_dsv41_sparse_attn_decode_rope_hd512_split(dsv41_fp8::SparseDecode a) {
+    dsv41_fp8::attn_entry<512, true>(a);
 }
 
 extern "C" __global__ void __launch_bounds__(128)
@@ -1355,6 +1475,29 @@ tf_dsv41_split_bf16_rows(const __nv_bfloat16* src, Bf16RowSlices group, int widt
     dsv41_fp8::pdl_wait();
     for (int c = threadIdx.x; c < dst.width; c += blockDim.x) {
         dst.out[(size_t)row * dst.stride + c] = src[(size_t)row * width + start + c];
+    }
+    dsv41_fp8::pdl_launch();
+}
+
+struct RowSlicePair {
+    Bf16RowSlice slices[2];
+};
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_dsv41_split_row_pair(const uint4* src, RowSlicePair pair, int f32) {
+    const int row = blockIdx.x;
+    const int elems_per_vec = f32 ? 4 : 8;
+    const auto& a = pair.slices[0];
+    const auto& b = pair.slices[1];
+    const int wa = a.width / elems_per_vec;
+    const int width = wa + b.width / elems_per_vec;
+    auto* dst_a = reinterpret_cast<uint4*>(a.out) + size_t(row) * (a.stride / elems_per_vec);
+    auto* dst_b = reinterpret_cast<uint4*>(b.out) + size_t(row) * (b.stride / elems_per_vec);
+    dsv41_fp8::pdl_wait();
+    for (int c = threadIdx.x; c < width; c += blockDim.x) {
+        const uint4 v = src[size_t(row) * width + c];
+        if (c < wa) dst_a[c] = v;
+        else dst_b[c - wa] = v;
     }
     dsv41_fp8::pdl_launch();
 }
