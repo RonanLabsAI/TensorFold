@@ -83,16 +83,26 @@ pub const Kernels = struct {
     rope_heads: cuda.Function,
     router_gate: cuda.Function,
     route_rows: cuda.Function,
+    gate_route: ?cuda.Function = null,
     split_bf16_rows: cuda.Function,
     split_row_pair: cuda.Function,
     sparse_merge_rope: cuda.Function,
     sparse_decode_rope: [2]cuda.Function,
     sparse_decode_rope_hd512_split: cuda.Function,
+    sparse_decode_rope_hd512_cluster: ?cuda.Function = null,
     index_score_rows: ?cuda.Function = null,
+    index_score_decode: ?[2]cuda.Function = null,
 
     pub fn load(d: *const cuda.Driver, fatbin: []const u8) !Kernels {
         var mod = try cuda.Module.load(d, fatbin);
         errdefer mod.unload();
+        const route_rows = try mod.function("tf_dsv41_route");
+        const gb300 = try route_rows.attribute(.binary_version) == 103;
+        const attn_cluster = if (std.c.getenv("TF_DS_ATTN_CLUSTER")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        const gate_fuse = if (std.c.getenv("TF_DS_GATE_ROUTE_FUSE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        const index_decode = gb300 and if (std.c.getenv("TF_DS_NATIVE_DEC_IDX")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        const index_prompt = gb300 and nativeIndexEnabled();
+        const index_rows = if (index_prompt or index_decode) try mod.function("tf_dsv41_index_score_rows") else null;
         return .{
             .module = mod,
             .m8 = try mod.function("tf_dsv41_fp8_glinear_m8"),
@@ -114,7 +124,8 @@ pub const Kernels = struct {
             .kv_norm_rope = try mod.function("tf_dsv41_kv_norm_rope"),
             .rope_heads = try mod.function("tf_dsv41_rope_heads"),
             .router_gate = try mod.function("tf_dsv41_router_gate"),
-            .route_rows = try mod.function("tf_dsv41_route"),
+            .route_rows = route_rows,
+            .gate_route = if (gb300 and gate_fuse) try mod.function("tf_dsv41_gate_route") else null,
             .split_bf16_rows = try mod.function("tf_dsv41_split_bf16_rows"),
             .split_row_pair = try mod.function("tf_dsv41_split_row_pair"),
             .sparse_merge_rope = try mod.function("tf_dsv41_sparse_attn_merge_rope"),
@@ -123,7 +134,12 @@ pub const Kernels = struct {
                 try mod.function("tf_dsv41_sparse_attn_decode_rope_hd512"),
             },
             .sparse_decode_rope_hd512_split = try mod.function("tf_dsv41_sparse_attn_decode_rope_hd512_split"),
-            .index_score_rows = if (nativeIndexEnabled()) try indexScoreKernel(mod) else null,
+            .sparse_decode_rope_hd512_cluster = if (gb300 and attn_cluster) try mod.function("tf_dsv41_sparse_attn_decode_rope_hd512_cluster") else null,
+            .index_score_rows = if (index_prompt) index_rows else null,
+            .index_score_decode = if (index_decode) .{
+                index_rows.?,
+                try mod.function("tf_dsv41_index_score_decode"),
+            } else null,
         };
     }
 
@@ -162,7 +178,8 @@ pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const exl3_linea
             n_uncached += 1;
             continue;
         }
-        const variant: usize = if (l.k >= 5120 and l.n < 2048) 2 else if (l.k >= 4096 and l.n <= 1024) 1 else 0;
+        const narrow = l.k >= 5120 and l.n < 2048;
+        const variant: usize = if (narrow and l.k > 5120) 2 else if (narrow or (l.k >= 4096 and l.n <= 1024)) 1 else 0;
         const sk: i32 = if (variant == 2) 16 else if (variant == 1) 8 else if (l.n >= 8192) 2 else 4;
         const args = &dense[variant];
         const i: usize = @intCast(args.n);
@@ -727,11 +744,12 @@ const SparseDecode = extern struct {
     window: c_int,
     scale: f32,
     direct: c_int,
+    rope_pos: u64,
 };
 
 comptime {
     std.debug.assert(@sizeOf(SparseMerge) == 88);
-    std.debug.assert(@sizeOf(SparseDecode) == 168);
+    std.debug.assert(@sizeOf(SparseDecode) == 176);
 }
 
 /// Merge Triton partials in [R, head_group, splits, 16] order (with HD appended to PO).
@@ -742,16 +760,33 @@ pub fn sparseAttnMergeRope(k: *const Kernels, stream: cuda.Stream, a: tri_attn.A
     try SparseMerge.init(a, cos, sin, splits, split_heads, false).launch(k, stream);
 }
 
-/// Decode ring KV and optional E2M1/E4M3 compressed keys, with inverse RoPE on the last 64 dimensions.
+/// Decode ring KV and optional BF16 or E2M1/E4M3 compressed keys, with inverse RoPE on the last 64 dimensions.
 /// split_heads uses two [R, H/2, HD] slabs for both Q and OUT. For split launches, parts must
 /// hold up to R * H * attn_splits FP32 states (times HD for PO), as for Triton.
 pub fn sparseAttnDecodeRope(k: *const Kernels, stream: cuda.Stream, a: tri_attn.Attn, cos: u64, sin: u64, split_heads: bool) !void {
-    if (a.rows == 0 or a.h == 0 or a.h % 16 != 0 or (split_heads and a.h % 32 != 0) or
+    return sparseDecodeRope(k, stream, a, cos, sin, a.pos, split_heads);
+}
+
+/// DSpark's window ends at the last absorbed token. The output rotates at the query position.
+pub fn sparseAttnDecodeRopeBf16(k: *const Kernels, stream: cuda.Stream, a: tri_attn.Attn, cos: u64, sin: u64, rope_pos: u64, split_heads: bool) !void {
+    if (a.comp != .bf16) return error.InvalidArgs;
+    return sparseDecodeRope(k, stream, a, cos, sin, rope_pos, split_heads);
+}
+
+fn sparseDecodeRope(k: *const Kernels, stream: cuda.Stream, a: tri_attn.Attn, cos: u64, sin: u64, rope_pos: u64, split_heads: bool) !void {
+    if (rope_pos == 0 or a.rows == 0 or a.h == 0 or a.h % 16 != 0 or (split_heads and a.h % 32 != 0) or
         (a.hd != 128 and a.hd != 512) or !a.ring or a.window == 0 or a.window % 32 != 0) return error.InvalidArgs;
     const ring_rows = if (a.ring_rows != 0) a.ring_rows else a.wsrc_rows;
     if (ring_rows < a.window) return error.InvalidArgs;
     const n_idx = if (a.comp == .none) 0 else a.n_idx;
-    if (n_idx != 0 and (a.comp != .fp4 or a.idx == 0)) return error.InvalidArgs;
+    if (n_idx != 0 and a.idx == 0) return error.InvalidArgs;
+    const comp = if (n_idx == 0) 0 else switch (a.comp) {
+        .none => unreachable,
+        .bf16 => |ptr| ptr,
+        .fp4 => |packed_k| packed_k.codes,
+    };
+    const scales = if (n_idx != 0 and a.comp == .fp4) a.comp.fp4.scales else 0;
+    if (n_idx != 0 and (comp == 0 or (a.comp == .fp4 and scales == 0))) return error.InvalidArgs;
     const blocks = a.window / 32 + (n_idx + 31) / 32;
     const groups = a.h / 16;
     const splits = @min(blocks, tri_attn.attn_splits);
@@ -761,14 +796,20 @@ pub fn sparseAttnDecodeRope(k: *const Kernels, stream: cuda.Stream, a: tri_attn.
     const have_parts = a.parts.pm != 0 and a.parts.pl != 0 and a.parts.po != 0;
     const direct_min = if (split_hd512 and have_parts) @as(usize, 256) else 128;
     const direct = splits == 1 or (a.rows * groups >= direct_min and blocks <= 16);
-    const merge = SparseMerge.init(a, cos, sin, splits, split_heads, true);
-    if (!direct and !have_parts) return error.MissingAttentionParts;
+    // The cluster avoids the merge launch and scratch. Keep it opt-in while the
+    // two-launch path has lower latency on the GB300 short-context measurements.
+    const cluster = if (a.hd == 512 and a.h == 32 and a.rows <= 8 and n_idx == 512 and splits == 8)
+        k.sparse_decode_rope_hd512_cluster
+    else
+        null;
+    var merge = SparseMerge.init(a, cos, sin, splits, split_heads, true);
+    if (!direct and cluster == null and !have_parts) return error.MissingAttentionParts;
     var args: cuda.Args = .{};
     args.add(SparseDecode{
         .q = a.q,
         .wsrc = a.wsrc,
-        .comp = if (n_idx != 0) a.comp.fp4.codes else 0,
-        .csc = if (n_idx != 0) a.comp.fp4.scales else 0,
+        .comp = comp,
+        .csc = scales,
         .idx = a.idx,
         .wbase = a.wbase orelse 0,
         .cbase = a.cbase orelse 0,
@@ -778,14 +819,19 @@ pub fn sparseAttnDecodeRope(k: *const Kernels, stream: cuda.Stream, a: tri_attn.
         .window = @intCast(a.window),
         .scale = a.scale,
         .direct = @intFromBool(direct),
+        .rope_pos = rope_pos,
     });
-    const f = if (split_hd512 and !direct) k.sparse_decode_rope_hd512_split else k.sparse_decode_rope[@intFromBool(a.hd == 512)];
+    const f = cluster orelse if (split_hd512 and !direct) k.sparse_decode_rope_hd512_split else k.sparse_decode_rope[@intFromBool(a.hd == 512)];
     try cuda.launch.launch(f, .{
         .grid = .{ .x = @intCast(a.rows), .y = @intCast(groups), .z = if (direct) 1 else @intCast(splits) },
         .block = .{ .x = 128 },
+        .cluster = if (cluster != null) .{ .x = 1, .y = 1, .z = 8 } else null,
         .pdl = true,
     }, stream, &args);
-    if (!direct) try merge.launch(k, stream);
+    if (!direct and cluster == null) {
+        merge.pos = rope_pos;
+        try merge.launch(k, stream);
+    }
 }
 
 const IndexScoreRows = extern struct {
@@ -798,6 +844,7 @@ const IndexScoreRows = extern struct {
     tmax: u64,
     n: c_int,
     keys: c_int,
+    base: u64,
 };
 
 pub fn nativeIndexEnabled() bool {
@@ -813,7 +860,23 @@ pub fn indexScoreKernel(module: cuda.Module) !?cuda.Function {
 /// Score contiguous BF16 queries [rows,32,128] against BF16 or packed FP4 keys [n,128].
 /// Output is FP32 [rows,n] or ordered int64 keys, with optional int64 maxima per 64-column tile.
 pub fn indexScoreRows(f: cuda.Function, stream: cuda.Stream, q: u64, k: tri_index.IndexK, w: u64, vis: u64, n: usize, out: u64, keys: bool, tmax: ?u64, rows: usize) !void {
-    comptime std.debug.assert(@sizeOf(IndexScoreRows) == 64);
+    return indexScoreLaunch(f, stream, q, k, w, vis, n, out, null, keys, tmax, rows, tri_index.tile);
+}
+
+/// Decode scores or ordered keys for 32x128 queries. Bases index into the key
+/// pool per row; output columns and top-k keys remain relative to each row.
+pub fn indexScoreDecode(kernels: *const Kernels, stream: cuda.Stream, q: u64, k: tri_index.IndexK, w: u64, vis: u64, n: usize, out: u64, base: ?u64, keys: bool, tmax: ?u64, rows: usize) !bool {
+    const f = kernels.index_score_decode orelse return false;
+    if (rows > 128) return false;
+    // Around 1,024 wide CTAs, the narrow tile's smaller blocks keep more work resident.
+    // Key maxima always cover the 64-column tiles consumed by Triton's selector.
+    const narrow = tmax == null and rows >= 64 and n <= 1024 and rows * n >= 65536;
+    try indexScoreLaunch(f[@intFromBool(narrow)], stream, q, k, w, vis, n, out, base, keys, tmax, rows, if (narrow) 32 else tri_index.tile);
+    return true;
+}
+
+fn indexScoreLaunch(f: cuda.Function, stream: cuda.Stream, q: u64, k: tri_index.IndexK, w: u64, vis: u64, n: usize, out: u64, base: ?u64, keys: bool, tmax: ?u64, rows: usize, tile: usize) !void {
+    comptime std.debug.assert(@sizeOf(IndexScoreRows) == 72);
     if (rows == 0 or n == 0) return;
     if (rows > 65535 or n > std.math.maxInt(c_int) or (!keys and tmax != null)) return error.InvalidArgs;
     var args: cuda.Args = .{};
@@ -830,10 +893,11 @@ pub fn indexScoreRows(f: cuda.Function, stream: cuda.Stream, q: u64, k: tri_inde
         .tmax = tmax orelse 0,
         .n = @intCast(n),
         .keys = @intFromBool(keys),
+        .base = base orelse 0,
     });
     try cuda.launch.launch(f, .{
-        .grid = .{ .x = @intCast((n + tri_index.tile - 1) / tri_index.tile), .y = @intCast(rows) },
-        .block = .{ .x = 256 },
+        .grid = .{ .x = @intCast((n + tile - 1) / tile), .y = @intCast(rows) },
+        .block = .{ .x = @intCast(tile * 4) },
         .pdl = true,
     }, stream, &args);
 }
@@ -848,6 +912,33 @@ pub fn routerGate(k: *const Kernels, stream: cuda.Stream, x: u64, ldx: usize, w:
     args.add(out);
     for ([_]usize{ rows, kk, n }) |v| args.add(@as(c_int, @intCast(v)));
     try cuda.launch.launch(k.router_gate, .{ .grid = .{ .x = @intCast(gx), .y = @intCast(rows) }, .block = .{ .x = 128 }, .pdl = true }, stream, &args);
+}
+
+/// Project BF16 [rows, K] against the cached BF16 gate and route six of 384 experts.
+/// The shared expert is the seventh slot. False leaves the caller to run its usual gate and route.
+pub fn gateRoute(k: *const Kernels, stream: cuda.Stream, x: u64, ldx: usize, w_bf16: u64, bias: u64, topk: usize, scale: f32, shared_id: usize, pick: u64, wts: u64, rows: usize, kk: usize, ne: usize, slots: usize) !bool {
+    const f = k.gate_route orelse return false;
+    if (rows == 0 or rows > 128 or (kk != 2560 and kk != 5120) or ldx < kk or ldx > std.math.maxInt(c_int) or
+        ldx % 16 != 0 or x % 32 != 0 or w_bf16 == 0 or w_bf16 % 32 != 0 or
+        ne != 384 or topk != 6 or slots != 7 or shared_id > std.math.maxInt(c_int)) return false;
+    var args: cuda.Args = .{};
+    args.add(x);
+    args.add(@as(c_int, @intCast(ldx)));
+    args.add(w_bf16);
+    args.add(@as(c_int, @intCast(rows)));
+    args.add(@as(c_int, @intCast(kk)));
+    args.add(bias);
+    args.add(scale);
+    args.add(@as(c_int, @intCast(shared_id)));
+    args.add(pick);
+    args.add(wts);
+    try cuda.launch.launch(f, .{
+        .grid = .{ .x = @intCast((rows + 15) / 16), .z = 8 },
+        .block = .{ .x = 768 },
+        .cluster = .{ .x = 1, .y = 1, .z = 8 },
+        .pdl = true,
+    }, stream, &args);
+    return true;
 }
 
 /// Route from FP32 logits [R, NE] or ordered 256-column chunk sums [R, KC, NE].

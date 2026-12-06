@@ -10,6 +10,7 @@
 #include <math_constants.h>
 #include <stdint.h>
 #include <limits.h>
+#include <cooperative_groups.h>
 
 #if defined(TF_NATIVE_FP_DECODE) && ((defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1200) || \
     defined(__CUDA_ARCH_FEAT_SM103_ALL))
@@ -653,31 +654,29 @@ tf_dsv41_router_gate(const __nv_bfloat16* __restrict__ X, int ldx, const __half*
 
 // Each warp keeps its best TOPK candidates. A final warp merges the four lists,
 // breaking score ties by expert ID and accumulating weights in Triton's order.
-template<int N, int TOPK, bool PARTS>
-__device__ __forceinline__ void route_row(const float* logits, const float* bias, float scale,
-                                         int shared_id, int* pick, float* weights) {
+template<int N, int TOPK, bool PARTIAL_CTA = false>
+__device__ __forceinline__ void route_row(const float (&logits)[N / 128], const float* bias, float scale,
+                                         int shared_id, int* pick, float* weights, int row) {
     constexpr unsigned mask = 0xffffffffu;
     constexpr int invalid = INT_MIN;
     constexpr int negative_infinity = ~0x7f800000;
     constexpr int per_lane = N / 128;
-    const int lane = threadIdx.x % 32;
-    const int warp = threadIdx.x / 32;
-    const int row = blockIdx.x;
+    const int tid = threadIdx.x % 128;
+    const int group = PARTIAL_CTA ? threadIdx.x / 128 : 0;
+    const int lane = tid % 32;
+    const int warp = tid / 32;
     float weight[per_lane];
     int key[per_lane];
-    __shared__ int keys[4 * TOPK], ids[4 * TOPK];
-    __shared__ float values[4 * TOPK], first_weight;
-    dsv41_fp8::pdl_wait();
+    constexpr int groups = PARTIAL_CTA ? 2 : 1;
+    __shared__ int candidate_keys[groups][4 * TOPK], candidate_ids[groups][4 * TOPK];
+    __shared__ float candidate_values[groups][4 * TOPK], first_weight[groups];
+    auto* keys = candidate_keys[group];
+    auto* ids = candidate_ids[group];
+    auto* values = candidate_values[group];
 #pragma unroll
     for (int j = 0; j < per_lane; ++j) {
-        const int e = j * 128 + threadIdx.x;
-        float v = 0.f;
-        if constexpr (PARTS) {
-#pragma unroll
-            for (int k = 0; k < 20; ++k) v += logits[(size_t(row) * 20 + k) * N + e];
-        } else {
-            v = logits[size_t(row) * N + e];
-        }
+        const int e = j * 128 + tid;
+        const float v = logits[j];
         float exp_v, root;
         asm("ex2.approx.f32 %0, %1;" : "=f"(exp_v) : "f"(v * 1.4426950408889634f));
         const float sp = v > 20.f ? v : logf(1.f + exp_v);
@@ -688,7 +687,7 @@ __device__ __forceinline__ void route_row(const float* logits, const float* bias
         weight[j] = root;
         key[j] = bits < 0 ? bits ^ 0x7fffffff : bits;
     }
-    if (threadIdx.x == 0) first_weight = weight[0];
+    if (tid == 0) first_weight[group] = weight[0];
 #pragma unroll
     for (int j = 0; j < TOPK; ++j) {
         int best = key[0], pos = 0;
@@ -702,7 +701,7 @@ __device__ __forceinline__ void route_row(const float* logits, const float* bias
             }
         }
         const int highest = __reduce_max_sync(mask, best);
-        const int my_id = pos * 128 + threadIdx.x;
+        const int my_id = pos * 128 + tid;
         const int winner = __reduce_min_sync(mask, best == highest ? my_id : N);
         if (my_id == winner) {
             keys[warp * TOPK + j] = best;
@@ -711,10 +710,11 @@ __device__ __forceinline__ void route_row(const float* logits, const float* bias
         }
 #pragma unroll
         for (int z = 0; z < per_lane; ++z) {
-            if (z * 128 + threadIdx.x == winner) key[z] = invalid;
+            if (z * 128 + tid == winner) key[z] = invalid;
         }
     }
-    __syncthreads();
+    if constexpr (PARTIAL_CTA) asm volatile("bar.sync %0, 128;" :: "r"(1 + group) : "memory");
+    else __syncthreads();
     if (warp == 0) {
         int k = lane < 4 * TOPK ? keys[lane] : invalid;
         int e = lane < 4 * TOPK ? ids[lane] : N;
@@ -724,12 +724,13 @@ __device__ __forceinline__ void route_row(const float* logits, const float* bias
 #pragma unroll
         for (int j = 0; j < TOPK; ++j) {
             const int highest = __reduce_max_sync(mask, k);
-            const int winner = __reduce_min_sync(mask, k == highest ? e : N);
-            const int source = __ffs(__ballot_sync(mask, e == winner)) - 1;
+            const int best = __reduce_min_sync(mask, k == highest ? (e * 32 + lane) : INT_MAX);
+            const int winner = best / 32;
+            const int source = best % 32;
             const float candidate_weight = __shfl_sync(mask, w, source);
             // Triton marks selected logits -inf, so if only -inf remains it chooses expert zero.
             const bool exhausted = highest == negative_infinity;
-            const float winner_weight = exhausted ? first_weight : candidate_weight;
+            const float winner_weight = exhausted ? first_weight[group] : candidate_weight;
             total += winner_weight;
             if (lane == j) {
                 selected = exhausted ? 0 : winner;
@@ -748,19 +749,105 @@ __device__ __forceinline__ void route_row(const float* logits, const float* bias
             weights[i] = lane < TOPK ? w * scale : 1.f;
         }
     }
-    dsv41_fp8::pdl_launch();
+}
+
+template<int N, int TOPK, bool PARTS>
+__device__ __forceinline__ void route_logits(const float* logits, const float* bias, float scale,
+                                            int shared_id, int* pick, float* weights) {
+    const int row = blockIdx.x;
+    float v[N / 128] = {};
+#pragma unroll
+    for (int j = 0; j < N / 128; ++j) {
+        const int e = j * 128 + threadIdx.x;
+        if constexpr (PARTS) {
+#pragma unroll
+            for (int k = 0; k < 20; ++k) v[j] += logits[(size_t(row) * 20 + k) * N + e];
+        } else {
+            v[j] = logits[size_t(row) * N + e];
+        }
+    }
+    route_row<N, TOPK>(v, bias, scale, shared_id, pick, weights, row);
 }
 
 extern "C" __global__ void __launch_bounds__(128)
 tf_dsv41_route(const float* logits, const float* bias, float scale, int shared_id,
                int* pick, float* weights, int n, int kc) {
+    dsv41_fp8::pdl_wait();
     if (n == 384) {
-        if (kc == 0) route_row<384, 6, false>(logits, bias, scale, shared_id, pick, weights);
-        else route_row<384, 6, true>(logits, bias, scale, shared_id, pick, weights);
+        if (kc == 0) route_logits<384, 6, false>(logits, bias, scale, shared_id, pick, weights);
+        else route_logits<384, 6, true>(logits, bias, scale, shared_id, pick, weights);
     } else {
-        if (kc == 0) route_row<128, 3, false>(logits, bias, scale, shared_id, pick, weights);
-        else route_row<128, 3, true>(logits, bias, scale, shared_id, pick, weights);
+        if (kc == 0) route_logits<128, 3, false>(logits, bias, scale, shared_id, pick, weights);
+        else route_logits<128, 3, true>(logits, bias, scale, shared_id, pick, weights);
     }
+    dsv41_fp8::pdl_launch();
+}
+
+// Eight CTAs project disjoint expert groups. Each 128-thread routing group
+// reads one row from distributed shared memory and reuses the standalone route math.
+template<int SK>
+__device__ __forceinline__ void gate_route(const __nv_bfloat16* x, int ldx,
+    const __nv_bfloat16* w, int rows, int k, const float* bias, float scale,
+    int shared_id, int* pick, float* weights) {
+    using namespace dsv41_fp8;
+    pdl_wait();
+#if __CUDA_ARCH__ >= 900
+    constexpr int experts = 48, tile_rows = 16;
+    __shared__ float partial[SK][tile_rows][experts];
+    const auto cluster = cooperative_groups::this_cluster();
+    const int rank = cluster.block_rank();
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int expert = 8 * (warp / SK);
+    const int split = warp % SK;
+    const int r = blockIdx.x * tile_rows + lane / 4;
+    const int t = lane % 4;
+    const auto* xp = reinterpret_cast<const uint4*>(x + (r < rows ? size_t(r) * ldx : 0)) + 4 * t;
+    const auto* xh = reinterpret_cast<const uint4*>(x + (r + 8 < rows ? size_t(r + 8) * ldx : 0)) + 4 * t;
+    const auto* wp = reinterpret_cast<const uint4*>(w + size_t(rank * experts + expert + lane / 4) * k) + 4 * t;
+    const int tiles = k / 128;
+    float sum[4] = {};
+    for (int i = tiles * split / SK; i < tiles * (split + 1) / SK; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; j += 2) {
+            uint4 wa, wb, xa, xb, ha, hb;
+            ld_bf16_weight_pair(wp + 16 * i + j, wa, wb);
+            ld_x_pair(xp + 16 * i + j, xa, xb);
+            ld_x_pair(xh + 16 * i + j, ha, hb);
+            mma_m16n8k16(sum, xa.x, ha.x, xa.y, ha.y, wa.x, wa.y);
+            mma_m16n8k16(sum, xa.z, ha.z, xa.w, ha.w, wa.z, wa.w);
+            mma_m16n8k16(sum, xb.x, hb.x, xb.y, hb.y, wb.x, wb.y);
+            mma_m16n8k16(sum, xb.z, hb.z, xb.w, hb.w, wb.z, wb.w);
+        }
+    }
+    partial[split][lane / 4][expert + 2 * t] = sum[0];
+    partial[split][lane / 4][expert + 2 * t + 1] = sum[1];
+    partial[split][lane / 4 + 8][expert + 2 * t] = sum[2];
+    partial[split][lane / 4 + 8][expert + 2 * t + 1] = sum[3];
+    cluster.sync();
+    const int local_row = rank + (threadIdx.x / 128) * 8;
+    const int row = blockIdx.x * tile_rows + local_row;
+    if (row < rows && threadIdx.x < 256) {
+        float logits[3] = {};
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int e = j * 128 + threadIdx.x % 128;
+            const auto* remote = cluster.map_shared_rank(partial, e / experts);
+#pragma unroll
+            for (int i = 0; i < SK; ++i)
+                logits[j] += remote[i][local_row][e % experts];
+        }
+        route_row<384, 6, true>(logits, bias, scale, shared_id, pick, weights, row);
+    }
+    cluster.sync();
+#endif
+    pdl_launch();
+}
+
+extern "C" __global__ void __launch_bounds__(768)
+tf_dsv41_gate_route(const __nv_bfloat16* x, int ldx, const __nv_bfloat16* w, int rows,
+                    int k, const float* bias, float scale, int shared_id, int* pick, float* weights) {
+    gate_route<4>(x, ldx, w, rows, k, bias, scale, shared_id, pick, weights);
 }
 
 // cuBLASLt VEC32_UE8M0 scales are 128x4 tiles. The four K-scales for each group of 32 outer
@@ -1089,9 +1176,10 @@ struct SparseDecode {
     int window;
     float scale;
     int direct;
+    const int64_t* rope_pos;
 };
 
-static_assert(sizeof(SparseMerge) == 88 && sizeof(SparseDecode) == 168, "Zig sparse attention ABI");
+static_assert(sizeof(SparseMerge) == 88 && sizeof(SparseDecode) == 176, "Zig sparse attention ABI");
 
 __device__ __forceinline__ size_t attn_row(int row, int head, int rows, int heads, bool split_heads) {
     if (split_heads) {
@@ -1155,79 +1243,77 @@ __device__ __forceinline__ int attn_smem_col(int key, int col) {
     return col ^ ((key & 7) * 8);
 }
 
-// Four threads own one key. Each packed vector feeds both halves of the BF16 tile.
-__device__ __forceinline__ void attn_stage_comp128(const SparseDecode& a, int64_t cb, int64_t pick_lane,
-                                                  __nv_bfloat16* kv, int* valid) {
-    const int key = threadIdx.x / 4;
-    const int vec = threadIdx.x % 4;
-    const int64_t ci = __shfl_sync(0xffffffff, pick_lane, key);
-    if (vec == 0) valid[key] = ci >= 0;
-    for (int d = vec * 8; d < 64; d += 32) {
-        auto* lo = reinterpret_cast<uint32_t*>(kv + key * 128 + attn_smem_col(key, d));
-        auto* hi = lo + 32;
-        if (ci < 0) {
-            *reinterpret_cast<uint4*>(lo) = make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>(hi) = make_uint4(0, 0, 0, 0);
-        } else {
-            const int64_t row = cb + ci;
-            const uint64_t packed = *reinterpret_cast<const uint64_t*>(a.comp + row * 64 + d);
-            const uint32_t sl = a.csc[row * 8 + d / 16];
-            const uint32_t sh = a.csc[row * 8 + d / 16 + 4];
-            const uint32_t scale_lo = e4m3x2_to_bf16x2(sl | (sl << 8));
-            const uint32_t scale_hi = e4m3x2_to_bf16x2(sh | (sh << 8));
+// Each packed vector feeds both halves of the BF16 tile.
+template<int HD>
+__device__ __forceinline__ void attn_stage_fp4(const SparseDecode& a, int64_t cb, int64_t pick_lane,
+                                              __nv_bfloat16* kv, int* valid) {
+    constexpr int threads_per_key = HD / 32;
+    constexpr int keys_per_step = 128 / threads_per_key;
+    const int vec = threadIdx.x % threads_per_key;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t pair = packed >> (j * 16);
-                lo[j] = mul2(e2m1x2_to_bf16x2((pair & 15) | ((pair >> 4) & 240)), scale_lo);
-                hi[j] = mul2(e2m1x2_to_bf16x2(((pair >> 4) & 15) | ((pair >> 8) & 240)), scale_hi);
+    for (int first = 0; first < ATTN_KEYS; first += keys_per_step) {
+        const int key = first + threadIdx.x / threads_per_key;
+        const int64_t ci = __shfl_sync(0xffffffff, pick_lane, key);
+        if (vec == 0) valid[key] = ci >= 0;
+#pragma unroll
+        for (int d = vec * 8; d < HD / 2; d += HD / 4) {
+            auto* lo = reinterpret_cast<uint32_t*>(kv + key * HD + attn_smem_col(key, d));
+            auto* hi = lo + HD / 4;
+            if (ci < 0) {
+                *reinterpret_cast<uint4*>(lo) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(hi) = make_uint4(0, 0, 0, 0);
+            } else {
+                const int64_t row = cb + ci;
+                const uint64_t packed = *reinterpret_cast<const uint64_t*>(a.comp + row * (HD / 2) + d);
+                const uint32_t sl = a.csc[row * (HD / 16) + d / 16];
+                const uint32_t sh = a.csc[row * (HD / 16) + d / 16 + HD / 32];
+                const uint32_t scale_lo = e4m3x2_to_bf16x2(sl | (sl << 8));
+                const uint32_t scale_hi = e4m3x2_to_bf16x2(sh | (sh << 8));
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t pair = packed >> (j * 16);
+                    lo[j] = mul2(e2m1x2_to_bf16x2((pair & 15) | ((pair >> 4) & 240)), scale_lo);
+                    hi[j] = mul2(e2m1x2_to_bf16x2(((pair >> 4) & 15) | ((pair >> 8) & 240)), scale_hi);
+                }
             }
         }
     }
 }
 
 template<int HD>
-__device__ __forceinline__ void attn_stage(const SparseDecode& a, int block, int row, int64_t pos,
-                                          int last_slot, int64_t wb, int64_t cb,
-                                          __nv_bfloat16* kv, int* valid) {
+__device__ __forceinline__ void attn_stage_bf16(const SparseDecode& a, int block, int64_t pick_lane, int64_t pos,
+                                               int last_slot, int64_t wb, int64_t cb,
+                                               __nv_bfloat16* kv, int* valid) {
     constexpr int vecs = HD / 8;
     const int tid = threadIdx.x;
     const bool window = block < a.window / ATTN_KEYS;
-    for (int i = tid; i < ATTN_KEYS * vecs; i += 128) {
+#pragma unroll
+    for (int first = 0; first < ATTN_KEYS * vecs; first += 128) {
+        const int i = first + tid;
         const int key = i / vecs;
         const int d = (i % vecs) * 8;
         const int offset = block * ATTN_KEYS + key;
-        auto dst = reinterpret_cast<uint4*>(kv + key * HD + attn_smem_col(key, d));
+        auto* dst = kv + key * HD + attn_smem_col(key, d);
+        const __nv_bfloat16* src;
+        bool live;
         if (window) {
             const int64_t wp = pos - (a.window - 1) + offset;
-            if (d == 0) valid[key] = wp >= 0;
+            live = wp >= 0;
             const int rel = last_slot - (a.window - 1) + offset;
             const int slot = rel < 0 ? rel + a.ring_rows : rel;
-            *dst = wp >= 0
-                ? *reinterpret_cast<const uint4*>(a.wsrc + (wb + slot) * HD + d)
-                : make_uint4(0, 0, 0, 0);
+            src = a.wsrc + (wb + slot) * HD + d;
         } else {
-            const int pick = offset - a.window;
-            const int64_t ci = pick < a.n_idx ? a.idx[(size_t)row * a.n_idx + pick] : -1;
-            if (d == 0) valid[key] = ci >= 0;
-            if (ci < 0) {
-                *dst = make_uint4(0, 0, 0, 0);
-                continue;
-            }
-            // fp4Store: low nibble is the first half, high nibble the second.
-            const int64_t cr = cb + ci;
-            const auto* code = a.comp + cr * (HD / 2) + d % (HD / 2);
-            const uint32_t s = a.csc[cr * (HD / 16) + d / 16];
-            const uint32_t scale = e4m3x2_to_bf16x2(s | (s << 8));
-            const uint64_t packed = *reinterpret_cast<const uint64_t*>(code) >> (d >= HD / 2 ? 4 : 0);
-            auto* pairs = reinterpret_cast<uint32_t*>(dst);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t pair = packed >> (j * 16);
-                const uint32_t e2m1 = (pair & 0xFu) | ((pair >> 4) & 0xF0u);
-                pairs[j] = mul2(e2m1x2_to_bf16x2(e2m1), scale);
-            }
+            const int64_t ci = __shfl_sync(0xffffffff, pick_lane, key);
+            live = ci >= 0;
+            const auto* comp = reinterpret_cast<const __nv_bfloat16*>(a.comp);
+            src = comp + (live ? cb + ci : 0) * HD + d;
         }
+        if (d == 0) valid[key] = live;
+        const uint32_t address = __cvta_generic_to_shared(dst);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                     :: "r"(address), "l"(src), "r"(live ? 16 : 0) : "memory");
     }
+    asm volatile("cp.async.wait_all;" ::: "memory");
 }
 
 __device__ __forceinline__ uint32_t attn_pair(const __nv_bfloat16* p) {
@@ -1240,7 +1326,7 @@ __device__ __forceinline__ void attn_ldmatrix_trans(uint32_t& a, uint32_t& b, co
                  : "=r"(a), "=r"(b) : "r"(address));
 }
 
-template<int HD, bool DIRECT>
+template<int HD, bool DIRECT, bool CLUSTER = false>
 __device__ __forceinline__ void attn_decode(const SparseDecode& a, __nv_bfloat16* kv,
                                            __nv_bfloat16 p[ATTN_HEADS][ATTN_KEYS],
                                            float stats[4][ATTN_HEADS], int* valid, __nv_bfloat16* q_shared) {
@@ -1292,7 +1378,8 @@ __device__ __forceinline__ void attn_decode(const SparseDecode& a, __nv_bfloat16
         float li[2] = {};
         for (int block = split; block < blocks; block += m.splits) {
             int64_t pick_lane = -1;
-            if (block < a.window / ATTN_KEYS) {
+            const bool window = block < a.window / ATTN_KEYS;
+            if (window) {
                 if (pos - a.window + (block + 1) * ATTN_KEYS < 0) continue;
             } else {
                 // Every warp votes on the same picks, so no CTA barrier is needed to skip a tile.
@@ -1300,12 +1387,8 @@ __device__ __forceinline__ void attn_decode(const SparseDecode& a, __nv_bfloat16
                 pick_lane = pick < a.n_idx ? a.idx[(size_t)row * a.n_idx + pick] : -1;
                 if (!__any_sync(0xffffffff, pick_lane >= 0)) continue;
             }
-            if constexpr (HD == 128) {
-                if (block >= a.window / ATTN_KEYS) attn_stage_comp128(a, cb, pick_lane, kv, valid);
-                else attn_stage<HD>(a, block, row, pos, last_slot, wb, cb, kv, valid);
-            } else {
-                attn_stage<HD>(a, block, row, pos, last_slot, wb, cb, kv, valid);
-            }
+            if (!window && a.csc) attn_stage_fp4<HD>(a, cb, pick_lane, kv, valid);
+            else attn_stage_bf16<HD>(a, block, pick_lane, pos, last_slot, wb, cb, kv, valid);
             __syncthreads();
 
             float score[4] = {};
@@ -1331,8 +1414,8 @@ __device__ __forceinline__ void attn_decode(const SparseDecode& a, __nv_bfloat16
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
                 const int key = warp * 8 + t;
-                score[2 * r] = valid[key] ? (score[2 * r] + hi[2 * r]) * a.scale : -__int_as_float(0x7f800000);
-                score[2 * r + 1] = valid[key + 1] ? (score[2 * r + 1] + hi[2 * r + 1]) * a.scale : -__int_as_float(0x7f800000);
+                score[2 * r] = valid[key] ? (score[2 * r] + hi[2 * r]) * a.scale : -CUDART_INF_F;
+                score[2 * r + 1] = valid[key + 1] ? (score[2 * r + 1] + hi[2 * r + 1]) * a.scale : -CUDART_INF_F;
                 float vmax = fmaxf(score[2 * r], score[2 * r + 1]);
                 vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffff, vmax, 1));
                 vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffff, vmax, 2));
@@ -1405,19 +1488,28 @@ __device__ __forceinline__ void attn_decode(const SparseDecode& a, __nv_bfloat16
             for (int r = 0; r < 2; ++r) {
                 const size_t i = part + g + 8 * r;
                 if (warp == 0 && t == 0) {
-                    m.pm[i] = li[r] == 0.0f ? -CUDART_INF_F : mi[r];
-                    m.pl[i] = li[r];
+                    const float mx = li[r] == 0.0f ? -CUDART_INF_F : mi[r];
+                    if constexpr (CLUSTER) {
+                        stats[0][g + r * 8] = mx;
+                        stats[1][g + r * 8] = li[r];
+                    } else {
+                        m.pm[i] = mx;
+                        m.pl[i] = li[r];
+                    }
                 }
 #pragma unroll
                 for (int j = 0; j < out_tiles; ++j) {
                     const int d = (j * 4 + warp) * 8 + t;
-                    auto* dst = reinterpret_cast<float2*>(m.po + i * HD + d);
+                    auto* dst = CLUSTER
+                        ? reinterpret_cast<float2*>(kv) + ((g + 8 * r) * HD + d) / 2
+                        : reinterpret_cast<float2*>(m.po + i * HD + d);
                     *dst = make_float2(acc[j][r * 2], acc[j][r * 2 + 1]);
                 }
             }
         }
     }
-    if (DIRECT) {
+    if constexpr (DIRECT) {
+        const int64_t rope_pos = a.rope_pos ? a.rope_pos[row] : pos;
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const float denom = ml[r] + attn_exp(m.sink[heads[r]] - mm[r]);
@@ -1427,21 +1519,55 @@ __device__ __forceinline__ void attn_decode(const SparseDecode& a, __nv_bfloat16
                 const int d = (j * 4 + warp) * 8 + t;
                 out[d / 2] = ml[r] == 0.0f ? __floats2bfloat162_rn(0.0f, 0.0f)
                     : attn_rope_pair(attn_divide(merged[j][r * 2], denom),
-                                     attn_divide(merged[j][r * 2 + 1], denom), m, pos, d, HD);
+                                     attn_divide(merged[j][r * 2 + 1], denom), m, rope_pos, d, HD);
             }
         }
     }
+#if __CUDA_ARCH__ >= 900
+    if constexpr (CLUSTER) {
+        // The KV tile is dead. Each split stores its FP32 states there for the other
+        // CTAs in its cluster, then writes a disjoint portion of the final output.
+        const auto cluster = cooperative_groups::this_cluster();
+        cluster.sync();
+        const int64_t rope_pos = a.rope_pos ? a.rope_pos[row] : pos;
+        for (int pair = sp * 128 + threadIdx.x; pair < ATTN_HEADS * HD / 2; pair += 8 * 128) {
+            const int h = pair / (HD / 2), d = (pair % (HD / 2)) * 2;
+            float max_score = -1e30f, denom = 0.0f;
+            float2 value = make_float2(0, 0);
+            float2 block[8], norm[8];
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                const auto* remote = cluster.map_shared_rank(stats, s);
+                block[s] = cluster.map_shared_rank(reinterpret_cast<float2*>(kv), s)[pair];
+                norm[s] = make_float2(remote[0][h], remote[1][h]);
+            }
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                const float2 blend = attn_merge_scale(max_score, norm[s].x, norm[s].y);
+                denom = attn_merge_value(denom, norm[s].y, blend);
+                value.x = attn_merge_value(value.x, block[s].x, blend);
+                value.y = attn_merge_value(value.y, block[s].y, blend);
+            }
+            auto* out = reinterpret_cast<__nv_bfloat162*>(m.out + attn_row(row, head + h, m.rows, m.heads, m.split_heads) * HD);
+            const bool empty = denom == 0.0f;
+            denom += attn_exp(m.sink[head + h] - max_score);
+            out[d / 2] = empty ? __floats2bfloat162_rn(0.0f, 0.0f)
+                : attn_rope_pair(attn_divide(value.x, denom), attn_divide(value.y, denom), m, rope_pos, d, HD);
+        }
+        cluster.sync();
+    }
+#endif
     pdl_launch();
 }
 
-template<int HD, bool SPLIT_ONLY = false>
+template<int HD, bool SPLIT_ONLY = false, bool CLUSTER = false>
 __device__ __forceinline__ void attn_entry(const SparseDecode& a) {
     __shared__ __align__(16) __nv_bfloat16 kv[ATTN_KEYS * HD];
     __shared__ __align__(16) __nv_bfloat16 probabilities[ATTN_HEADS][ATTN_KEYS];
     __shared__ float totals[4][ATTN_HEADS];
     __shared__ int valid[ATTN_KEYS];
     __shared__ __align__(16) __nv_bfloat16 q_shared[HD == 512 ? ATTN_HEADS * HD : 1];
-    if constexpr (SPLIT_ONLY) attn_decode<HD, false>(a, kv, probabilities, totals, valid, q_shared);
+    if constexpr (SPLIT_ONLY) attn_decode<HD, false, CLUSTER>(a, kv, probabilities, totals, valid, q_shared);
     else if (a.direct) attn_decode<HD, true>(a, kv, probabilities, totals, valid, q_shared);
     else attn_decode<HD, false>(a, kv, probabilities, totals, valid, q_shared);
 }
@@ -1462,6 +1588,15 @@ tf_dsv41_sparse_attn_decode_rope_hd512(dsv41_fp8::SparseDecode a) {
 extern "C" __global__ void __launch_bounds__(128, 3)
 tf_dsv41_sparse_attn_decode_rope_hd512_split(dsv41_fp8::SparseDecode a) {
     dsv41_fp8::attn_entry<512, true>(a);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_dsv41_sparse_attn_decode_rope_hd512_cluster(dsv41_fp8::SparseDecode a) {
+#if __CUDA_ARCH__ >= 900
+    dsv41_fp8::attn_entry<512, true, true>(a);
+#else
+    dsv41_fp8::pdl_wait();
+#endif
 }
 
 extern "C" __global__ void __launch_bounds__(128)
@@ -1515,9 +1650,10 @@ struct IndexScoreRows {
     int64_t* tmax;
     int n;
     int keys;
+    const int64_t* base;
 };
 
-static_assert(sizeof(IndexScoreRows) == 64, "Zig index score ABI");
+static_assert(sizeof(IndexScoreRows) == 72, "Zig index score ABI");
 
 __device__ __forceinline__ int64_t index_score_key(float score, int col) {
     const int bits = score == 0.0f ? 0 : __float_as_int(score);
@@ -1525,13 +1661,10 @@ __device__ __forceinline__ int64_t index_score_key(float score, int col) {
     return int64_t((uint64_t(ordered) << 32) | (0xffffffffu - uint32_t(col)));
 }
 
-}  // namespace dsv41_fp8
-
-// One prompt row and 64 columns per CTA. Each warp scores eight keys against all 32 heads.
-extern "C" __global__ void __launch_bounds__(256)
-tf_dsv41_index_score_rows(dsv41_fp8::IndexScoreRows a) {
-    using namespace dsv41_fp8;
-    constexpr int heads = 32, dim = 128, tile = 64, threads = 256;
+// One query row per CTA. Each warp scores eight keys against all 32 heads.
+template<int tile>
+__device__ __forceinline__ void index_score_rows(const IndexScoreRows& a) {
+    constexpr int heads = 32, dim = 128, threads = tile * 4;
     __shared__ __align__(16) __nv_bfloat16 qs[heads * dim], ks[tile * dim];
     __shared__ int64_t keys[tile];
     const int tid = threadIdx.x;
@@ -1554,6 +1687,7 @@ tf_dsv41_index_score_rows(dsv41_fp8::IndexScoreRows a) {
         pdl_launch();
         return;
     }
+    const size_t first_key = (a.base ? a.base[row] : 0) + first;
 
     for (int i = tid; i < heads * dim / 8; i += threads) {
         const int h = i / (dim / 8), d = (i % (dim / 8)) * 8;
@@ -1564,9 +1698,10 @@ tf_dsv41_index_score_rows(dsv41_fp8::IndexScoreRows a) {
         for (int i = tid; i < tile * dim / 8; i += threads) {
             const int k = i / (dim / 8), d = (i % (dim / 8)) * 4;
             const int col = first + k;
-            const uint32_t code = col < live ? reinterpret_cast<const uint32_t*>(a.k)[(size_t(col) * dim / 2 + d) / 4] : 0;
-            const uint32_t sl = col < live ? a.scales[size_t(col) * (dim / 32) + d / 32] : 127;
-            const uint32_t sh = col < live ? a.scales[size_t(col) * (dim / 32) + 2 + d / 32] : 127;
+            const size_t key = first_key + k;
+            const uint32_t code = col < live ? reinterpret_cast<const uint32_t*>(a.k)[(key * dim / 2 + d) / 4] : 0;
+            const uint32_t sl = col < live ? a.scales[key * (dim / 32) + d / 32] : 127;
+            const uint32_t sh = col < live ? a.scales[key * (dim / 32) + 2 + d / 32] : 127;
             auto* lo = reinterpret_cast<uint32_t*>(ks + k * dim + attn_smem_col(k, d));
             auto* hi = lo + dim / 4;
 #pragma unroll
@@ -1581,7 +1716,7 @@ tf_dsv41_index_score_rows(dsv41_fp8::IndexScoreRows a) {
             const int k = i / (dim / 8), d = (i % (dim / 8)) * 8;
             const int col = first + k;
             *reinterpret_cast<uint4*>(ks + k * dim + attn_smem_col(k, d)) = col < live
-                ? reinterpret_cast<const uint4*>(a.k)[size_t(col) * (dim / 8) + d / 8]
+                ? reinterpret_cast<const uint4*>(a.k)[(first_key + k) * (dim / 8) + d / 8]
                 : make_uint4(0, 0, 0, 0);
         }
     }
@@ -1626,13 +1761,13 @@ tf_dsv41_index_score_rows(dsv41_fp8::IndexScoreRows a) {
             if (a.keys) {
                 const int64_t key = index_score_key(score, col);
                 if (col < a.n) static_cast<int64_t*>(a.out)[out + col] = key;
-                if (a.tmax) keys[offset] = col < a.n ? key : INT64_MIN;
+                if (tile == 64 && a.tmax) keys[offset] = col < a.n ? key : INT64_MIN;
             } else if (col < a.n) {
                 static_cast<float*>(a.out)[out + col] = score;
             }
         }
     }
-    if (a.tmax) {
+    if (tile == 64 && a.tmax) {
         __syncthreads();
         if (warp == 0) {
             int64_t best = max(keys[lane], keys[lane + 32]);
@@ -1642,6 +1777,18 @@ tf_dsv41_index_score_rows(dsv41_fp8::IndexScoreRows a) {
         }
     }
     pdl_launch();
+}
+
+}  // namespace dsv41_fp8
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_dsv41_index_score_rows(dsv41_fp8::IndexScoreRows a) {
+    dsv41_fp8::index_score_rows<64>(a);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_dsv41_index_score_decode(dsv41_fp8::IndexScoreRows a) {
+    dsv41_fp8::index_score_rows<32>(a);
 }
 
 struct Bf16RowSlice {
