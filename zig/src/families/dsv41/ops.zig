@@ -33,6 +33,10 @@ pub var qkv_fuse: bool = true;
 /// TF_DS_ABSORB_FUSE (resolved at Ops.load; default on): DSpark absorb's per-stage kv norm-ropes as
 /// kvNormRopeMulti (one PDL launch) instead of a launch a stage. TF_DS_ABSORB_FUSE=0 restores the loop.
 pub var absorb_fuse: bool = true;
+/// TF_DS_NATIVE_HC (resolved at Ops.load; default on): the hc_dots main-stream pair (_hc_post_only, then the
+/// deferred _hc_finish_s collapse) as hcPostCollapseNorm (one native PDL launch), and a standalone post as
+/// hcPostNative, at world > 1. TF_DS_NATIVE_HC=0 restores the Triton launches bit for bit.
+pub var native_hc: bool = true;
 
 /// A fuse switch's value: unset or anything but a leading "0" is on (the switches above read the same way).
 fn fuseFlag(text: ?[]const u8) bool {
@@ -46,6 +50,7 @@ fn fuseEnv() void {
     if (std.c.getenv("TF_DS_CONF_FUSE")) |v| conf_fuse = fuseFlag(std.mem.span(v));
     if (std.c.getenv("TF_DS_QKV_FUSE")) |v| qkv_fuse = fuseFlag(std.mem.span(v));
     if (std.c.getenv("TF_DS_ABSORB_FUSE")) |v| absorb_fuse = fuseFlag(std.mem.span(v));
+    if (std.c.getenv("TF_DS_NATIVE_HC")) |v| native_hc = fuseFlag(std.mem.span(v));
 }
 
 /// tf_ds_l2_prefetch_kernel's argument: up to 16 device ranges (their first byte and length).
@@ -88,6 +93,8 @@ pub const Ops = struct {
     dspark_conf: cuda.Function,
     q_kv_norm_rope: cuda.Function,
     kv_norm_rope_multi: cuda.Function,
+    hc_post_native: cuda.Function,
+    hc_post_collapse_norm: cuda.Function,
 
     /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
     pub fn load(d: *const cuda.Driver, pointwise: []const u8, movement: []const u8, family: []const u8) !Ops {
@@ -135,6 +142,8 @@ pub const Ops = struct {
             .dspark_conf = try fm.function("tf_dsv41_dspark_conf"),
             .q_kv_norm_rope = try fm.function("tf_dsv41_q_kv_norm_rope"),
             .kv_norm_rope_multi = try fm.function("tf_dsv41_kv_norm_rope_multi"),
+            .hc_post_native = try fm.function("tf_dsv41_hc_post"),
+            .hc_post_collapse_norm = try fm.function("tf_dsv41_hc_post_collapse_norm"),
         };
     }
 
@@ -478,6 +487,45 @@ pub const Ops = struct {
         try cuda.launch.launch(o.hc_post_collapse_norm_w1, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
     }
 
+    /// The native HC kernels' shapes (dsv41_ops.cu tf_dsv41_hc_post[_collapse_norm]): whole 4-wide packs a row
+    /// (the collapse also stages its row in shared memory), 1 or 2 ranks of gathered partials. Anything else
+    /// keeps the Triton launches.
+    pub fn hcNativeOk(world: usize, d: usize) bool {
+        return (world == 1 or world == 2) and d % 4 == 0 and d > 0 and d <= 8192;
+    }
+
+    /// mHC post for `world` ranks (TF_DS_NATIVE_HC): g [world, rows, d] fp32, h [rows, 4, d] bf16 -> out
+    /// [rows, 4, d] bf16 (may alias h), hcPostW1's per-element math with the branch summed over ranks in rank
+    /// order. One PDL launch; hcNativeOk gates the shapes and the vector loads' alignment, else UnsupportedShape.
+    pub fn hcPostNative(o: *const Ops, s: cuda.Stream, g: u64, world: usize, h: u64, post: u64, comb: u64, out: u64, rows: usize, d: usize) !void {
+        if (rows == 0 or d == 0) return;
+        if (!hcNativeOk(world, d) or (g | h | out) % 16 != 0) return error.UnsupportedShape;
+        var a: cuda.Args = .{};
+        a.add(g);
+        a.add(@as(c_longlong, @intCast(rows * d)));
+        a.add(@as(c_int, @intCast(world)));
+        for ([_]u64{ h, post, comb, out }) |v| a.add(v);
+        a.add(@as(c_int, @intCast(d)));
+        try cuda.launch.launch(o.hc_post_native, .{ .grid = .{ .x = blocks(d / 4, 128), .y = @intCast(rows) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+    }
+
+    /// hcPostNative plus the next mix's collapse + RMSNorm in one PDL launch (TF_DS_NATIVE_HC): h_out
+    /// [rows, 4, d] bf16 (the post's bytes, may alias h) and out [rows, d] bf16 =
+    /// RMSNorm(sum_s pre_in[s] * h_out[s], norm_w, eps) -- the hc_dots pair _hc_post_only + the deferred
+    /// _hc_finish_s as one pass over h (the finish's second read of h_out never reaches DRAM).
+    pub fn hcPostCollapseNorm(o: *const Ops, s: cuda.Stream, g: u64, world: usize, h: u64, post: u64, comb: u64, pre_in: u64, norm_w: u64, h_out: u64, out: u64, eps: f32, rows: usize, d: usize) !void {
+        if (rows == 0 or d == 0) return;
+        if (!hcNativeOk(world, d) or (g | h | h_out | out) % 16 != 0 or norm_w % 8 != 0) return error.UnsupportedShape;
+        var a: cuda.Args = .{};
+        a.add(g);
+        a.add(@as(c_longlong, @intCast(rows * d)));
+        a.add(@as(c_int, @intCast(world)));
+        for ([_]u64{ h, post, comb, pre_in, norm_w, h_out, out }) |v| a.add(v);
+        a.add(eps);
+        a.add(@as(c_int, @intCast(d)));
+        try cuda.launch.launch(o.hc_post_collapse_norm, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 }, .pdl = true }, s, &a);
+    }
+
     /// Vectorized 8-element f32 -> bf16 cast with Blackwell PDL overlap (count must be divisible by 8).
     pub fn f32ToBf16Vec8(o: *const Ops, s: cuda.Stream, in: u64, out: u64, count: usize) !void {
         if (count == 0) return;
@@ -637,6 +685,15 @@ test "fuse switches, fused norm shapes and the multi-stage argument layout" {
     try std.testing.expect(!Ops.kvFusedOk(512, 80)); // (512 - 80) % 32 != 0: RoPE pairs would straddle warps
     try std.testing.expect(!Ops.kvFusedOk(511, 64));
     try std.testing.expect(!Ops.qKvFusedOk(0, 512, 64));
+    // the native HC kernels take the served hidden width at TP=1/2; off-shapes keep the Triton launches
+    try std.testing.expect(Ops.hcNativeOk(1, 5120));
+    try std.testing.expect(Ops.hcNativeOk(2, 5120));
+    try std.testing.expect(Ops.hcNativeOk(2, 8192));
+    try std.testing.expect(!Ops.hcNativeOk(4, 5120));
+    try std.testing.expect(!Ops.hcNativeOk(0, 5120));
+    try std.testing.expect(!Ops.hcNativeOk(2, 5122)); // not a whole number of 4-wide packs
+    try std.testing.expect(!Ops.hcNativeOk(2, 8196)); // past the collapse kernel's shared row
+    try std.testing.expect(!Ops.hcNativeOk(2, 0));
     // dsv41_ops.cu TfDsv41KvMulti, pinned there by static_assert
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(Ops.KvStage));
     try std.testing.expectEqual(@as(usize, 160), @sizeOf(Ops.KvNormRopeMulti));

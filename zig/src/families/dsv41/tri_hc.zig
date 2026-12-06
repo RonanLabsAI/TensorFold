@@ -2,6 +2,7 @@
 //! and of prompt chunks (hc_mix_pf, hc_pre_pf), each launched as its Python wrapper launches it.
 const std = @import("std");
 const cuda = @import("cuda");
+const ops_mod = @import("ops.zig");
 const tri = @import("tri.zig");
 const aot = cuda.aot;
 const Tri = tri.Tri;
@@ -114,6 +115,26 @@ fn sinkhorn(t: Tri, part: u64, base: u64, scale: u64, pre_out: u64, post: u64, c
         p("PART", "*fp32", part), p("BASE", "*fp32", base), p("SCALE", "*fp32", scale), p("PRE_OUT", "*fp32", pre_out),
         p("POST", "*fp32", post), p("COMB", "*fp32", comb), aot.float("eps", eps),      aot.float("hc_eps", hc_eps),
     }, &.{ ci("D", d), ci("NB", hc_blocks), ci("ITERS", iters) });
+}
+
+/// Whether hcPre2's hc_dots branch may take its main-stream pair natively (TF_DS_NATIVE_HC): the switch on,
+/// hc_dots' own condition, and ops.hcPostCollapseNorm's shapes and vector-load alignment. Anything else runs
+/// _hc_post_only + the deferred _hc_finish_s exactly as before.
+pub fn nativeHcOk(world: usize, d: usize, gathered: u64, h: u64, h_out: u64, out: u64, norm_w: u64) bool {
+    return ops_mod.native_hc and hcDotsOn(d) and ops_mod.Ops.hcNativeOk(world, d) and (gathered | h | h_out | out) % 16 == 0 and norm_w % 8 == 0;
+}
+
+/// hc_pre2's hc_dots branch with the main-stream pair fused natively (TF_DS_NATIVE_HC, nativeHcOk): one
+/// hcPostCollapseNorm launch here (_hc_post_only + the deferred _hc_finish_s collapse in one pass over h),
+/// then the same _hc_mix_part + _hc_sinkhorn on the side stream, so `part`, the Sinkhorn and every output
+/// buffer keep the Triton branch's producers. Returns h_out, as the branch does.
+pub fn hcPre2NativePost(t: Tri, o: *const ops_mod.Ops, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, posted: Posted, sink: Sink, rows: usize, d: usize) !u64 {
+    std.debug.assert(posted.h_out != h);
+    try o.hcPostCollapseNorm(t.stream, posted.gathered, posted.world, h, post, comb, pre_in, norm_w, posted.h_out, out, eps, rows, d);
+    const st = try sinkTri(t, sink);
+    try mixPart(st, posted.h_out, null, post, comb, fn_w, part, rows, d);
+    try sinkhorn(st, part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
+    return posted.h_out;
 }
 
 /// hc_pre2: hc_pre's outputs for a decode window (the same bits), the last post fused in if `posted`; returns the src.
@@ -308,6 +329,20 @@ fn expectLog(log: *tri.Log, names: []const []const u8, wires: []const Wire) !voi
         } else return error.TestUnexpectedResult;
         try std.testing.expectEqual(w[2], got);
     }
+}
+
+test "TF_DS_NATIVE_HC takes hc_dots' main-stream pair only on its own shapes and alignment" {
+    const a = stand(16); // 256-aligned, as the round arena's takes are
+    try std.testing.expect(nativeHcOk(2, 5120, a, a, a, a, a));
+    try std.testing.expect(nativeHcOk(1, 5120, a, a, a, a, a + 8));
+    try std.testing.expect(!nativeHcOk(4, 5120, a, a, a, a, a)); // no native kernel past TP=2
+    try std.testing.expect(!nativeHcOk(2, 2560, a, a, a, a, a)); // off the 1024 grain: no hc_dots branch
+    try std.testing.expect(!nativeHcOk(2, 5120, a + 4, a, a, a, a)); // the gathered rows' float4 loads
+    try std.testing.expect(!nativeHcOk(2, 5120, a, a, a, a + 2, a)); // the streams' 8-byte packs
+    try std.testing.expect(!nativeHcOk(2, 5120, a, a, a, a, a + 2)); // the norm weight's packs
+    ops_mod.native_hc = false;
+    defer ops_mod.native_hc = true;
+    try std.testing.expect(!nativeHcOk(2, 5120, a, a, a, a, a)); // TF_DS_NATIVE_HC=0
 }
 
 test "hc_pre2 and hc_pre_pf launch in kernels.py's order, each kernel on the streams kernels.py gives it" {

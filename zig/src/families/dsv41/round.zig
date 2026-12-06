@@ -30,6 +30,7 @@ const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
 const idx_split = @import("idx_split.zig");
 const cublas = @import("cublas.zig");
+const engram = @import("engram.zig");
 const engram_io = @import("engram_io.zig");
 
 const Engine = prompt.Engine;
@@ -1283,15 +1284,16 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         const lay = w.layers[l];
         rd.cur_ratio = lay.ratio;
         if (lay.engram_wkv) |ew| {
-            if (pending) |gp| {
+            // TF_DS_ENGRAM_FUSE (default on): the projection, gather and rank sum read only rd.e_in (ready
+            // since the round's start), so they issue ahead of the pending post's joinSide -- neither the
+            // side-stream wait nor the post then delays this rank's ek staging behind the last MoE gather,
+            // and the post (purely local) runs while the ek gather is in flight. =0: the post first.
+            const early = engram.fuseOn() and pending != null;
+            if (!early) if (pending) |gp| {
                 try rd.joinSide(e);
-                if (e.world == 1) {
-                    try e.ops.hcPostW1(e.s, gp, h, rd.post, rd.comb, h, R, d);
-                } else {
-                    try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
-                }
+                try postPending(e, rd, gp, h, h, R, d);
                 pending = null;
-            }
+            };
             const ej = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(l)) orelse return error.NotAnEngramLayer;
             try prompt.grouped(e, ch, R, &.{ew}, &.{rd.e_in[ej]}, &.{ew.k}, &.{rd.ek}, &.{ew.n}, &.{.f32});
             try Probe.check(probe, .engram_proj, l, rd.ek);
@@ -1306,6 +1308,11 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
                 try Probe.check(probe, .engram_gather, l, rd.ekg);
                 if (e.world != 2) return notPorted(@src());
                 try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
+            }
+            if (early) {
+                try rd.joinSide(e);
+                try postPending(e, rd, pending.?, h, h, R, d);
+                pending = null;
             }
             try tri_basic.engramGate(t, h, rd.ekv, lay.engram_qk, spare, c.eps, R, d);
             std.mem.swap(u64, &h, &spare);
@@ -1342,13 +1349,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     }
     try rd.joinSide(e); // (a stretch ends joined: the post reads the side work's post and comb)
     try rd.joinPrefetch(e);
-    if (pending) |gp| {
-        if (e.world == 1) {
-            try e.ops.hcPostW1(e.s, gp, h, rd.post, rd.comb, h, R, d);
-        } else {
-            try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
-        }
-    }
+    if (pending) |gp| try postPending(e, rd, gp, h, h, R, d);
     try rd.mark(e, .post);
     cy.* = .{ .h = h, .spare = spare, .pre = pre, .pre_f = pre_f, .ntap = ntap, .sh = sh, .kk = rd.kk, .has_cand = rd.has_cand, .has_cblk = rd.has_cblk };
     if (end < w.layers.len) return;
@@ -1452,6 +1453,15 @@ pub fn nativeAttnOn() bool {
     return S.val;
 }
 
+/// A pending gathered partials' post alone (an Engram layer's, a stretch's last): hcPostW1 at world == 1, else
+/// hcPostNative under TF_DS_NATIVE_HC, else _hc_post. The caller joins the side stream first (post/comb).
+fn postPending(e: *const Engine, rd: *Round, gp: u64, h: u64, out: u64, R: usize, d: usize) !void {
+    if (e.world == 1) return e.ops.hcPostW1(e.s, gp, h, rd.post, rd.comb, out, R, d);
+    if (e.two == null and ops_mod.native_hc and ops_mod.Ops.hcNativeOk(e.world, d) and (gp | h | out) % 16 == 0)
+        return e.ops.hcPostNative(e.s, gp, e.world, h, rd.post, rd.comb, out, R, d);
+    return tri_basic.hcPost(e.t, gp, h, rd.post, rd.comb, out, e.world, R, d);
+}
+
 /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
 /// which becomes the streams), the Sinkhorn half deferred to the side stream (this one); returns the streams.
 fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
@@ -1484,7 +1494,14 @@ fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params
             spare.* = h;
             return out;
         }
-        const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, rd.sink, R, c.hidden);
+        const posted: tri_hc.Posted = .{ .gathered = gp, .world = e.world, .h_out = spare.* };
+        // TF_DS_NATIVE_HC (default on): hc_dots' main-stream pair (_hc_post_only + the deferred finish's
+        // collapse, the second reading the streams the first just wrote) as one native pass; the side
+        // _hc_mix_part + _hc_sinkhorn are hcPre2's own. =0 restores the two Triton launches.
+        const out = if (e.two == null and tri_hc.nativeHcOk(e.world, c.hidden, gp, h, spare.*, rd.x, norm))
+            try tri_hc.hcPre2NativePost(e.t, e.ops, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, posted, rd.sink, R, c.hidden)
+        else
+            try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, posted, rd.sink, R, c.hidden);
         pending.* = null;
         spare.* = h;
         return out;

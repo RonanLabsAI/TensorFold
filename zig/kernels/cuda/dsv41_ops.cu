@@ -905,13 +905,40 @@ extern "C" __global__ void __launch_bounds__(256) tf_dsv41_dspark_conf(
     const __nv_bfloat16* er = ok ? markov_embed + tok * rank_ : embs + (long long)row * rank_;
     if (ok) {
         __nv_bfloat16* eb = embs + (long long)row * rank_;
-        for (int j = threadIdx.x; j < rank_; j += blockDim.x) eb[j] = er[j];
+        // A pure copy: 16-byte words move the same bytes when the row is a whole number of them.
+        if (rank_ % 8 == 0 && (((uintptr_t)er | (uintptr_t)eb) & 15) == 0) {
+            const uint4* src = reinterpret_cast<const uint4*>(er);
+            uint4* dst = reinterpret_cast<uint4*>(eb);
+            for (int j = threadIdx.x; j < rank_ / 8; j += blockDim.x) dst[j] = src[j];
+        } else {
+            for (int j = threadIdx.x; j < rank_; j += blockDim.x) eb[j] = er[j];
+        }
     }
     const int W = D + rank_;
     float part = 0.f;
-    for (int j = threadIdx.x; j < W; j += blockDim.x) {
-        const float x = j < D ? __bfloat162float(xr[j]) : __bfloat162float(er[j - D]);
-        part = __fmaf_rn(x, confw[j], part);
+    // Paired loads (bfloat162 of xr/er, float2 of confw) when no pair straddles the D boundary (D even) or the
+    // row base (rank_ even keeps er pair-aligned): each thread accumulates its pairs in ascending order through
+    // the same __fmaf_rn chain and the warp tree below is untouched, so the sum stays a fixed deterministic
+    // order (the pairs regroup the old scalar stride's per-thread chain -- already not cuBLAS's order, see the
+    // header comment; TF_DS_CONF_FUSE=0 still restores the unfused chain). Odd shapes keep the scalar stride.
+    if ((D & 1) == 0 && (rank_ & 1) == 0 && (((uintptr_t)xr | (uintptr_t)er) & 3) == 0 && ((uintptr_t)confw & 7) == 0) {
+        const __nv_bfloat162* xr2 = reinterpret_cast<const __nv_bfloat162*>(xr);
+        const __nv_bfloat162* er2 = reinterpret_cast<const __nv_bfloat162*>(er);
+        const float2* cw2 = reinterpret_cast<const float2*>(confw);
+        const int W2 = W / 2, D2 = D / 2;
+        for (int q = threadIdx.x; q < W2; q += blockDim.x) {
+            const __nv_bfloat162 xp = q < D2 ? xr2[q] : er2[q - D2];
+            const float2 wp = cw2[q];
+            const float2 xf = __bfloat1622float2(xp);
+            part = __fmaf_rn(xf.x, wp.x, part);
+            part = __fmaf_rn(xf.y, wp.y, part);
+        }
+        if ((W & 1) && threadIdx.x == 0) part = __fmaf_rn(__bfloat162float(er[rank_ - 1]), confw[W - 1], part);
+    } else {
+        for (int j = threadIdx.x; j < W; j += blockDim.x) {
+            const float x = j < D ? __bfloat162float(xr[j]) : __bfloat162float(er[j - D]);
+            part = __fmaf_rn(x, confw[j], part);
+        }
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) part = __fadd_rn(part, __shfl_down_sync(0xffffffffu, part, off));
@@ -1032,9 +1059,31 @@ extern "C" __global__ void __launch_bounds__(512) tf_dsv41_q_kv_norm_rope(
         __syncthreads();
         const float rstd = wsum[0];
         __nv_bfloat16* orow = OUTQ + (long long)row * os;
-        for (int j = tid; j < DQ; j += blockDim.x) {
-            const float x = __bfloat162float(xr[j]);
-            orow[j] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(x, rstd), __bfloat162float(WQ[j])));
+        // The scale-and-store pass is elementwise, so 4-wide packs (DQ = 1536 on the served q_lora, DQ % 4 == 0)
+        // widen its loads and stores without touching a single rounding: the sum-of-squares pass above keeps its
+        // scalar stride on purpose, so this kernel's reduction order -- and every qr byte -- is unchanged.
+        if (DQ % 4 == 0 && xs % 4 == 0 && os % 4 == 0 && ((uintptr_t)WQ & 7) == 0) {
+            const uint2* xq4 = reinterpret_cast<const uint2*>(xr);
+            const uint2* wq4 = reinterpret_cast<const uint2*>(WQ);
+            uint2* oq4 = reinterpret_cast<uint2*>(orow);
+            const int DQ4 = DQ / 4;
+            for (int q = tid; q < DQ4; q += blockDim.x) {
+                const uint2 xu = xq4[q];
+                const uint2 wu = wq4[q];
+                const __nv_bfloat16* xh = reinterpret_cast<const __nv_bfloat16*>(&xu);
+                const __nv_bfloat16* wh = reinterpret_cast<const __nv_bfloat16*>(&wu);
+                uint2 ou;
+                __nv_bfloat16* oh = reinterpret_cast<__nv_bfloat16*>(&ou);
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    oh[j] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(__bfloat162float(xh[j]), rstd), __bfloat162float(wh[j])));
+                oq4[q] = ou;
+            }
+        } else {
+            for (int j = tid; j < DQ; j += blockDim.x) {
+                const float x = __bfloat162float(xr[j]);
+                orow[j] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(x, rstd), __bfloat162float(WQ[j])));
+            }
         }
     }
     tf_dsv41_pdl_launch();
@@ -1069,5 +1118,162 @@ extern "C" __global__ void __launch_bounds__(512) tf_dsv41_kv_norm_rope_multi(Tf
     const TfDsv41KvStage st = a.stages[blockIdx.y];
     tf_dsv41_kv_norm_rope_body(st.y, st.w, a.cos, a.sin, a.pos, (int)blockIdx.y == a.out_stage ? a.out : nullptr,
                                st.ring, a.slot_of, a.eps, a.D, a.RD, a.quant, blockIdx.x);
+    tf_dsv41_pdl_launch();
+}
+
+// ---- V16 native Hyper-Connections (ops.zig: TF_DS_NATIVE_HC, default on, =0 restores the Triton launches below).
+// The per-element post math is tf_dsv41_hc_post_w1's op for op (this file builds --fmad=false, so the plain
+// products and sums keep their own roundings), generalized to WORLD ranks of gathered partials: the branch is
+// bf16 of the ranks' fp32 partials summed in rank order (comm.sum then .to(bf16), as tf_ds_add2_bf16_kernel
+// sums two ranks), widened back to fp32. Every element is computed from its own row alone, so the kernels are
+// strictly row-invariant (D0 == D1 == repeat parity never depends on rows). Launched .pdl = true, as the Triton
+// _hc_post_only / _hc_post / _hc_finish_s main-stream launches they replace are: pdl_wait before the first load,
+// pdl_launch after the last store. Pointers and scalars by value only: CUDA-graph safe.
+
+// One row's post coefficients, shared by both kernels: xout[r, s, c] from the branch b and the four streams xv.
+__device__ __forceinline__ float tf_dsv41_hc_post_elem(const float* cr, int s, float p, float b, const float xv[4]) {
+    const float m = ((cr[s] * xv[0] + cr[4 + s] * xv[1]) + cr[8 + s] * xv[2]) + cr[12 + s] * xv[3];
+    return p * b + m;
+}
+
+// mHC post for WORLD ranks (Triton _hc_post / _hc_post_only): G [world, rows, D] fp32 (RS = rows * D apart),
+// X/XOUT [rows, 4, D] bf16 (may alias: each 4-wide pack of all four streams is loaded before any store of it),
+// POST [rows, 4] fp32, COMB [rows, 4, 4] fp32. D divisible by 4 (ops.zig gates); grid (ceil(D/4/128), rows).
+extern "C" __global__ void __launch_bounds__(128) tf_dsv41_hc_post(const float* __restrict__ G, long long RS,
+                                                                   int world, const __nv_bfloat16* X,
+                                                                   const float* __restrict__ POST,
+                                                                   const float* __restrict__ COMB,
+                                                                   __nv_bfloat16* XOUT, int D) {
+    tf_dsv41_pdl_wait();
+    const int r = blockIdx.y;
+    const int c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (c < D) {
+        float4 acc = *reinterpret_cast<const float4*>(G + (size_t)r * D + c);
+        for (int w = 1; w < world; ++w) {
+            const float4 gv = *reinterpret_cast<const float4*>(G + (size_t)w * RS + (size_t)r * D + c);
+            acc.x = __fadd_rn(acc.x, gv.x);
+            acc.y = __fadd_rn(acc.y, gv.y);
+            acc.z = __fadd_rn(acc.z, gv.z);
+            acc.w = __fadd_rn(acc.w, gv.w);
+        }
+        const float b[4] = {
+            __bfloat162float(__float2bfloat16_rn(acc.x)),
+            __bfloat162float(__float2bfloat16_rn(acc.y)),
+            __bfloat162float(__float2bfloat16_rn(acc.z)),
+            __bfloat162float(__float2bfloat16_rn(acc.w)),
+        };
+        const __nv_bfloat16* xr = X + (size_t)r * 4 * D;
+        float xv[4][4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const uint2 u = *reinterpret_cast<const uint2*>(xr + (size_t)t * D + c);
+            const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(&u);
+            xv[t][0] = __bfloat162float(h[0]);
+            xv[t][1] = __bfloat162float(h[1]);
+            xv[t][2] = __bfloat162float(h[2]);
+            xv[t][3] = __bfloat162float(h[3]);
+        }
+        __nv_bfloat16* orow = XOUT + (size_t)r * 4 * D;
+        const float* pr = POST + (size_t)r * 4;
+        const float* cr = COMB + (size_t)r * 16;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            uint2 ou;
+            __nv_bfloat16* oh = reinterpret_cast<__nv_bfloat16*>(&ou);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float xj[4] = {xv[0][j], xv[1][j], xv[2][j], xv[3][j]};
+                oh[j] = __float2bfloat16_rn(tf_dsv41_hc_post_elem(cr, s, pr[s], b[j], xj));
+            }
+            *reinterpret_cast<uint2*>(orow + (size_t)s * D + c) = ou;
+        }
+    }
+    tf_dsv41_pdl_launch();
+}
+
+// tf_dsv41_hc_post plus the deferred finish's collapse + RMSNorm in one pass (Triton _hc_post_only then
+// _hc_finish_s with SINK deferred, the hc_dots main-stream pair): XOUT [rows, 4, D] bf16 is the post's output
+// (may alias X), OUT [rows, D] bf16 = RMSNorm(sum_s PRE_IN[s] * XOUT_s, NW, eps) of the bf16-rounded post, as
+// tf_dsv41_hc_post_collapse_norm_w1 computes it (the collapse in fp32 over the four streams in order, the sum
+// of squares a fixed 256-thread stride + tree, rsqrtf(mean + eps)). The 4-wide packs only widen the loads:
+// each element's math and the reduction order are the scalar kernel's. A row a block; D <= 8192, D % 4 == 0.
+extern "C" __global__ void __launch_bounds__(256) tf_dsv41_hc_post_collapse_norm(
+    const float* __restrict__ G, long long RS, int world, const __nv_bfloat16* X,
+    const float* __restrict__ POST, const float* __restrict__ COMB, const float* __restrict__ PRE_IN,
+    const __nv_bfloat16* NW, __nv_bfloat16* XOUT, __nv_bfloat16* OUT, float eps, int D) {
+    tf_dsv41_pdl_wait();
+    __shared__ float col[8192];
+    __shared__ float red[256];
+    const int r = blockIdx.x;
+    const float* pr = POST + (size_t)r * 4;
+    const float* cr = COMB + (size_t)r * 16;
+    const float* pi = PRE_IN + (size_t)r * 4;
+    const __nv_bfloat16* xr = X + (size_t)r * 4 * D;
+    __nv_bfloat16* orow = XOUT + (size_t)r * 4 * D;
+    const int D4 = D / 4;
+    for (int q = threadIdx.x; q < D4; q += blockDim.x) {
+        const int c = q * 4;
+        float4 acc = *reinterpret_cast<const float4*>(G + (size_t)r * D + c);
+        for (int w = 1; w < world; ++w) {
+            const float4 gv = *reinterpret_cast<const float4*>(G + (size_t)w * RS + (size_t)r * D + c);
+            acc.x = __fadd_rn(acc.x, gv.x);
+            acc.y = __fadd_rn(acc.y, gv.y);
+            acc.z = __fadd_rn(acc.z, gv.z);
+            acc.w = __fadd_rn(acc.w, gv.w);
+        }
+        const float b[4] = {
+            __bfloat162float(__float2bfloat16_rn(acc.x)),
+            __bfloat162float(__float2bfloat16_rn(acc.y)),
+            __bfloat162float(__float2bfloat16_rn(acc.z)),
+            __bfloat162float(__float2bfloat16_rn(acc.w)),
+        };
+        float xv[4][4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const uint2 u = *reinterpret_cast<const uint2*>(xr + (size_t)t * D + c);
+            const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(&u);
+            xv[t][0] = __bfloat162float(h[0]);
+            xv[t][1] = __bfloat162float(h[1]);
+            xv[t][2] = __bfloat162float(h[2]);
+            xv[t][3] = __bfloat162float(h[3]);
+        }
+        float acc4[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            uint2 ou;
+            __nv_bfloat16* oh = reinterpret_cast<__nv_bfloat16*>(&ou);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float xj[4] = {xv[0][j], xv[1][j], xv[2][j], xv[3][j]};
+                const __nv_bfloat16 hnew = __float2bfloat16_rn(tf_dsv41_hc_post_elem(cr, s, pr[s], b[j], xj));
+                oh[j] = hnew;
+                acc4[j] += pi[s] * __bfloat162float(hnew);
+            }
+            *reinterpret_cast<uint2*>(orow + (size_t)s * D + c) = ou;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) col[c + j] = acc4[j];
+    }
+    __syncthreads();
+    float ss = 0.f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) ss += col[d] * col[d];
+    red[threadIdx.x] = ss;
+    __syncthreads();
+    for (int off = (int)blockDim.x / 2; off > 0; off >>= 1) {
+        if ((int)threadIdx.x < off) red[threadIdx.x] += red[threadIdx.x + off];
+        __syncthreads();
+    }
+    const float rr = rsqrtf(red[0] / (float)D + eps);
+    __nv_bfloat16* orr = OUT + (size_t)r * D;
+    for (int q = threadIdx.x; q < D4; q += blockDim.x) {
+        const int c = q * 4;
+        const uint2 nw = *reinterpret_cast<const uint2*>(NW + c);
+        const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nw);
+        uint2 ou;
+        __nv_bfloat16* oh = reinterpret_cast<__nv_bfloat16*>(&ou);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) oh[j] = __float2bfloat16_rn(__bfloat162float(nh[j]) * (col[c + j] * rr));
+        *reinterpret_cast<uint2*>(orr + c) = ou;
+    }
     tf_dsv41_pdl_launch();
 }

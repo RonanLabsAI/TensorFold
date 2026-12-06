@@ -683,6 +683,9 @@ pub const Drafter = struct {
         try dr.joinSide(e); // (a pass ends joined: the final post and the head read the side work's post/comb/pre)
         if (e.world == 1) {
             try e.ops.hcPostW1(e.s, dr.gm, h, dr.post, dr.comb, h, R, d);
+        } else if (e.two == null and ops_mod.native_hc and ops_mod.Ops.hcNativeOk(e.world, d) and (dr.gm | h) % 16 == 0) {
+            // TF_DS_NATIVE_HC (default on): _hc_post as one native PDL launch, as round.zig postPending.
+            try e.ops.hcPostNative(e.s, dr.gm, e.world, h, dr.post, dr.comb, h, R, d);
         } else {
             try tri_basic.hcPost(t, dr.gm, h, dr.post, dr.comb, h, e.world, R, d);
         }
@@ -769,7 +772,12 @@ pub const Drafter = struct {
                 spare.* = h;
                 return out;
             }
-            const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, dr.sink, R, c.hidden);
+            const posted: tri_hc.Posted = .{ .gathered = gp, .world = e.world, .h_out = spare.* };
+            // TF_DS_NATIVE_HC (default on), as round.zig mix: hc_dots' main-stream pair as one native pass.
+            const out = if (e.two == null and dr.sink != null and tri_hc.nativeHcOk(e.world, c.hidden, gp, h, spare.*, dr.x, norm))
+                try tri_hc.hcPre2NativePost(e.t, e.ops, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, posted, dr.sink.?, R, c.hidden)
+            else
+                try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, posted, dr.sink, R, c.hidden);
             pending.* = null;
             spare.* = h;
             return out;
