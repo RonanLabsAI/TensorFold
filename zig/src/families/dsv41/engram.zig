@@ -124,15 +124,41 @@ pub const Hasher = struct {
     }
 };
 
-/// One row's FP8 E4M3 values times their E8M0 scale (one a 32) rounded to bf16, as Engram._decode does on the GPU:
-/// the value exactly in fp32, times 2^(scale - 127), then round to nearest even.
-pub fn decodeRow(w: []const u8, s: []const u8, out: []u16) void {
-    // the same products: each byte's value from a table of e4m3, each 32's scale once
+/// Reference scalar decode (kept for the exhaustive bit-exactness test of the fast path).
+fn decodeRowScalar(w: []const u8, s: []const u8, out: []u16) void {
     var i: usize = 0;
     while (i < w.len) : (i += 32) {
         const p = pow2(@as(i32, s[i / 32]) - 127);
         const end = @min(w.len, i + 32);
         for (w[i..end], out[i..end]) |b, *o| o.* = bf16(e4m3_table[b] * p);
+    }
+}
+
+/// bf16(e4m3(b) * 2^(s - 127)) for every (s, b): computed at comptime by the scalar reference
+/// formula, so the fast path is bit-exact by construction (and exhaustively tested below).
+const decode_lut: [256][256]u16 = blk: {
+    @setEvalBranchQuota(4_000_000);
+    var t: [256][256]u16 = undefined;
+    for (&t, 0..) |*row, sv| {
+        const p = pow2(@as(i32, @intCast(sv)) - 127);
+        for (row, 0..) |*x, b| x.* = bf16(e4m3_table[b] * p);
+    }
+    break :blk t;
+};
+
+/// One row's FP8 E4M3 values times their E8M0 scale (one a 32) rounded to bf16, as Engram._decode does on the GPU:
+/// the value exactly in fp32, times 2^(scale - 127), then round to nearest even. Fast path: one LUT load a value
+/// (the 512-byte slice for the block's scale stays in L1 across the block), 8-way unrolled.
+pub fn decodeRow(w: []const u8, s: []const u8, out: []u16) void {
+    var i: usize = 0;
+    while (i < w.len) : (i += 32) {
+        const lut = &decode_lut[s[i / 32]];
+        const end = @min(w.len, i + 32);
+        var j = i;
+        while (j + 8 <= end) : (j += 8) {
+            inline for (0..8) |k| out[j + k] = lut[w[j + k]];
+        }
+        while (j < end) : (j += 1) out[j] = lut[w[j]];
     }
 }
 
@@ -219,6 +245,32 @@ test "the table decode is the per-value decode for every byte and scale" {
     for (0..40) |r| decodeRow(big_w[r * 512 ..][0..512], big_s[r * 16 ..][0..16], a[r * 512 ..][0..512]);
     decodeRows(&big_w, &big_s, &b2, 40, 512, 16, 4);
     try std.testing.expectEqualSlices(u16, &a, &b2);
+}
+
+test "fast decodeRow is bit-identical to the scalar reference for every (byte, scale) pair" {
+    // all 256 bytes under each of the 256 scales: 65,536 pairs, 0 bit diffs allowed
+    var w: [256]u8 = undefined;
+    for (&w, 0..) |*b, i| b.* = @intCast(i);
+    var fast: [256]u16 = undefined;
+    var ref: [256]u16 = undefined;
+    for (0..256) |sv| {
+        const s: [8]u8 = @splat(@intCast(sv));
+        decodeRow(&w, &s, &fast);
+        decodeRowScalar(&w, &s, &ref);
+        try std.testing.expectEqualSlices(u16, &ref, &fast);
+    }
+    // odd lengths and mixed per-block scales (block boundaries, unroll tail)
+    for ([_]usize{ 0, 1, 7, 31, 32, 33, 37, 63, 100, 129 }) |n| {
+        var ww: [129]u8 = undefined;
+        var ss: [5]u8 = undefined;
+        for (&ww, 0..) |*b, i| b.* = @intCast((i * 73 + 5) & 0xff);
+        for (&ss, 0..) |*b, i| b.* = @intCast((i * 41) & 0xff);
+        var f: [129]u16 = undefined;
+        var r: [129]u16 = undefined;
+        decodeRow(ww[0..n], ss[0 .. (n + 31) / 32], f[0..n]);
+        decodeRowScalar(ww[0..n], ss[0 .. (n + 31) / 32], r[0..n]);
+        try std.testing.expectEqualSlices(u16, r[0..n], f[0..n]);
+    }
 }
 
 test "primes are drawn upward from the vocabulary size and never repeat" {

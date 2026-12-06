@@ -138,6 +138,10 @@ pub const Tables = struct {
                     opened = fd;
                     if (want_mmap and fsize > 0) {
                         if (std.posix.mmap(null, fsize, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0)) |mem| {
+                            // Random 128-byte n-gram lookups must not trigger 128 KiB kernel readahead.
+                            if (comptime @import("builtin").os.tag == .linux) {
+                                _ = std.os.linux.madvise(@constCast(mem.ptr), mem.len, std.os.linux.MADV.RANDOM);
+                            }
                             try t.mmaps.append(gpa, mem);
                             mapped = mem.ptr;
                         } else |_| {}
@@ -252,14 +256,18 @@ pub const Pool = struct {
     active: usize = 0,
 
     const Job = struct {
-        kind: enum { read, decode_mmap, decode_buf } = .read,
+        kind: enum { read, decode_mmap, decode_buf, decode_mmap_pair } = .read,
         t: Table = undefined,
+        t1: Table = undefined,
         ids: []const i64 = &.{},
+        ids1: []const i64 = &.{},
+        n0: usize = 0,
         out_w: []u8 = &.{},
         out_s: []u8 = &.{},
         in_w: []const u8 = &.{},
         in_s: []const u8 = &.{},
         dst_bf16: []u16 = &.{},
+        dst1: []u16 = &.{},
         count: usize = 0,
         row_w: usize = 0,
         row_s: usize = 0,
@@ -379,6 +387,35 @@ pub const Pool = struct {
                     }
                 }
             },
+            .decode_mmap_pair => {
+                while (true) {
+                    const lo = j.next.fetchAdd(j.chunk, .monotonic);
+                    if (lo >= j.count) return;
+                    const hi = @min(j.count, lo + j.chunk);
+                    for (lo..hi) |idx| {
+                        const first = idx < j.n0;
+                        const tab = if (first) j.t else j.t1;
+                        const i = if (first) idx else idx - j.n0;
+                        const raw = if (first) j.ids[i] else j.ids1[i];
+                        if (raw < 0) {
+                            j.failed.store(true, .monotonic);
+                            continue;
+                        }
+                        const id: u64 = @intCast(raw);
+                        if (id >= tab.rows) {
+                            j.failed.store(true, .monotonic);
+                            continue;
+                        }
+                        const dst = if (first) j.dst_bf16 else j.dst1;
+                        engram.decodeRow(tab.map_w.?[id * tab.row_w ..][0..tab.row_w], tab.map_s.?[id * tab.row_s ..][0..tab.row_s], dst[i * tab.row_w ..][0..tab.row_w]);
+                    }
+                    if (j.finished.fetchAdd(hi - lo, .acq_rel) + (hi - lo) == j.count) {
+                        p.mutex.lockUncancelable(p.io);
+                        p.done_cond.broadcast(p.io);
+                        p.mutex.unlock(p.io);
+                    }
+                }
+            },
             .decode_buf => {
                 const rw = j.row_w;
                 const rs = j.row_s;
@@ -435,6 +472,33 @@ pub const Pool = struct {
             .dst_bf16 = dst,
             .count = ids.len,
             .chunk = @max(8, ids.len / 32),
+        };
+        try p.dispatch(&job, @min(7, p.threads.len));
+    }
+
+    /// Both Engram layers in one pool wakeup: ids0+ids1 split across workers in a single dispatch
+    /// (inline when the total is small), bit-identical to two decodeMmap calls.
+    pub fn decodeMmapPair(p: *Pool, t0: Table, ids0: []const i64, dst0: []u16, t1: Table, ids1: []const i64, dst1: []u16) !void {
+        if (t0.map_w == null or t0.map_s == null or t1.map_w == null or t1.map_s == null) return error.NotMapped;
+        if (dst0.len != ids0.len * t0.row_w or dst1.len != ids1.len * t1.row_w) return error.BadSize;
+        const total = ids0.len + ids1.len;
+        if (total == 0) return;
+        if (total <= 32 or p.threads.len == 0) {
+            try p.decodeMmap(t0, ids0, dst0);
+            try p.decodeMmap(t1, ids1, dst1);
+            return;
+        }
+        var job: Job = .{
+            .kind = .decode_mmap_pair,
+            .t = t0,
+            .t1 = t1,
+            .ids = ids0,
+            .ids1 = ids1,
+            .n0 = ids0.len,
+            .dst_bf16 = dst0,
+            .dst1 = dst1,
+            .count = total,
+            .chunk = @max(8, total / 32),
         };
         try p.dispatch(&job, @min(7, p.threads.len));
     }
@@ -588,6 +652,61 @@ test "parallel pool decodeMmap and decodeBuf match serial decodeRow bit-for-bit"
     var bad_ids: [64]i64 = @splat(0);
     bad_ids[63] = @intCast(rows);
     try std.testing.expectError(error.ReadFailed, pool.decodeMmap(tab, &bad_ids, &bad_out));
+}
+
+test "decodeMmapPair matches two decodeMmap calls bit-for-bit, inline and pooled" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const rows: usize = 24;
+    const row_w: usize = 64;
+    const row_s: usize = 2;
+    const w0 = try a.alloc(u8, rows * row_w);
+    defer a.free(w0);
+    const s0 = try a.alloc(u8, rows * row_s);
+    defer a.free(s0);
+    const w1 = try a.alloc(u8, rows * row_w);
+    defer a.free(w1);
+    const s1 = try a.alloc(u8, rows * row_s);
+    defer a.free(s1);
+    for (w0, 0..) |*b, i| b.* = @intCast((i * 31 + 7) & 0xff);
+    for (w1, 0..) |*b, i| b.* = @intCast((i * 47 + 13) & 0xff);
+    for (s0, 0..) |*b, i| b.* = @intCast(100 + (i % 40));
+    for (s1, 0..) |*b, i| b.* = @intCast(120 + (i % 30));
+    const t0: Table = .{ .fd_w = -1, .base_w = 0, .row_w = row_w, .fd_s = -1, .base_s = 0, .row_s = row_s, .rows = rows, .map_w = w0.ptr, .map_s = s0.ptr };
+    const t1: Table = .{ .fd_w = -1, .base_w = 0, .row_w = row_w, .fd_s = -1, .base_s = 0, .row_s = row_s, .rows = rows, .map_w = w1.ptr, .map_s = s1.ptr };
+    const pool = try Pool.init(a, io, 4);
+    defer pool.deinit(a);
+    // 8+8 (inline, total <= 32), 100+70 (pooled), 0+50 and 50+0 (empty side)
+    for ([_][2]usize{ .{ 8, 8 }, .{ 100, 70 }, .{ 0, 50 }, .{ 50, 0 } }) |pair| {
+        const m0, const m1 = pair;
+        const ids0 = try a.alloc(i64, m0);
+        defer a.free(ids0);
+        const ids1 = try a.alloc(i64, m1);
+        defer a.free(ids1);
+        for (ids0, 0..) |*id, i| id.* = @intCast((i * 5 + 1) % rows);
+        for (ids1, 0..) |*id, i| id.* = @intCast((i * 11 + 2) % rows);
+        const ref0 = try a.alloc(u16, m0 * row_w);
+        defer a.free(ref0);
+        const ref1 = try a.alloc(u16, m1 * row_w);
+        defer a.free(ref1);
+        const got0 = try a.alloc(u16, m0 * row_w);
+        defer a.free(got0);
+        const got1 = try a.alloc(u16, m1 * row_w);
+        defer a.free(got1);
+        try pool.decodeMmap(t0, ids0, ref0);
+        try pool.decodeMmap(t1, ids1, ref1);
+        @memset(got0, 0);
+        @memset(got1, 0);
+        try pool.decodeMmapPair(t0, ids0, got0, t1, ids1, got1);
+        try std.testing.expectEqualSlices(u16, ref0, got0);
+        try std.testing.expectEqualSlices(u16, ref1, got1);
+    }
+    // a bad id in the second table fails the pair
+    var dst: [40 * row_w]u16 = undefined;
+    var ok_ids: [40]i64 = @splat(0);
+    var bad_ids: [40]i64 = @splat(0);
+    bad_ids[39] = @intCast(rows);
+    try std.testing.expectError(error.ReadFailed, pool.decodeMmapPair(t0, &ok_ids, &dst, t1, &bad_ids, &dst));
 }
 
 test "shouldMmap meminfo parsing: totals, availability, and malformed lines" {

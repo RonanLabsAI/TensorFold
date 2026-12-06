@@ -144,6 +144,15 @@ pub fn open(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8) !Inde
     return parseIndex(gpa, json, at);
 }
 
+/// Drop a rank-cache file's pages from the Linux page cache (POSIX_FADV_DONTNEED on the whole file): the
+/// 138-276 GiB read-once bulk load must not evict the Engram shards' resident pages. No-op off Linux;
+/// the return value is ignored so non-regular or already-closed fds never fail the caller.
+pub fn dropPageCache(file: Io.File) void {
+    if (comptime @import("builtin").os.tag == .linux) {
+        _ = std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
+    }
+}
+
 /// The file in `dir` for rank `rank` of `world` (rank{r}of{w}-<key>.bin, the Python loader keeps one a split);
 /// the name is `gpa`'s.
 pub fn find(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, rank: u32, world: u32) ![]u8 {
@@ -283,6 +292,24 @@ test "index rows as json.dumps writes them, read back" {
     try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\u0001\\b\\u007f\"", w.buffered());
     try std.testing.expectError(error.NonAsciiKey, jsonString(&w, "\xc3\xa9"));
     inline for (comptime std.enums.values(DType)) |d| try std.testing.expectEqual(d, DType.parse(d.name()).?);
+}
+
+test "dropPageCache is a safe no-op on a real file and on an invalid handle" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "cache.bin", .data = "read-once bytes" });
+    var file = try tmp.dir.openFile(io, "cache.bin", .{});
+    defer file.close(io);
+    var buf: [16]u8 = undefined;
+    _ = try file.readPositionalAll(io, &buf, 0);
+    dropPageCache(file); // pages dropped (or no-op off Linux); the file stays readable
+    var again: [16]u8 = undefined;
+    _ = try file.readPositionalAll(io, &again, 0);
+    try std.testing.expectEqualSlices(u8, &buf, &again);
+    var bad = file;
+    bad.handle = -1;
+    dropPageCache(bad); // ignored error, never crashes
 }
 
 test "an index whose entries overlap, leave gaps or disagree with their shapes is refused" {
