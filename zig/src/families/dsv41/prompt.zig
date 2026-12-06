@@ -723,6 +723,25 @@ test "stridedRun: an even stride holds, a gap or a step back breaks it" {
     try std.testing.expect(!stridedRun(&.{}, 256));
 }
 
+fn fuseAttentionInput(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType) !bool {
+    // The GB300 benchmark qualified 1920 output columns, with a BF16 store for every projection.
+    const k = ls[0].k;
+    if (!ain_fuse or k != 5120 or ls.len < 2 or ls.len > 4 or m < 12 or m > 96) return false;
+    const base = fp8_linear.bf16Ptr(ls[0]);
+    var width: usize = 0;
+    var slices: [4]fp8_linear.Bf16RowSlice = @splat(.{});
+    for (ls, 0..) |l, i| {
+        if (xs[i] != xs[0] or ldxs[i] != ldxs[0] or l.k != k or types[i] != .bf16 or
+            ldos[i] < l.n or fp8_linear.bf16Ptr(l) != base + width * k * 2) return false;
+        slices[i] = .{ .out = outs[i], .width = @intCast(l.n), .stride = @intCast(ldos[i]) };
+        width += l.n;
+    }
+    if (width != 1920 or ch.gxh == 0 or ch.gxh_bytes < m * width * 2) return false;
+    try e.blas.linearBf16Strided(xs[0], ldxs[0], base, ch.gxh, width, false, m, k, width);
+    try fp8_linear.splitBf16Rows(e.fp8.?, e.s, ch.gxh, m, width, slices, ls.len);
+    return true;
+}
+
 /// Exl3Group(ls) on m (1..128) rows (linear.py): one rot_many launch rotating every layer's input rows xs[i] (bf16,
 /// row stride ldxs[i]) into the group's buffer, then a glinear launch for each (bits, warps) set, outputs into outs[i]
 /// (row stride ldos[i], dtype types[i]); programmatic dependent launches, split-K partials dropped from L2 (the served
@@ -740,6 +759,7 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
                 }
             }
             if (all_bf16) {
+                if (try fuseAttentionInput(e, ch, m, ls, xs, ldxs, outs, ldos, types)) return;
                 if (ls.len > 1) {
                     const w0 = fp8_linear.bf16Ptr(ls[0]);
                     const k0 = ls[0].k;
@@ -819,7 +839,7 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
 /// Exl3Group.rotated on m rows already rotated into each call's xh (a kernel that folds the rotation in wrote them):
 /// the glinear launches alone, each call's counters and folds as given.
 pub fn groupedRotated(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl3_linear.Call) !void {
-    if (m == 0 or m > 128 or calls.len > exl3_linear.gmax) return error.NotADecodeWindow;
+    if (m == 0 or m > 128 or calls.len == 0 or calls.len > exl3_linear.gmax) return error.NotADecodeWindow;
     if (calls[0].layer.is_fp8) {
         if (m >= fp8_linear.bf16_min_m) {
             var all_bf16 = true;
@@ -841,7 +861,31 @@ pub fn groupedRotated(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl
                 return;
             }
         }
-        if (try denseMxfp8(e, ch, m, calls)) return;
+        var has_rope = false;
+        for (calls) |c| has_rope = has_rope or c.rope != null;
+        if (has_rope) {
+            if (e.dense_mxfp8 and mxfp8_q and m >= fp8_linear.bf16_min_m) {
+                var mx: [exl3_linear.gmax]exl3_linear.Call = undefined;
+                var other: [exl3_linear.gmax]exl3_linear.Call = undefined;
+                var n_mx: usize = 0;
+                var n_other: usize = 0;
+                for (calls) |c| {
+                    if (c.layer.is_fp8 and c.layer.bf16 == 0 and c.layer.suh != 0 and c.x != 0 and c.x_dtype == .bf16) {
+                        mx[n_mx] = c;
+                        n_mx += 1;
+                    } else {
+                        other[n_other] = c;
+                        n_other += 1;
+                    }
+                }
+                // All query slices and the index projection reuse the packed activation.
+                if (try fp8_linear.mxfp8Group(e.fp8.?, e.blas, e.s, m, mx[0..n_mx], ch.gxh, ch.gxh_bytes, false)) {
+                    if (n_other == 0) return;
+                    for (other[0..n_other]) |*c| c.counters = try counterOf(ch, c.layer);
+                    return fp8_linear.glinear(e.fp8.?, e.s, other[0..n_other], m, ch.gz, true);
+                }
+            }
+        } else if (try denseMxfp8(e, ch, m, calls)) return;
         for (calls) |*c| c.counters = try counterOf(ch, c.layer);
         return fp8_linear.glinear(e.fp8.?, e.s, calls, m, ch.gz, true);
     }
@@ -1065,7 +1109,14 @@ pub var cand_score: bool = false;
 /// Collective: set it on every rank or none (the all-gather's dtype must agree).
 pub var prefill_bf16: bool = false;
 
+/// TF_DS_MXFP8_Q=0 restores software FP8 for grouped query projections.
+var mxfp8_q: bool = true;
+/// TF_DS_AIN_FUSE=0 restores independent cuBLASLt projections.
+var ain_fuse: bool = true;
+
 pub fn v12Env() void {
+    ain_fuse = envOn(std.c.getenv("TF_DS_AIN_FUSE"), true);
+    mxfp8_q = envOn(std.c.getenv("TF_DS_MXFP8_Q"), true);
     woa_batch = envOn(std.c.getenv("TF_DS_WOA_BATCH"), true);
     cand_score = envOn(std.c.getenv("TF_DS_PROMPT_CAND_SCORE"), false);
     prefill_bf16 = envOn(std.c.getenv("TF_DS_PREFILL_BF16"), false);
