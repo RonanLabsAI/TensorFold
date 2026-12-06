@@ -55,16 +55,26 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di: 
             }
             try kda_block.fill(f.set(), f.stream, k, s, 0, rows, out);
         },
-        .mla => |a| {
-            var sparse_any = false;
-            for (r.segs) |g| sparse_any = sparse_any or dsa_block.sparseRows(a, g.st.pos, g.rows);
-            try dsa_block.prepare(f.set(), f.stream, a, b.dsa, b.normed, c.hidden, rows, sparse_any);
-            for (r.segs) |g| {
-                const nch = @min(latent.chunksFor(g.st.pos + g.rows), b.nch);
-                try dsa_block.attend(.{ .set = f.set(), .ops = f.m.ops() }, f.stream, a, g.st.caches[di], b.dsa, g.row0, g.rows, g.st.pos_dev, g.st.pos, nch, b.part_rows);
-            }
-            try latent.expandV(f.set(), f.stream, b.dsa.ol, a.wv, b.dsa.vn, rows, a.heads, a.dv, a.lw);
-            try dsa_block.fill(f.set(), f.stream, a, b.dsa, 0, rows, out);
-        },
+        .mla => |a| try attention(f, r, a, rows, out, false, di),
     }
+}
+
+/// Shared MLA projections with each segment using its own target or MTP cache.
+pub fn attention(f: *const fw.Forward, r: fw.Rank, a: dsa_block.Layer, rows: usize, out: u64, mtp: bool, di: usize) !void {
+    const b = r.b;
+    var sparse_any = false;
+    for (r.segs) |g| {
+        const pos = if (mtp) g.st.mtp_len else g.st.pos;
+        sparse_any = sparse_any or dsa_block.sparseRows(a, pos, g.rows);
+    }
+    try dsa_block.prepare(f.set(), f.stream, a, b.dsa, b.normed, r.w.config.hidden, rows, sparse_any);
+    for (r.segs) |g| {
+        const pos = if (mtp) g.st.mtp_len else g.st.pos;
+        const pos_dev = if (mtp) g.st.mtp_pos_dev else g.st.pos_dev;
+        const caches = if (mtp) g.st.mtp_caches else g.st.caches[di];
+        const nch = @min(latent.chunksFor(pos + g.rows), b.nch);
+        try dsa_block.attend(.{ .set = f.set(), .ops = f.m.ops() }, f.stream, a, caches, b.dsa, g.row0, g.rows, pos_dev, pos, nch, b.part_rows);
+    }
+    try latent.expandV(f.set(), f.stream, b.dsa.ol, a.wv, b.dsa.vn, rows, a.heads, a.dv, a.lw);
+    try dsa_block.fill(f.set(), f.stream, a, b.dsa, 0, rows, out);
 }

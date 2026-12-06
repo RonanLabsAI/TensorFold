@@ -16,6 +16,7 @@ pub const Kernels = struct {
     rank_sum: cuda.Function,
     hc_post: cuda.Function,
     combine: cuda.Function,
+    combine_shared: cuda.Function,
     slice_sum: cuda.Function,
     top1: cuda.Function,
     put_words: cuda.Function,
@@ -161,6 +162,13 @@ pub fn combine(set: Set, stream: cuda.Stream, y: u64, y_f32: bool, wts: u64, out
     var a: cuda.Args = .{};
     inline for (.{ y, @as(c_int, @intFromBool(y_f32)), wts, out, i64of(d), cint(slots) }) |v| a.add(v);
     try rows8Launch(set.glue.combine, stream, &a, rows, d, .{ y, out });
+}
+
+/// Decode's slot sum, reading the final slot directly from the shared expert's FP32 output.
+pub fn combineShared(set: Set, stream: cuda.Stream, y: u64, shared: u64, wts: u64, out: u64, rows: usize, d: usize, slots: usize) !void {
+    var a: cuda.Args = .{};
+    inline for (.{ y, shared, wts, out, i64of(d), cint(slots) }) |v| a.add(v);
+    try rows8Launch(set.glue.combine_shared, stream, &a, rows, d, .{ y, shared, out });
 }
 
 /// K blocks of the hyper-connection mixing dots (glue.HC_BLOCKS): fixed by the shape, like the router's slices.

@@ -92,6 +92,10 @@ const Owned = struct {
     lanes: glm_lanes.Lanes,
 };
 
+fn off(name: [:0]const u8) bool {
+    return if (ranks.environment(name)) |v| std.mem.eql(u8, v, "0") else false;
+}
+
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
     _ = kernels; // our own kernels: a captured set is not used
     const p = try place();
@@ -112,7 +116,15 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     try own.lib.check(own.lib.api.ncclCommInitRank(&own.comm, @intCast(p.world), id, @intCast(p.rank)), "ncclCommInitRank");
     errdefer _ = own.lib.api.ncclCommDestroy(own.comm);
     const cap = capacity(o.context);
-    own.e = try engine.Engine.init(gpa, io, ctx.d, ctx, dir, &own.lib, own.comm, p.rank, p.world, .{ .capacity = cap, .mtp = o.drafts, .settings = set });
+    const gb300_opt = p.world == 1 and !off("TF_GLM_GB300_OPT") and try ctx.capability() == 103;
+    own.e = try engine.Engine.init(gpa, io, ctx.d, ctx, dir, &own.lib, own.comm, p.rank, p.world, .{
+        .capacity = cap,
+        .mtp = o.drafts,
+        .settings = set,
+        .gb300_opt = gb300_opt,
+        .overlap_moe = gb300_opt and !off("TF_GLM_GB300_OVERLAP"),
+        .batch_mtp = gb300_opt and !off("TF_GLM_GB300_MTP_BATCH"),
+    });
     errdefer own.e.deinit();
     own.link = try follow.Link.init(gpa, ctx.d, &own.lib, own.comm, own.e.stream, cap);
     errdefer own.link.deinit();
@@ -134,11 +146,6 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         std.process.exit(0);
     }
     // Rank 0 alone reads these: TF_GLM_PROMPT_STEPS=0 passes prompts whole, TF_GLM_SHARED=0 runs windows alone.
-    const off = struct {
-        fn get(name: [*:0]const u8) bool {
-            return if (std.c.getenv(name)) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
-        }
-    }.get;
     own.lanes = .{ .x = .{ .e = own.e, .link = &own.link }, .whole = off("TF_GLM_PROMPT_STEPS"), .alone = off("TF_GLM_SHARED") };
     return .{
         .backend = own.lanes.backend(),
