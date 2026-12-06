@@ -178,6 +178,10 @@ pub const Round = struct {
     hl: u64, // fp32 [R, columns]
     hg: u64, // fp32 [world, R, columns]
     logits: u64, // fp32 [R, world * columns]: the rows' logits, the ranks' columns in rank order
+    amax_loc: u64, // uint4 [R]: per-rank greedy head partial argmax {val_bits, idx, row0_nan, 0}
+    amax_g: u64, // uint4 [world, R]: gathered per-rank greedy partial argmax (16 B/row vs 258 KB/row!)
+    amax_out: u64, // u32 [R]: reduced global greedy tokens
+    greedy_head: bool = false, // when true on TP=2 (no probe), skip 33 MiB logit gather and reduce local argmax
     taps: u64, // bf16 [R, taps * D]
     // wo_a's suh concatenated a layer (wo_a_rot: torch.cat of the slices' suh, cached on the layer)
     wo_suh: []u64,
@@ -316,6 +320,10 @@ pub const Round = struct {
         rd.hl = try a.take(R * w.head.n * 4);
         rd.hg = try a.take(e.world * R * hh * 4);
         rd.logits = try a.take(R * e.world * hh * 4);
+        rd.amax_loc = try a.take(R * 16);
+        rd.amax_g = try a.take(e.world * R * 16);
+        rd.amax_out = try a.take(R * 4);
+        rd.greedy_head = false;
         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
         // wo_a_rot's suh: the slices' suh one after another (EXL3 only; FP8 needs no Hadamard rotation)
         rd.wo_suh = try gpa.alloc(u64, w.layers.len);
@@ -1012,7 +1020,7 @@ pub const Graphs = struct {
     gpa: std.mem.Allocator,
     map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
 
-    pub const Key = struct { rows: u32, bucket: u64, stretch: u32 };
+    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, greedy: bool = false };
     const Entry = struct { exec: cuda.graph.Exec, start: Carry, end: Carry };
 
     pub fn init(gpa: std.mem.Allocator) Graphs {
@@ -1103,7 +1111,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         try engramPrepAllMapped(e, rd, eh.?, seq, rows);
         try rd.clock(e, Round.clock_wait);
         if (graphs) |g| {
-            try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = 0 }, e, rd, ch, cs, rings, &cy, 0, w.layers.len);
+            try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = 0, .greedy = rd.greedy_head }, e, rd, ch, cs, rings, &cy, 0, w.layers.len);
         } else try stretch(e, rd, ch, cs, rings, &cy, 0, w.layers.len, probe);
         try rd.clock(e, Round.clock_tail);
     } else {
@@ -1122,7 +1130,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
             }
             try rd.clock(e, Round.clock_wait);
             if (graphs) |g| {
-                try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn }, e, rd, ch, cs, rings, &cy, li, end);
+                try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .greedy = rd.greedy_head and end == w.layers.len }, e, rd, ch, cs, rings, &cy, li, end);
             } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
             try rd.clock(e, Round.clock_tail);
             // Staggered AIO submit: hash once after stretch 0, and submit ONLY the next Engram layer while the GPU runs
@@ -1242,6 +1250,15 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{rd.hl}, &.{hn}, &.{.f32});
     try Probe.check(probe, .head_cols, w.layers.len, rd.hl);
     const hh = if (e.two) |tw| tw.hw[0] + tw.hw[1] else hn; // a rank's vocabulary half (2D: both pairs' quarters)
+    if (rd.greedy_head and probe == null and e.world == 2 and e.two == null) {
+        // Greedy TP=2 shortcut: local argmax over hn cols -> gather R*16 B instead of R*hn*4 B (33 MiB at R=128) -> reduce.
+        try e.ops.argmaxValIdx(e.s, rd.hl, hn, hn, R, rd.amax_loc);
+        try e.gatherF32(rd.amax_loc, rd.amax_g, R * 4);
+        try e.ops.argmaxReduce2(e.s, rd.amax_g, R, hn, rd.amax_out);
+        try rd.mark(e, .head);
+        if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
+        return;
+    }
     if (e.two) |tw| try tw.quarters(e, rd.hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(rd.hl, rd.hg, R * hn);
     try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
     for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);

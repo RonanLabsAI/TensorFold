@@ -40,6 +40,8 @@ pub const Ops = struct {
     gather: cuda.Function,
     copy16: cuda.Function,
     argmax_rows: cuda.Function,
+    argmax_val_idx: cuda.Function,
+    argmax_reduce2: cuda.Function,
     gpu_clock: cuda.Function,
     rest_group: cuda.Function,
     remap_picks: cuda.Function,
@@ -78,6 +80,8 @@ pub const Ops = struct {
             .gather = try mv.function("tf_gather_rows_kernel"),
             .copy16 = try fm.function("tf_ds_copy_rows16_kernel"),
             .argmax_rows = try fm.function("tf_ds_argmax_rows_kernel"),
+            .argmax_val_idx = try fm.function("tf_ds_argmax_val_idx_kernel"),
+            .argmax_reduce2 = try fm.function("tf_ds_argmax_reduce2_kernel"),
             .gpu_clock = try fm.function("tf_ds_clock_kernel"),
             .rest_group = try fm.function("tf_ds_rest_group_kernel"),
             .remap_picks = try fm.function("tf_ds_remap_picks_kernel"),
@@ -308,6 +312,28 @@ pub const Ops = struct {
         a.add(@as(c_int, @intCast(n)));
         a.add(out);
         try go(o.argmax_rows, s, rows, 1024, &a);
+    }
+
+    /// Per-rank partial argmax of logits [rows, n] fp32 -> out [rows] uint4 {val_bits, idx, row0_nan, 0}.
+    pub fn argmaxValIdx(o: *const Ops, s: cuda.Stream, logits: u64, ld: usize, n: usize, rows: usize, out: u64) !void {
+        if (rows == 0 or n == 0) return;
+        var a: cuda.Args = .{};
+        a.add(logits);
+        a.add(@as(u64, ld));
+        a.add(@as(c_int, @intCast(n)));
+        a.add(out);
+        try go(o.argmax_val_idx, s, rows, 1024, &a);
+    }
+
+    /// Reduce 2 ranks' gathered partial argmax pairs [2, rows] uint4 -> out [rows] u32 (global vocab ids).
+    pub fn argmaxReduce2(o: *const Ops, s: cuda.Stream, gathered: u64, rows: usize, hn: usize, out: u64) !void {
+        if (rows == 0) return;
+        var a: cuda.Args = .{};
+        a.add(gathered);
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(u32, @intCast(hn)));
+        a.add(out);
+        try go(o.argmax_reduce2, s, blocks(rows, 256), 256, &a);
     }
 
     /// A parity split's rest grouping (experts2d _rest_group_kernel): the places of (uids, count, members [maxu, maxm])

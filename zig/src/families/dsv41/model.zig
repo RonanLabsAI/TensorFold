@@ -859,7 +859,13 @@ pub const Model = struct {
     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
     /// overwrites them). absorb[i]: window i's stream drafts.
     pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
+        return m.verifyGreedy(rows, absorb, false);
+    }
+
+    /// Same as verify(), with `greedy=true` enabling the TP=2 local-argmax head gather shortcut (16 B/row vs 258 KB/row).
+    pub fn verifyGreedy(m: *Model, rows: round.Rows, absorb: []const bool, greedy: bool) !void {
         const e = &m.eng;
+        m.rd.greedy_head = greedy and e.world == 2 and e.two == null;
         if (m.prof) try m.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.pool_cap, null, if (m.graphs) |*g| g else null);
@@ -932,9 +938,12 @@ pub const Model = struct {
     /// The round's greedy tokens, R rows (the device's argmax of the round's logits, as sampling.argmax), on the host.
     pub fn roundArgmax(m: *Model, R: usize) ![]const u32 {
         const d = m.ctx.d;
-        try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax);
+        const src = if (m.rd.greedy_head and m.eng.world == 2 and m.eng.two == null) m.rd.amax_out else blk: {
+            try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax);
+            break :blk m.amax;
+        };
         try m.synchronize();
-        try d.check(d.api.cuMemcpyDtoH_v2(&m.amax_host, m.amax, R * 4), "cuMemcpyDtoH");
+        try d.check(d.api.cuMemcpyDtoH_v2(&m.amax_host, src, R * 4), "cuMemcpyDtoH");
         return m.amax_host[0..R];
     }
 

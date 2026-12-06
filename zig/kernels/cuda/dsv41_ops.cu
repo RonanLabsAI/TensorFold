@@ -406,6 +406,78 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_argmax_rows_kernel(cons
     if (lane == 0) out[blockIdx.x] = row[0] != row[0] ? 0u : (unsigned)bi;
 }
 
+// Per-rank partial argmax for TP=2 greedy head shortcut: writes uint4 {float_bits(max_val), max_idx, row0_is_nan, 0}
+// per row so ranks gather only R*16 B over RDMA instead of R*64640*4 B (33 MiB at R=128).
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_argmax_val_idx_kernel(const float* logits, unsigned long long ld,
+                                                                               int n, uint4* out) {
+    const float* row = logits + (unsigned long long)blockIdx.x * ld;
+    const float ninf = -__int_as_float(0x7f800000);
+    float bv = ninf;
+    int bi = 0x7fffffff;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = row[i];
+        if (v == v && (v > bv || (v == bv && i < bi))) {
+            bv = v;
+            bi = i;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    const int nw = (blockDim.x + 31) >> 5;
+    bv = lane < nw ? sv[lane] : ninf;
+    bi = lane < nw ? si[lane] : 0x7fffffff;
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        const unsigned nan0 = (n > 0 && row[0] != row[0]) ? 1u : 0u;
+        out[blockIdx.x] = make_uint4(__float_as_uint(bv), (unsigned)bi, nan0, 0u);
+    }
+}
+
+// 2-rank reduction of gathered partial argmax pairs [2, R] uint4 -> out [R] u32 with exact tf_ds_argmax_rows_kernel semantics.
+extern "C" __global__ void __launch_bounds__(256) tf_ds_argmax_reduce2_kernel(const uint4* gathered, int rows, unsigned hn,
+                                                                              unsigned* out) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const uint4 a = gathered[r];
+    const uint4 b = gathered[rows + r];
+    if (a.z != 0u) {
+        out[r] = 0u;
+        return;
+    }
+    const float va = __uint_as_float(a.x);
+    const float vb = __uint_as_float(b.x);
+    const bool b_valid = (b.y != 0x7fffffffu);
+    const bool a_valid = (a.y != 0x7fffffffu);
+    if (b_valid && (!a_valid || vb > va)) {
+        out[r] = hn + b.y;
+    } else {
+        out[r] = a_valid ? a.y : 0u;
+    }
+}
+
 // ---- the vision tower (vit.zig): DeepSeek's ViT and aligner as the served lane runs them on torch, each torch op its
 // own rounding point (this file builds with --fmad=false, so a product and a sum stay two roundings).
 

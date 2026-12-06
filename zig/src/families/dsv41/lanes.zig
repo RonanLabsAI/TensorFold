@@ -900,9 +900,17 @@ pub const Lanes = struct {
             for (w.tokens, 0..) |t, j| ids[k][1 + w.held + j] = @intCast(t);
             wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
         }
+        // every row greedy and none masked: enable TP=2 local-argmax head gather shortcut (16 B/row vs 258 KB/row)
+        var greedy = !masked;
+        for (windows) |w| {
+            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
+                greedy = false;
+            };
+        }
         const t0 = m.now();
         if (try self.begin(.verify)) {
-            try self.wire.int(gpa, u32, @intCast(windows.len));
+            const nw_wire: u32 = @as(u32, @intCast(windows.len)) | (if (greedy) @as(u32, 1) << 31 else 0);
+            try self.wire.int(gpa, u32, nw_wire);
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
                 try self.wire.int(gpa, u64, w.base);
@@ -915,15 +923,8 @@ pub const Lanes = struct {
         }
         const t1 = m.now();
         const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
-        try m.verify(rows, self.built.absorb[0..windows.len]);
+        try m.verifyGreedy(rows, self.built.absorb[0..windows.len], greedy);
         const t2 = m.now();
-        // every row greedy and none masked: the device's argmax (R tokens back); else the logits for the host's draws
-        var greedy = !masked;
-        for (windows) |w| {
-            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
-                greedy = false;
-            };
-        }
         const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
         const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
         const t3 = m.now();
@@ -1283,7 +1284,9 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                 _ = m.fillChunk(seqs[slot].items[0 .. start + n], start, n, replay) catch |err| try refused(m, err);
             },
             .verify => {
-                const nw = try r.int(u32);
+                const nw_wire = try r.int(u32);
+                const greedy = (nw_wire & (@as(u32, 1) << 31)) != 0;
+                const nw = nw_wire & ~(@as(u32, 1) << 31);
                 if (nw == 0 or nw > max_streams) return error.BadFrame;
                 var wins: [max_streams]Win = undefined;
                 for (0..nw) |k| {
@@ -1296,7 +1299,7 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                     wins[k] = .{ .slot = s, .base = base, .end = end, .start = start, .absorb = absorb, .ids = win_ids[k].items };
                 }
                 const rows = try built.build(gpa, &seqs, wins[0..nw]);
-                m.verify(rows, built.absorb[0..nw]) catch |err| try refused(m, err);
+                m.verifyGreedy(rows, built.absorb[0..nw], greedy) catch |err| try refused(m, err);
                 if (m.prof) {
                     follow_prof.rounds += 1;
                     follow_prof.enqueue += m.t_enqueue;
