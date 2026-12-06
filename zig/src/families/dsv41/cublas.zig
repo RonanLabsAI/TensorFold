@@ -83,6 +83,22 @@ pub const LtApi = struct {
     cublasLtMatmul: *const fn (LtHandle, LtMatmulDesc, *const anyopaque, D, LtMatrixLayout, D, LtMatrixLayout, *const anyopaque, D, LtMatrixLayout, D, LtMatrixLayout, *const LtAlgo, D, usize, cuda.abi.Stream) callconv(.c) S,
 };
 
+const max_groups = 8;
+
+pub const Mxfp8GroupMeta = extern struct {
+    k: [max_groups]i32,
+    n: [max_groups]i32,
+    m: [max_groups]i32,
+    ldo: [max_groups]i32,
+    w: [max_groups]D,
+    x: [max_groups]D,
+    out: [max_groups]D,
+    ws: [max_groups]D,
+    xs: [max_groups]D,
+};
+
+const GroupedLayoutCreate = *const fn (*LtMatrixLayout, c_int, c_int, D, D, D) callconv(.c) S;
+
 const LtKey = struct {
     m: u32,
     n: u32,
@@ -96,6 +112,7 @@ const LtKey = struct {
     out_f32: bool,
     w_scale: D = 0,
     x_scale: D = 0,
+    group_meta: D = 0,
 };
 
 const LtPlan = struct {
@@ -111,6 +128,7 @@ const LtPlan = struct {
 const LtState = struct {
     lib: std.DynLib,
     api: LtApi,
+    grouped_layout_create: ?GroupedLayoutCreate,
     handle: LtHandle = null,
     stream: cuda.abi.Stream,
     workspace: D,
@@ -138,6 +156,7 @@ const LtState = struct {
         st.* = .{
             .lib = lib,
             .api = api,
+            .grouped_layout_create = lib.lookup(GroupedLayoutCreate, "cublasLtGroupedMatrixLayoutCreate"),
             .handle = null,
             .stream = stream.handle,
             .workspace = workspace,
@@ -178,8 +197,8 @@ const LtState = struct {
         defer if (!cached) {
             _ = api.cublasLtMatmulDescDestroy(op_desc);
         };
-        const ta: c_int = @intFromEnum(Op.t);
-        const tb: c_int = @intFromEnum(Op.n);
+        const ta: c_int = @backingInt(Op.t);
+        const tb: c_int = @backingInt(Op.n);
         if (api.cublasLtMatmulDescSetAttribute(op_desc, lt_desc_transa, &ta, @sizeOf(c_int)) != 0) return null;
         if (api.cublasLtMatmulDescSetAttribute(op_desc, lt_desc_transb, &tb, @sizeOf(c_int)) != 0) return null;
 
@@ -194,20 +213,29 @@ const LtState = struct {
         var a_desc: LtMatrixLayout = null;
         var b_desc: LtMatrixLayout = null;
         var c_desc: LtMatrixLayout = null;
-        if (api.cublasLtMatrixLayoutCreate(&a_desc, in_type, key.k, key.n, key.k) != 0) return null;
         defer if (!cached) {
-            _ = api.cublasLtMatrixLayoutDestroy(a_desc);
-        };
-        if (api.cublasLtMatrixLayoutCreate(&b_desc, in_type, key.k, key.m, key.ldx) != 0) return null;
-        defer if (!cached) {
-            _ = api.cublasLtMatrixLayoutDestroy(b_desc);
-        };
-        if (api.cublasLtMatrixLayoutCreate(&c_desc, c_type, key.n, key.m, key.ldo) != 0) return null;
-        defer if (!cached) {
-            _ = api.cublasLtMatrixLayoutDestroy(c_desc);
+            if (c_desc != null) _ = api.cublasLtMatrixLayoutDestroy(c_desc);
+            if (b_desc != null) _ = api.cublasLtMatrixLayoutDestroy(b_desc);
+            if (a_desc != null) _ = api.cublasLtMatrixLayoutDestroy(a_desc);
         };
 
-        if (key.batch > 1) {
+        if (key.group_meta != 0) {
+            const create = st.grouped_layout_create orelse return null;
+            const count: c_int = @intCast(key.batch);
+            const base = key.group_meta;
+            const k = base + @offsetOf(Mxfp8GroupMeta, "k");
+            const n = base + @offsetOf(Mxfp8GroupMeta, "n");
+            const m = base + @offsetOf(Mxfp8GroupMeta, "m");
+            if (create(&a_desc, in_type, count, k, n, k) != 0) return null;
+            if (create(&b_desc, in_type, count, k, m, k) != 0) return null;
+            if (create(&c_desc, c_type, count, n, m, base + @offsetOf(Mxfp8GroupMeta, "ldo")) != 0) return null;
+        } else {
+            if (api.cublasLtMatrixLayoutCreate(&a_desc, in_type, key.k, key.n, key.k) != 0) return null;
+            if (api.cublasLtMatrixLayoutCreate(&b_desc, in_type, key.k, key.m, key.ldx) != 0) return null;
+            if (api.cublasLtMatrixLayoutCreate(&c_desc, c_type, key.n, key.m, key.ldo) != 0) return null;
+        }
+
+        if (key.batch > 1 and key.group_meta == 0) {
             const bc: i32 = @intCast(key.batch);
             if (api.cublasLtMatrixLayoutSetAttribute(a_desc, lt_layout_batch_count, &bc, @sizeOf(i32)) != 0) return null;
             if (api.cublasLtMatrixLayoutSetAttribute(a_desc, lt_layout_strided_batch_offset, &key.sw, @sizeOf(i64)) != 0) return null;
@@ -222,7 +250,8 @@ const LtState = struct {
         //   pin SPLITK_NUM = 4 + REDUCTION_SCHEME_COMPUTE_TYPE (bit-exact & row-invariant across M=1..128, ~6 us).
         // - All other shapes (wide-N, strided-batched, or prefill M > 128):
         //   require SPLITK_NUM <= 1 + REDUCTION_SCHEME_NONE (zero atomics, zero stream-K, bit-exact & row-invariant).
-        const use_fixed_sk4 = (key.batch == 1 and key.m <= 128 and ((key.n < 2048 and key.k >= 4096) or key.k >= 8192));
+        const use_fixed_sk4 = key.batch == 1 and key.m <= 128 and
+            ((key.n < 2048 and key.k >= 4096) or (key.w_scale == 0 and key.k >= 8192));
         var pref: LtPreference = null;
         if (api.cublasLtMatmulPreferenceCreate(&pref) != 0) return null;
         defer _ = api.cublasLtMatmulPreferenceDestroy(pref);
@@ -232,7 +261,9 @@ const LtState = struct {
 
         var results: [32]LtHeuristicResult = undefined;
         var returned: c_int = 0;
-        if (api.cublasLtMatmulAlgoGetHeuristic(st.handle, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 32, &results, &returned) != 0) return null;
+        if (api.cublasLtMatmulAlgoGetHeuristic(st.handle, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 32, &results, &returned) != 0) {
+            returned = 0;
+        }
         const n_ret: usize = @intCast(@max(returned, 0));
 
         var chosen: ?LtAlgo = null;
@@ -267,8 +298,8 @@ const LtState = struct {
                 var sk: i32 = 0;
                 var red: u32 = 0;
                 var wr: usize = 0;
-                _ = api.cublasLtMatmulAlgoConfigGetAttribute(&r.algo, lt_algo_splitk_num, &sk, @sizeOf(i32), &wr);
-                _ = api.cublasLtMatmulAlgoConfigGetAttribute(&r.algo, lt_algo_reduction_scheme, &red, @sizeOf(u32), &wr);
+                if (api.cublasLtMatmulAlgoConfigGetAttribute(&r.algo, lt_algo_splitk_num, &sk, @sizeOf(i32), &wr) != 0) continue;
+                if (api.cublasLtMatmulAlgoConfigGetAttribute(&r.algo, lt_algo_reduction_scheme, &red, @sizeOf(u32), &wr) != 0) continue;
                 if (sk <= 1 and red == lt_red_none) {
                     chosen = r.algo;
                     ws_needed = r.workspace_size;
@@ -327,6 +358,17 @@ pub const Blas = struct {
     api: Api,
     handle: Handle = null,
     lt: ?*LtState = null,
+    mxfp8_input: ?*Mxfp8Input = null,
+
+    /// Optional, call-scoped reuse of one immutable BF16 input in the same stream.
+    pub const Mxfp8Input = struct {
+        x: D = 0,
+        q: D = 0,
+        xs: D = 0,
+        ldx: i64 = 0,
+        k: usize = 0,
+        rows: usize = 0,
+    };
 
     /// torch's default cuBLAS workspace on this GPU (the recorded cublasSetWorkspace_v2 size).
     pub const workspace_bytes: usize = 32 << 20;
@@ -430,6 +472,29 @@ pub const Blas = struct {
             .out_f32 = out_f32,
             .w_scale = w_scale,
             .x_scale = x_scale,
+        };
+        const plan = lt.getOrBuildPlan(key) orelse return null;
+        return .{ .lt = lt, .plan = plan.* };
+    }
+
+    /// Plan one MXFP8 matmul for independently allocated matrices. The prepare
+    /// kernel fills all device-side shape and pointer arrays before dispatch.
+    pub fn planMxfp8Group(b: *const Blas, meta: D, batch: usize) ?Mxfp8 {
+        const lt = b.lt orelse return null;
+        const key: LtKey = .{
+            .m = 0,
+            .n = 0,
+            .k = 0,
+            .ldx = 0,
+            .ldo = 0,
+            .batch = @intCast(batch),
+            .sx = 0,
+            .sw = 0,
+            .so = 0,
+            .out_f32 = false,
+            .w_scale = meta + @offsetOf(Mxfp8GroupMeta, "ws"),
+            .x_scale = meta + @offsetOf(Mxfp8GroupMeta, "xs"),
+            .group_meta = meta,
         };
         const plan = lt.getOrBuildPlan(key) orelse return null;
         return .{ .lt = lt, .plan = plan.* };
