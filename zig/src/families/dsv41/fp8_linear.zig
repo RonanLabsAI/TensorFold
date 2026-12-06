@@ -12,7 +12,7 @@ pub const gmax = 8;
 pub const bn = 32; // output columns per CTA (4 warps x 8 cols = 1 FP8 scale block, 128 threads/CTA)
 
 /// Minimum batch rows M to dispatch cached BF16 dense/shared projections to cuBLAS tcgen05 Tensor Cores.
-/// Keeps C1 (M=1..6) on row-invariant dsv41_fp8 m8 for 100% bit-exact D1==D0 parity; overridable via TF_DS_BF16_MIN_M.
+/// Overridable via TF_DS_BF16_MIN_M. Cached BF16 has a separate row-invariant kernel for M <= 8.
 pub var bf16_min_m: usize = 12;
 
 /// Device pointer to BF16 [N, K] weight if native BF16 (suh == 0) or load-time dequantized (bf16 != 0), else 0.
@@ -68,11 +68,14 @@ pub const Kernels = struct {
     m8: cuda.Function,
     m8_stream: cuda.Function,
     m8_fixed: cuda.Function,
+    bf16_m8: [3]cuda.Function,
+    dense_bf16_small: bool,
+    dense_mxfp8: bool,
     r1: cuda.Function,
     r2: cuda.Function,
     r4: cuda.Function,
     dequant: cuda.Function,
-    prepare_mxfp8: cuda.Function,
+    prepare_mxfp8_group: cuda.Function,
     f16_to_bf16: cuda.Function,
     kv_norm_rope: cuda.Function,
     rope_heads: cuda.Function,
@@ -86,11 +89,18 @@ pub const Kernels = struct {
             .m8 = try mod.function("tf_dsv41_fp8_glinear_m8"),
             .m8_stream = try mod.function("tf_dsv41_fp8_glinear_m8_stream"),
             .m8_fixed = try mod.function("tf_dsv41_fp8_glinear_m8_fixed"),
+            .bf16_m8 = .{
+                try mod.function("tf_dsv41_dense_bf16_m8"),
+                try mod.function("tf_dsv41_dense_bf16_m8_sk8"),
+                try mod.function("tf_dsv41_dense_bf16_m8_sk16"),
+            },
+            .dense_bf16_small = if (std.c.getenv("TF_DS_DENSE_BF16_SMALL")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true,
+            .dense_mxfp8 = if (std.c.getenv("TF_DS_DENSE_MXFP8")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false,
             .r1 = try mod.function("tf_dsv41_fp8_glinear_r1"),
             .r2 = try mod.function("tf_dsv41_fp8_glinear_r2"),
             .r4 = try mod.function("tf_dsv41_fp8_glinear_r4"),
             .dequant = try mod.function("tf_dsv41_fp8_dequant_bf16"),
-            .prepare_mxfp8 = try mod.function("tf_dsv41_prepare_mxfp8"),
+            .prepare_mxfp8_group = try mod.function("tf_dsv41_prepare_mxfp8_group"),
             .f16_to_bf16 = try mod.function("tf_dsv41_f16_to_bf16"),
             .kv_norm_rope = try mod.function("tf_dsv41_kv_norm_rope"),
             .rope_heads = try mod.function("tf_dsv41_rope_heads"),
@@ -114,9 +124,64 @@ pub fn zFloats(layers: []const weights.Linear, m: usize) usize {
     return total;
 }
 
-/// Launch up to 8 FP8/BF16 projections in one GPU kernel (1..128 rows).
+/// Launch up to 8 grouped FP8/BF16 projections (1..128 rows).
 pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const exl3_linear.Call, m: usize, z: u64, pdl: bool) !void {
     if (calls.len == 0 or calls.len > gmax or m == 0 or m > 128) return error.InvalidArgs;
+    if (m > 8 or !k.dense_bf16_small) return glinearNative(k, stream, calls, m, z, pdl);
+
+    var dense: [3]Fp8GArgs = @splat(.{ .M = @intCast(m) });
+    var blocks: [3]usize = @splat(0);
+    var uncached: [gmax]exl3_linear.Call = undefined;
+    var n_uncached: usize = 0;
+    for (calls) |c| {
+        const l = c.layer;
+        if (l.bf16 == 0 or c.x_dtype != .bf16 or c.x % 32 != 0 or @mod(c.ldx, 16) != 0 or
+            l.bf16 % 32 != 0 or l.k % 128 != 0 or l.n % bn != 0)
+        {
+            uncached[n_uncached] = c;
+            n_uncached += 1;
+            continue;
+        }
+        const variant: usize = if (l.k >= 5120 and l.n < 2048) 2 else if (l.k >= 4096 and l.n <= 1024) 1 else 0;
+        const sk: i32 = if (variant == 2) 16 else if (variant == 1) 8 else if (l.n >= 8192) 2 else 4;
+        const args = &dense[variant];
+        const i: usize = @intCast(args.n);
+        args.n += 1;
+        args.l[i] = .{
+            .x = c.x,
+            .W = l.bf16,
+            .y = c.y,
+            .ldx = c.ldx,
+            .ldy = c.ldy,
+            .y_dtype = @backingInt(c.y_dtype),
+            .K = @intCast(l.k),
+            .N = @intCast(l.n),
+            .SK = sk,
+            .first = @intCast(blocks[variant]),
+        };
+        setRope(&args.l[i], c.rope);
+        blocks[variant] += if (variant == 0) l.n / bn * @as(usize, @intCast(sk)) else l.n / 8;
+    }
+    for (&dense, blocks, k.bf16_m8, [_]u32{ 128, 256, 512 }) |*group, grid, f, threads| {
+        if (grid == 0) continue;
+        var args: cuda.Args = .{};
+        args.add(group.*);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = threads }, .pdl = pdl }, stream, &args);
+    }
+    if (n_uncached > 0) try glinearNative(k, stream, uncached[0..n_uncached], m, z, pdl);
+}
+
+fn setRope(l: *Fp8GLayer, rope: ?exl3_linear.RopeOut) void {
+    if (rope) |rp| {
+        l.rcos = rp.cos;
+        l.rsin = rp.sin;
+        l.rpos = rp.pos;
+        l.rhd = @intCast(rp.hd);
+        l.rrd = @intCast(rp.rd);
+    }
+}
+
+fn glinearNative(k: *const Kernels, stream: cuda.Stream, calls: []const exl3_linear.Call, m: usize, z: u64, pdl: bool) !void {
     var a: Fp8GArgs = .{ .n = @intCast(calls.len), .M = @intCast(m) };
     var blocks: usize = 0;
     var zoff: u64 = 0;
@@ -141,19 +206,13 @@ pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const exl3_linea
             .counters = c.counters,
             .ldx = c.ldx,
             .ldy = c.ldy,
-            .y_dtype = @intFromEnum(c.y_dtype),
+            .y_dtype = @backingInt(c.y_dtype),
             .K = @intCast(c.layer.k),
             .N = @intCast(c.layer.n),
             .SK = @intCast(sk),
             .first = @intCast(blocks),
         };
-        if (c.rope) |rp| {
-            a.l[i].rcos = rp.cos;
-            a.l[i].rsin = rp.sin;
-            a.l[i].rpos = rp.pos;
-            a.l[i].rhd = @intCast(rp.hd);
-            a.l[i].rrd = @intCast(rp.rd);
-        }
+        setRope(&a.l[i], c.rope);
         if (sk > 1) zoff += @as(u64, sk) * m * c.layer.n;
         blocks += (c.layer.n / bn) * sk;
     }
@@ -170,54 +229,136 @@ pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const exl3_linea
     try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = 128 }, .pdl = pdl }, stream, &args);
 }
 
-pub const Mxfp8Call = struct {
-    plan: cublas.Blas.Mxfp8,
-    call: exl3_linear.Call,
+const Mxfp8Prepare = extern struct {
+    x: u64,
+    scales: u64,
     q: u64,
     xs: u64,
     ws: u64,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    ldx: c_int,
+    first: c_int,
+    x_blocks: c_int,
+    w: u64,
+    y: u64,
+    ldo: c_int,
+};
 
-    /// Reuse the group's rotation scratch. Only the activation codes and two tiled scale tensors are stored there.
-    pub fn init(blas: *const cublas.Blas, call: exl3_linear.Call, rows: usize, scratch: u64, bytes: usize) ?Mxfp8Call {
-        const l = call.layer;
-        if (rows < 12 or rows > 128 or !l.is_fp8 or l.suh == 0 or l.bf16 != 0 or l.k % 128 != 0 or l.n % 32 != 0) return null;
-        if (call.x_dtype != .bf16 or call.ldx < l.k or call.ldy < l.n or @mod(call.ldy, 8) != 0) return null;
-        if (l.words % 16 != 0 or l.suh % 4 != 0 or call.y % 16 != 0 or (call.rope != null and call.y_dtype != .bf16)) return null;
+const Mxfp8PrepareGroup = extern struct {
+    calls: [gmax]Mxfp8Prepare = undefined,
+    count: c_int,
+    meta: u64 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Mxfp8Prepare) == 88);
+    std.debug.assert(@sizeOf(Mxfp8PrepareGroup) == 720);
+}
+
+/// Pack each source activation once per group into the caller's temporary scratch.
+pub fn mxfp8Group(k: *const Kernels, blas: *const cublas.Blas, stream: cuda.Stream, rows: usize, calls: []const exl3_linear.Call, scratch: u64, bytes: usize, batched: bool) !bool {
+    if (rows < 12 or calls.len == 0 or calls.len > gmax or scratch == 0 or scratch % 16 != 0) return false;
+    var prep: Mxfp8PrepareGroup = .{ .count = @intCast(calls.len) };
+    var plans: [gmax]cublas.Blas.Mxfp8 = undefined;
+    const group_plan = if (batched) blas.planMxfp8Group(scratch, calls.len) else null;
+    if (batched and group_plan == null and rows < 64) return false;
+    if (group_plan != null) prep.meta = scratch;
+    var offset: usize = if (group_plan != null) @sizeOf(cublas.Mxfp8GroupMeta) else 0;
+    var blocks: usize = 0;
+    const padded = std.mem.alignForward(usize, rows, 128);
+
+    for (calls, prep.calls[0..calls.len], plans[0..calls.len], 0..) |c, *p, *plan, i| {
+        const l = c.layer;
+        if (!l.is_fp8 or l.suh == 0 or l.bf16 != 0 or l.k == 0 or l.k % 128 != 0 or l.n % 32 != 0) return false;
+        if (c.x_dtype != .bf16 or c.ldx < l.k or @mod(c.ldx, 8) != 0 or c.ldy < l.n or @mod(c.ldy, 8) != 0) return false;
+        if (c.x % 16 != 0 or l.words % 16 != 0 or l.suh % 4 != 0 or c.y % 16 != 0) return false;
+        if (c.rope != null and (c.y_dtype != .bf16 or c.ldy != l.n)) return false;
+
         const kg = l.k / 32;
-        // Keeping the scale offsets independent of rows lets plans reuse the same aligned scratch addresses.
-        const xs_offset = @as(usize, 128) * l.k;
-        const ws_offset = xs_offset + @as(usize, 128) * kg;
-        if (ws_offset + std.mem.alignForward(usize, l.n, 128) * kg > bytes) return null;
-        const xs = scratch + xs_offset;
-        const ws = scratch + ws_offset;
-        const plan = blas.planMxfp8(ws, xs, @intCast(call.ldy), call.y_dtype == .f32, rows, l.k, l.n) orelse return null;
-        return .{ .plan = plan, .call = call, .q = scratch, .xs = xs, .ws = ws };
+        const x_blocks: usize = (rows * kg + 63) / 64;
+        p.* = .{
+            .x = c.x,
+            .scales = l.suh,
+            .q = 0,
+            .xs = 0,
+            .ws = 0,
+            .m = @intCast(rows),
+            .n = @intCast(l.n),
+            .k = @intCast(l.k),
+            .ldx = @intCast(c.ldx),
+            .first = @intCast(blocks),
+            .x_blocks = 0,
+            .w = l.words,
+            .y = c.y,
+            .ldo = @intCast(c.ldy),
+        };
+        for (calls[0..i], prep.calls[0..i]) |previous, source| {
+            if (previous.x == c.x and previous.ldx == c.ldx and previous.layer.k == l.k) {
+                p.q = source.q;
+                p.xs = source.xs;
+                break;
+            }
+        }
+        if (p.q == 0) {
+            p.q = scratch + offset;
+            p.xs = p.q + padded * l.k;
+            offset += padded * (@as(usize, l.k) + kg);
+            p.x_blocks = @intCast(x_blocks);
+            if (calls.len == 1) {
+                if (blas.mxfp8_input) |cached| {
+                    if (cached.x == c.x and cached.q == p.q and cached.xs == p.xs and
+                        cached.ldx == c.ldx and cached.k == l.k and cached.rows == rows)
+                    {
+                        p.x_blocks = 0;
+                    }
+                }
+            }
+        }
+
+        const weight_bytes = std.mem.alignForward(usize, l.n, 128) * kg;
+        p.ws = scratch + offset;
+        offset += weight_bytes;
+        if (offset > bytes) return false;
+        const padding_words = if (p.x_blocks > 0) (padded - rows) * kg / 4 else 0;
+        const scale_words = @max(weight_bytes / 16, padding_words);
+        blocks += @as(usize, @intCast(p.x_blocks)) + (scale_words + 255) / 256;
+        if (group_plan == null) plan.* = blas.planMxfp8(p.ws, p.xs, @intCast(c.ldy), c.y_dtype == .f32, rows, l.k, l.n) orelse return false;
     }
 
-    pub fn run(p: *const Mxfp8Call, k: *const Kernels, blas: *const cublas.Blas, stream: cuda.Stream, rows: usize) !void {
-        const c = p.call;
-        const kg = c.layer.k / 32;
-        const activation_blocks = (rows * kg + 7) / 8;
-        const weight_vectors = std.mem.alignForward(usize, c.layer.n, 128) * kg / 16;
-        const weight_blocks = (@max(weight_vectors, (128 - rows) * kg) + 255) / 256;
-        var a: cuda.Args = .{};
-        a.add(c.x);
-        a.add(c.layer.suh);
-        a.add(p.q);
-        a.add(p.xs);
-        a.add(p.ws);
-        a.add(@as(c_int, @intCast(rows)));
-        a.add(@as(c_int, @intCast(c.layer.n)));
-        a.add(@as(c_int, @intCast(c.layer.k)));
-        a.add(@as(c_int, @intCast(c.ldx)));
-        try cuda.launch.launch(k.prepare_mxfp8, .{ .grid = .{ .x = @intCast(activation_blocks + weight_blocks) }, .block = .{ .x = 256 }, .pdl = true }, stream, &a);
-        try p.plan.run(blas, c.layer.words, p.q, c.y);
+    var args: cuda.Args = .{};
+    args.add(prep);
+    try cuda.launch.launch(k.prepare_mxfp8_group, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = 256 }, .pdl = true }, stream, &args);
+    if (group_plan) |plan| {
+        try plan.run(blas, prep.meta + @offsetOf(cublas.Mxfp8GroupMeta, "w"), prep.meta + @offsetOf(cublas.Mxfp8GroupMeta, "x"), prep.meta + @offsetOf(cublas.Mxfp8GroupMeta, "out"));
+        return true;
+    }
+    for (calls, prep.calls[0..calls.len], plans[0..calls.len]) |c, p, *plan| {
+        try plan.run(blas, c.layer.words, p.q, c.y);
         if (c.rope) |rp| {
             const hd: usize = @intCast(rp.hd);
             try ropeHeads(k, stream, c.y, rp.cos, rp.sin, rp.pos, @intCast(rp.rd), false, rows, c.layer.n / hd, hd);
         }
     }
-};
+    if (calls.len == 1) {
+        if (blas.mxfp8_input) |cached| {
+            const p = prep.calls[0];
+            cached.* = .{ .x = p.x, .q = p.q, .xs = p.xs, .ldx = p.ldx, .k = @intCast(p.k), .rows = rows };
+        }
+    }
+    return true;
+}
+
+pub fn mxfp8PrefillEligible(l: weights.Linear, rows: usize) bool {
+    if (rows <= 128 or l.suh == 0 or l.bf16 != 0) return false;
+    if (rows > 1664) {
+        return rows <= 8192 and ((l.n == 32768 and l.k == 1280) or (l.n == 5120 and l.k == 8192));
+    }
+    // The 512-column KV projection wins when it shares the packed input.
+    // A standalone 1024-column wo_a projection wins from 512 rows.
+    return l.n >= 1280 or (l.n == 1024 and rows >= 512);
+}
 
 /// Fast FP8 -> BF16 dequant into `out_bf16 [N, K]`.
 pub fn dequantBf16(k: *const Kernels, stream: cuda.Stream, l: weights.Linear, out_bf16: u64) !void {
@@ -243,9 +384,26 @@ pub fn f16ToBf16(k: *const Kernels, stream: cuda.Stream, in: u64, out: u64, coun
     try cuda.launch.launch(k.f16_to_bf16, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 256 } }, stream, &args);
 }
 
-/// Prefill linear (M > 128, or cached BF16 / wide BF16 head at M >= bf16_min_m): uses cached BF16 weight directly
-/// when available (zero dequant), else FP8->BF16 dequant into `ws_w` + cuBLAS BF16 tcgen05 GEMM.
+/// Prefill linear. Use cached BF16 or MXFP8 in the existing workspace when
+/// available, with FP8-to-BF16 dequant plus BF16 GEMM as the general fallback.
 pub fn prefill(k: *const Kernels, blas: *const cublas.Blas, stream: cuda.Stream, ws_w: u64, l: weights.Linear, x: u64, ldx: usize, out: u64, out_f32: bool, os: usize, m: usize) !void {
+    if (k.dense_mxfp8 and mxfp8PrefillEligible(l, m)) {
+        // The existing workspace can hold the dequantized weight, which bounds
+        // the scratch available at call sites that do not know its full size.
+        const call: exl3_linear.Call = .{
+            .layer = l,
+            .x = x,
+            .ldx = @intCast(ldx),
+            .x_dtype = .bf16,
+            .xh = 0,
+            .y = out,
+            .ldy = @intCast(os),
+            .y_dtype = if (out_f32) .f32 else .bf16,
+            .counters = 0,
+        };
+        if (try mxfp8Group(k, blas, stream, m, &.{call}, ws_w, @as(usize, l.k) * l.n * 2, false)) return;
+    }
+    if (blas.mxfp8_input) |cached_input| cached_input.* = .{};
     const cached = bf16Ptr(l);
     const w_ptr = if (cached != 0) cached else blk: {
         try dequantBf16(k, stream, l, ws_w);

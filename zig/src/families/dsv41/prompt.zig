@@ -689,14 +689,19 @@ pub fn counterOf(ch: *const Chunk, l: weights.Linear) !u64 {
 
 fn denseMxfp8(e: *const Engine, ch: *const Chunk, m: usize, calls: []const exl3_linear.Call) !bool {
     if (!e.dense_mxfp8 or m < 12) return false;
-    // Small groups still benefit from sharing one native kernel launch. cuBLASLt needs a matmul per projection.
-    if (calls.len > 1 and m < 64) return false;
-    var plans: [fp8_linear.gmax]fp8_linear.Mxfp8Call = undefined;
-    for (calls, plans[0..calls.len]) |call, *p| {
-        p.* = fp8_linear.Mxfp8Call.init(e.blas, call, m, ch.gxh, ch.gxh_bytes) orelse return false;
+    // The grouped cuBLASLt API accepts the independently allocated wo_a weights.
+    // With four groups, native FP8 is faster at small M.
+    var batched = calls.len == 8 or (calls.len == 4 and m >= 32);
+    if (batched) {
+        for (calls) |c| {
+            if (c.layer.k != 4096 or c.layer.n != 1024 or c.y_dtype != .bf16 or c.rope != null) {
+                batched = false;
+                break;
+            }
+        }
     }
-    for (plans[0..calls.len]) |*p| try p.run(e.fp8.?, e.blas, e.s, m);
-    return true;
+    if (!batched and calls.len > 1 and m < 64) return false;
+    return fp8_linear.mxfp8Group(e.fp8.?, e.blas, e.s, m, calls, ch.gxh, ch.gxh_bytes, batched);
 }
 
 /// Exl3Group(ls) on m (1..128) rows (linear.py): one rot_many launch rotating every layer's input rows xs[i] (bf16,
@@ -710,7 +715,7 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
         if (m >= fp8_linear.bf16_min_m) {
             var all_bf16 = true;
             for (ls) |l| {
-                if (fp8_linear.bf16Ptr(l) == 0) {
+                if (fp8_linear.bf16Ptr(l) == 0 or (l.bf16 != 0 and m <= 8 and e.fp8.?.dense_bf16_small)) {
                     all_bf16 = false;
                     break;
                 }
@@ -797,7 +802,7 @@ pub fn groupedRotated(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl
         if (m >= fp8_linear.bf16_min_m) {
             var all_bf16 = true;
             for (calls) |c| {
-                if (fp8_linear.bf16Ptr(c.layer) == 0) {
+                if (fp8_linear.bf16Ptr(c.layer) == 0 or (c.layer.bf16 != 0 and m <= 8 and e.fp8.?.dense_bf16_small)) {
                     all_bf16 = false;
                     break;
                 }
@@ -969,7 +974,7 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 /// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond 128 rows, the layer's own group (GROUPED) up to 128.
 fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
     if (l.is_fp8) {
-        if (m > 128 or (fp8_linear.bf16Ptr(l) != 0 and m >= fp8_linear.bf16_min_m)) {
+        if (m > 128 or (fp8_linear.bf16Ptr(l) != 0 and m >= fp8_linear.bf16_min_m and (m > 8 or !e.fp8.?.dense_bf16_small or l.bf16 == 0))) {
             return fp8_linear.prefill(e.fp8.?, e.blas, e.s, ch.ws.w, l, x, ldx, out, out_type == .fp32, os, m);
         }
         const dt: exl3_linear.DType = switch (out_type) {
@@ -1041,10 +1046,19 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const below = floor > start -| (c.window - 1);
     const ring_mode = n <= ring_extra and !(replay_floor and below);
     const one_split = !ring_mode and n <= tri.decode_rows;
-    // attn_in: wq_a and wkv of x, one prompt GEMM each, or one group up to 128 rows
+    // wq_a and wkv share one quantized input for MXFP8 prefill.
     if (n > 128) {
-        try mm(e, ch, lay.wq_a, ch.x, c.hidden, ch.qa, .bf16, lay.wq_a.n);
-        try mm(e, ch, lay.wkv, ch.x, c.hidden, ch.y, .bf16, hd);
+        const mx = if (e.dense_mxfp8 and fp8_linear.mxfp8PrefillEligible(lay.wq_a, n) and lay.wkv.bf16 == 0) blk: {
+            const calls = [_]exl3_linear.Call{
+                .{ .layer = lay.wq_a, .x = ch.x, .ldx = @intCast(c.hidden), .x_dtype = .bf16, .xh = 0, .y = ch.qa, .ldy = @intCast(lay.wq_a.n), .y_dtype = .bf16, .counters = 0 },
+                .{ .layer = lay.wkv, .x = ch.x, .ldx = @intCast(c.hidden), .x_dtype = .bf16, .xh = 0, .y = ch.y, .ldy = @intCast(hd), .y_dtype = .bf16, .counters = 0 },
+            };
+            break :blk try fp8_linear.mxfp8Group(e.fp8.?, e.blas, e.s, n, &calls, ch.ws.w, @as(usize, lay.wq_a.k) * lay.wq_a.n * 2, false);
+        } else false;
+        if (!mx) {
+            try mm(e, ch, lay.wq_a, ch.x, c.hidden, ch.qa, .bf16, lay.wq_a.n);
+            try mm(e, ch, lay.wkv, ch.x, c.hidden, ch.y, .bf16, hd);
+        }
     } else {
         try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
     }
@@ -1418,7 +1432,11 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     }
     try routeSpans(e, ch, lay, shared_id, sl, kc);
     if (lay.experts.mxfp4 != null) {
-        return mxfp4_experts.prompt(e.mx.?, e.fp8.?, e.blas, e.s, ch.ws.w, lay.experts, ch.mxs, ch.x, d, ch.pick, ch.wts, ch.pm, n, sl, c.swiglu_limit);
+        // The shared expert's gate and up projections read the same immutable ch.x.
+        var input: cublas.Blas.Mxfp8Input = .{};
+        var blas = e.blas.*;
+        if (e.dense_mxfp8) blas.mxfp8_input = &input;
+        return mxfp4_experts.prompt(e.mx.?, e.fp8.?, &blas, e.s, ch.ws.w, lay.experts, ch.mxs, ch.x, d, ch.pick, ch.wts, ch.pm, n, sl, c.swiglu_limit);
     }
     if (e.two) |t| return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
     // routed(): a chunk of fewer than EXACT_ROWS rows takes the decode window's fused path and scratch

@@ -487,6 +487,91 @@ extern "C" __global__ void __launch_bounds__(128, 8) tf_dsv41_fp8_glinear_m8_str
 #endif
 }
 
+// Each warp computes a fixed K slice for eight output columns. Reduce slices
+// inside the CTA in K order, independent of the number of activation rows.
+template <int SK>
+__device__ __forceinline__ void dense_bf16_m8(const dsv41_fp8::Fp8GLayer& l, int bid, int m) {
+    using namespace dsv41_fp8;
+    const int tid = threadIdx.x;
+    const int warp = tid / 32, lane = tid % 32;
+    const int row = lane / 4, t = lane % 4;
+    const int base = (bid * (blockDim.x / (32 * SK)) + warp / SK) * 8;
+    const int split = warp % SK;
+    const int tiles = l.K / 128;
+    const auto* x = reinterpret_cast<const __nv_bfloat16*>(l.x);
+    const auto* w = reinterpret_cast<const __nv_bfloat16*>(l.W);
+    const auto* xp = reinterpret_cast<const uint4*>(x + (row < m ? row * l.ldx : 0)) + 4 * t;
+    const auto* wp = reinterpret_cast<const uint4*>(w + (size_t)(base + row) * l.K) + 4 * t;
+    float sum[4] = {};
+    const int end = tiles * (split + 1) / SK;
+    int c = tiles * split / SK;
+    if (c < end) {
+        uint4 wa, wb, wc, wd;
+        ld_bf16_weight_pair(wp + 16 * c, wa, wb);
+        ld_bf16_weight_pair(wp + 16 * c + 2, wc, wd);
+        for (; c < end; ++c) {
+            uint4 na, nb, nc, nd;
+            uint4 xa{}, xb{}, xc{}, xd{};
+            if (c + 1 < end) ld_bf16_weight_pair(wp + 16 * (c + 1), na, nb);
+            if (row < m) ld_x_pair(xp + 16 * c, xa, xb);
+            mma_m16n8k16(sum, xa.x, 0, xa.y, 0, wa.x, wa.y);
+            mma_m16n8k16(sum, xa.z, 0, xa.w, 0, wa.z, wa.w);
+            mma_m16n8k16(sum, xb.x, 0, xb.y, 0, wb.x, wb.y);
+            mma_m16n8k16(sum, xb.z, 0, xb.w, 0, wb.z, wb.w);
+            if (c + 1 < end) ld_bf16_weight_pair(wp + 16 * (c + 1) + 2, nc, nd);
+            if (row < m) ld_x_pair(xp + 16 * c + 2, xc, xd);
+            mma_m16n8k16(sum, xc.x, 0, xc.y, 0, wc.x, wc.y);
+            mma_m16n8k16(sum, xc.z, 0, xc.w, 0, wc.z, wc.w);
+            mma_m16n8k16(sum, xd.x, 0, xd.y, 0, wd.x, wd.y);
+            mma_m16n8k16(sum, xd.z, 0, xd.w, 0, wd.z, wd.w);
+            if (c + 1 < end) { wa = na; wb = nb; wc = nc; wd = nd; }
+        }
+    }
+    if constexpr (SK > 1) {
+        __shared__ float2 partials[SK * 32 > 128 ? SK * 32 : 128];
+        partials[tid] = make_float2(sum[0], sum[1]);
+        __syncthreads();
+        if (split == 0 && row < m) {
+#pragma unroll
+            for (int i = 1; i < SK; ++i) {
+                const float2 p = partials[tid + i * 32];
+                sum[0] += p.x;
+                sum[1] += p.y;
+            }
+        }
+    }
+    if (split == 0 && row < m) store_pair(l, row, base + 2 * t, sum[0], sum[1]);
+}
+
+template <int WIDE_SK>
+__device__ __forceinline__ void dense_bf16_m8_group(const dsv41_fp8::Fp8GArgs& args) {
+    using namespace dsv41_fp8;
+    int li = 0;
+    while (li + 1 < args.n && blockIdx.x >= args.l[li + 1].first) ++li;
+    const auto& l = args.l[li];
+    const int bid = blockIdx.x - l.first;
+    pdl_wait();
+    if constexpr (WIDE_SK > 4) dense_bf16_m8<WIDE_SK>(l, bid, args.M);
+    else if (l.SK == 4) dense_bf16_m8<4>(l, bid, args.M);
+    else dense_bf16_m8<2>(l, bid, args.M);
+    pdl_launch();
+}
+
+extern "C" __global__ void __launch_bounds__(128, 8)
+tf_dsv41_dense_bf16_m8(dsv41_fp8::Fp8GArgs args) {
+    dense_bf16_m8_group<4>(args);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+tf_dsv41_dense_bf16_m8_sk8(dsv41_fp8::Fp8GArgs args) {
+    dense_bf16_m8_group<8>(args);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 2)
+tf_dsv41_dense_bf16_m8_sk16(dsv41_fp8::Fp8GArgs args) {
+    dense_bf16_m8_group<16>(args);
+}
+
 // Specialize K and split count for a group of FP8 projections with identical K tiling.
 extern "C" __global__ void __launch_bounds__(128, 8) tf_dsv41_fp8_glinear_m8_fixed(dsv41_fp8::Fp8GArgs args) {
 #if __CUDA_ARCH__ >= 1000
@@ -610,6 +695,116 @@ tf_dsv41_prepare_mxfp8(const __nv_bfloat16* x, const uint8_t* scales, uint8_t* q
         // The first weight CTAs also clear the activation-scale padding without touching live rows.
         if (i < padded)
             xs[mxfp8_scale_offset(m + i / kg, kg, i % kg)] = 0;
+    }
+    dsv41_fp8::pdl_launch();
+}
+
+// A quad processes one 32-element activation block. Eight BF16 values per
+// thread amortize the activation address calculation and scale reduction.
+__device__ __forceinline__ void pack_mxfp8_activations(const __nv_bfloat16* x, uint8_t* q, uint8_t* xs,
+                                                      int v, int m, int kg, int ldx) {
+    const int row = v / kg, g = v % kg;
+    const int lane = threadIdx.x % 4;
+    const unsigned mask = __ballot_sync(0xffffffffu, row < m);
+    if (row >= m) return;
+    const auto raw = reinterpret_cast<const uint4*>(x + (size_t)row * ldx)[g * 4 + lane];
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+    float2 values[4];
+    float max_abs = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        values[j] = make_float2(__uint_as_float(words[j] << 16), __uint_as_float(words[j] & 0xffff0000u));
+        max_abs = fmaxf(max_abs, fmaxf(fabsf(values[j].x), fabsf(values[j].y)));
+    }
+    max_abs = fmaxf(max_abs, __shfl_xor_sync(mask, max_abs, 2, 4));
+    max_abs = fmaxf(max_abs, __shfl_xor_sync(mask, max_abs, 1, 4));
+    const float scale = fmaxf(max_abs, 0x1p-100f) * (1.f / 448.f);
+    const unsigned exponent = (__float_as_uint(scale) + 0x7fffffu) >> 23;
+    if (lane == 0) xs[mxfp8_scale_offset(row, kg, g)] = exponent;
+    const float inv = __uint_as_float((254 - exponent) << 23);
+    uint2 codes{};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const auto pair = __nv_fp8x2_e4m3(make_float2(values[j].x * inv, values[j].y * inv)).__x;
+        if (j < 2) codes.x |= uint32_t(pair) << (16 * j);
+        else codes.y |= uint32_t(pair) << (16 * (j - 2));
+    }
+    reinterpret_cast<uint2*>(q)[v * 4 + lane] = codes;
+}
+
+struct Mxfp8Prepare {
+    const __nv_bfloat16* x;
+    const uint8_t* s;
+    uint8_t* q;
+    uint8_t* xs;
+    uint8_t* ws;
+    int m, n, k, ldx;
+    int first, x_blocks;
+    const void* w;
+    void* y;
+    int ldo;
+};
+
+struct Mxfp8GroupMeta {
+    int k[dsv41_fp8::GMAX], n[dsv41_fp8::GMAX], m[dsv41_fp8::GMAX], ldo[dsv41_fp8::GMAX];
+    const void* w[dsv41_fp8::GMAX];
+    const void* x[dsv41_fp8::GMAX];
+    void* out[dsv41_fp8::GMAX];
+    const void* ws[dsv41_fp8::GMAX];
+    const void* xs[dsv41_fp8::GMAX];
+};
+
+struct Mxfp8PrepareGroup {
+    Mxfp8Prepare calls[dsv41_fp8::GMAX];
+    int count;
+    Mxfp8GroupMeta* meta;
+};
+
+static_assert(sizeof(Mxfp8Prepare) == 88 && sizeof(Mxfp8PrepareGroup) == 720);
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_dsv41_prepare_mxfp8_group(const __grid_constant__ Mxfp8PrepareGroup a) {
+    int i = 0;
+    while (i + 1 < a.count && blockIdx.x >= a.calls[i + 1].first) ++i;
+    const auto& p = a.calls[i];
+    const int block = blockIdx.x - p.first;
+    const int kg = p.k / 32;
+    dsv41_fp8::pdl_wait();
+    if (a.meta && blockIdx.x == 0 && threadIdx.x < a.count) {
+        const int j = threadIdx.x;
+        const auto& call = a.calls[j];
+        a.meta->k[j] = call.k;
+        a.meta->n[j] = call.n;
+        a.meta->m[j] = call.m;
+        a.meta->ldo[j] = call.ldo;
+        a.meta->w[j] = call.w;
+        a.meta->x[j] = call.q;
+        a.meta->out[j] = call.y;
+        a.meta->ws[j] = call.ws;
+        a.meta->xs[j] = call.xs;
+    }
+    if (block < p.x_blocks) {
+        pack_mxfp8_activations(p.x, p.q, p.xs, block * 64 + threadIdx.x / 4, p.m, kg, p.ldx);
+    } else {
+        const int word = (block - p.x_blocks) * blockDim.x + threadIdx.x;
+        const int kg4 = kg / 4;
+        const int tile = word / 32;
+        if (tile < ((p.n + 127) / 128) * kg4) {
+            const int ng = tile / kg4 * 4, g = tile % kg4;
+            const auto* s = reinterpret_cast<const uint32_t*>(p.s) + ng * kg4 + g;
+            // Four consecutive lanes load the source scales once per warp.
+            const int lane = threadIdx.x % 32;
+            const uint32_t value = lane < 4 && (ng + lane) * 32 < p.n ? __ldg(s + lane * kg4) : 0;
+            const uint4 packed = make_uint4(__shfl_sync(0xffffffffu, value, 0), __shfl_sync(0xffffffffu, value, 1),
+                                            __shfl_sync(0xffffffffu, value, 2), __shfl_sync(0xffffffffu, value, 3));
+            reinterpret_cast<uint4*>(p.ws)[word] = packed;
+        }
+        // Use the weight CTAs to clear quad-aligned scale padding.
+        const int padded = (p.m + 127) / 128 * 128;
+        if (p.x_blocks > 0 && word < (padded - p.m) * kg4) {
+            const auto off = mxfp8_scale_offset(p.m + word / kg4, kg, (word % kg4) * 4);
+            *reinterpret_cast<uint32_t*>(p.xs + off) = 0;
+        }
     }
     dsv41_fp8::pdl_launch();
 }
