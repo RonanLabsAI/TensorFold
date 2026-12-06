@@ -668,8 +668,15 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const o1 = rd.o + R * hh * hd * 2;
     // q_proj with kv: FP8 skips Hadamard rotations (rmsnorm + kvNormRope + grouped wq_b[+RoPE], idx_wq_b)
     if (c.quant == .fp8_mxfp4) {
-        try tri_basic.rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
-        try fp8_linear.kvNormRope(e.fp8.?, e.s, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), c.eps, true, rd_dim, rd.kout, R, hd);
+        if (ops_mod.qkv_fuse and ops_mod.Ops.qKvFusedOk(lay.wq_a.n, hd, rd_dim)) {
+            // TF_DS_QKV_FUSE (default on): q's RMSNorm and the KV norm-rope as one PDL launch (the KV half at
+            // fp8_linear.kvNormRope's own geometry and roundings; the q half a fixed tree, not _rmsnorm's
+            // tl.sum order). =0 restores the two launches. (The EXL3 path below is already one _q_kv_norm.)
+            try e.ops.qKvNormRope(e.s, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, rd.kout, ring, rd.g(.wslot), c.eps, true, R, lay.wq_a.n, hd, rd_dim);
+        } else {
+            try tri_basic.rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
+            try fp8_linear.kvNormRope(e.fp8.?, e.s, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), c.eps, true, rd_dim, rd.kout, R, hd);
+        }
         var calls: [3]exl3_linear.Call = undefined;
         var n: usize = 0;
         const q_rope: exl3_linear.RopeOut = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd_dim) };
@@ -1634,6 +1641,11 @@ test "native-attn kk cap and HC W1 fuse=2 env parsing" {
     try std.testing.expectEqual(@as(usize, 128), parseNativeAttnMaxKkFor("nope", false));
     try std.testing.expectEqual(@as(usize, 512), parseNativeAttnMaxKk(""));
     try std.testing.expectEqual(@as(usize, 512), parseNativeAttnMaxKk("-1"));
+    // TF_DS_NATIVE_ATTN_MAX_KK A/B without recompiling: the override wins on both head splits (defaults
+    // above stay 512 / 128 until a live 2x GB300 run moves them)
+    try std.testing.expectEqual(@as(usize, 256), parseNativeAttnMaxKkFor("256", true));
+    try std.testing.expectEqual(@as(usize, 256), parseNativeAttnMaxKkFor("256", false));
+    try std.testing.expectEqual(@as(usize, 512), parseNativeAttnMaxKkFor("512", false));
     try std.testing.expect(parseHcW1FuseCollapse("2"));
     try std.testing.expect(!parseHcW1FuseCollapse(null));
     try std.testing.expect(!parseHcW1FuseCollapse("1"));

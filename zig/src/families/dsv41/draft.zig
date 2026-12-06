@@ -499,6 +499,22 @@ pub const Drafter = struct {
         }
     }
 
+    /// absorb's per-stage kv norm-ropes of `rows` rows into each stage's ring plane `rings[j]` (ring_rows rows
+    /// a plane) at dr.arows: TF_DS_ABSORB_FUSE (default on) runs them as one PDL launch (kvNormRopeMulti, the
+    /// FP8 path's CUDA kv body at its own geometry) on fp8_mxfp4 at the fused shapes; =0, EXL3, or an off-shape
+    /// keeps the launch-a-stage loop. dr.ao (shared, unread) ends with the last stage's rows either way.
+    fn absorbKeys(dr: *Drafter, e: *const Engine, rings: [max_stages]u64, ring_rows: usize, rows: usize) !void {
+        const S = dr.ds.blocks.len;
+        if (ops_mod.absorb_fuse and e.c.quant == .fp8_mxfp4 and S > 0 and S <= 4 and ops_mod.Ops.kvFusedOk(e.c.head_dim, e.c.rope_dim)) {
+            var a: ops_mod.Ops.KvNormRopeMulti = .{ .cos = e.plain.cos, .sin = e.plain.sin, .pos = dr.apos, .slot_of = dr.arows, .out = dr.ao, .eps = e.c.eps, .d = @intCast(e.c.head_dim), .rd = @intCast(e.c.rope_dim), .quant = 1, .out_stage = @intCast(S - 1) };
+            for (dr.ds.blocks, 0..) |lay, j| a.stages[j] = .{ .y = dr.ak[j], .w = lay.kv_norm, .ring = rings[j] };
+            return e.ops.kvNormRopeMulti(e.s, a, rows, S);
+        }
+        for (dr.ds.blocks, 0..) |lay, j| {
+            try tri_norm.kvNormRope(e.t, dr.ak[j], lay.kv_norm, e.plain.cos, e.plain.sin, dr.apos, rings[j], ring_rows, dr.arows, e.c.eps, true, e.c.rope_dim, dr.ao, rows, e.c.head_dim);
+        }
+    }
+
     /// Drafter.absorb into slot `slot`'s view: the target's taps rows of positions start .. start + n - 1 (bf16
     /// [n, taps * D], contiguous) into every stage's ring, the last ring rows of them: main_x = RMSNorm(main_proj @
     /// taps), each stage's wkv of it normed and roped into its ring row (position % ring).
@@ -516,9 +532,9 @@ pub const Drafter = struct {
         try prompt.upload(e, dr.apos, &pos, keep * 8);
         try prompt.upload(e, dr.arows, &rows, keep * 8);
         try dr.mainKeys(e, ch, taps + (n - keep) * dr.taps_w * 2, keep);
-        for (dr.ds.blocks, 0..) |lay, j| {
-            try tri_norm.kvNormRope(e.t, dr.ak[j], lay.kv_norm, e.plain.cos, e.plain.sin, dr.apos, pool.view(j, slot), pool.ring, dr.arows, e.c.eps, true, e.c.rope_dim, dr.ao, keep, e.c.head_dim);
-        }
+        var views: [max_stages]u64 = @splat(0);
+        for (0..dr.ds.blocks.len) |j| views[j] = pool.view(j, slot);
+        try dr.absorbKeys(e, views, pool.ring, keep);
         pool.absorbed[slot] = start + n;
     }
 
@@ -549,9 +565,7 @@ pub const Drafter = struct {
         try prompt.upload(e, dr.apos, &pos, n * 8);
         try prompt.upload(e, dr.arows, &rows, n * 8);
         try dr.mainKeys(e, ch, if (tiled) items[0].taps else dr.at, n);
-        for (dr.ds.blocks, 0..) |lay, j| {
-            try tri_norm.kvNormRope(e.t, dr.ak[j], lay.kv_norm, e.plain.cos, e.plain.sin, dr.apos, pool.rings[j], pool.slots * pool.ring, dr.arows, e.c.eps, true, e.c.rope_dim, dr.ao, n, e.c.head_dim);
-        }
+        try dr.absorbKeys(e, pool.rings, pool.slots * pool.ring, n);
     }
 
     /// main_x = RMSNorm(main_proj @ taps) of n rows, then every stage's wkv of it (stage_kv: one group).
@@ -701,6 +715,13 @@ pub const Drafter = struct {
         const rank = c.markov_rank;
         const w = d + rank;
         try e.d.check(e.d.api.cuMemsetD8Async(ch.invalid, 0, 4, e.s.handle), "cuMemsetD8Async");
+        if (ops_mod.conf_fuse and steps <= n) {
+            // TF_DS_CONF_FUSE (default on): the gathers, widenings, copies and xv below (2 * N + 4 launches)
+            // as one launch; embs and ch.invalid keep their bytes, conf the same dot in a fixed tree order
+            // (not cuBLAS's, so the last ulps can differ). =0 restores the chain.
+            try e.ops.dsparkConf(e.s, dr.xc, dr.ds.markov_embed, dr.out, dr.confw, dr.conf, dr.embs, ch.invalid, N, steps, n, ts, d, rank, c.vocab);
+            return;
+        }
         for (0..N) |i| {
             try e.ops.gatherRows(e.s, dr.ds.markov_embed, c.vocab, dr.out + i * ts * 8, dr.embs + i * steps * rank * 2, rank * 2, steps, ch.invalid);
             try e.ops.toF32(e.s, dr.xc + i * n * d * 2, dr.xcf + i * steps * d * 4, steps * d);
