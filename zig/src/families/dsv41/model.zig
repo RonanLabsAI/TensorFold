@@ -234,9 +234,10 @@ pub const Model = struct {
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
-        m.round_ms = o.round_ms orelse &draft.round_ms;
+        const gb300_costs = o.round_ms == null and c.quant == .fp8_mxfp4 and o.world == 2;
+        m.round_ms = o.round_ms orelse if (gb300_costs) &draft.gb300_fp8_round_ms else &draft.round_ms;
         if (m.round_ms.len == 0) return error.BadRoundMs;
-        m.draft_ms = o.draft_ms orelse draft.draft_ms;
+        m.draft_ms = o.draft_ms orelse if (gb300_costs) draft.gb300_fp8_draft_ms else draft.draft_ms;
         m.stream = try cuda.Stream.init(d, true);
         errdefer m.stream.deinit();
 
