@@ -149,8 +149,8 @@ pub fn weightBytesWith(io: std.Io, dir: []const u8, drafts: bool) u64 {
         defer arena.deinit();
         if (Config.read(arena.allocator(), io, dir)) |cfg| {
             if (cfg.quant == .fp8_mxfp4) {
-                const host_layers = @min(weights.hostExpertLayers(world, .fp8_mxfp4), cfg.layers);
-                return total -| (@as(u64, host_layers) * weights.mxfp4_layer_bytes_w1);
+                const hp = weights.hostPlan(world, .fp8_mxfp4, cfg.layers, cfg.experts, drafts);
+                return total -| hp.overflowBytesW1(cfg.layers, cfg.experts);
             }
         } else |_| {}
     }

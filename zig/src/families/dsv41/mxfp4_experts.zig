@@ -13,14 +13,22 @@ pub const bn_dec = 32; // output columns per CTA for decode BN=32 HALF_M FP32 MM
 pub const Kernels = struct {
     module: cuda.Module,
     group_decode: cuda.Function,
+    group_decode_split: cuda.Function,
     group_count: cuda.Function,
     group_prefix: cuda.Function,
+    group_prefix_split: cuda.Function,
     group_place: cuda.Function,
     gu_m8: cuda.Function,
     dn_m8: cuda.Function,
     dn_m8_n4: cuda.Function,
     gu_m16: cuda.Function,
     dn_m16: cuda.Function,
+    gu_m8_split: cuda.Function,
+    dn_m8_split: cuda.Function,
+    gu_m16_split: cuda.Function,
+    dn_m16_split: cuda.Function,
+    gu_r2_split: cuda.Function,
+    dn_r2_split: cuda.Function,
     gu_r1: cuda.Function,
     gu_r2: cuda.Function,
     dn_r1: cuda.Function,
@@ -38,14 +46,22 @@ pub const Kernels = struct {
         return .{
             .module = mod,
             .group_decode = try mod.function("tf_dsv41_mxfp4_group_decode"),
+            .group_decode_split = try mod.function("tf_dsv41_mxfp4_group_decode_split"),
             .group_count = try mod.function("tf_dsv41_mxfp4_group_count"),
             .group_prefix = try mod.function("tf_dsv41_mxfp4_group_prefix"),
+            .group_prefix_split = try mod.function("tf_dsv41_mxfp4_group_prefix_split"),
             .group_place = try mod.function("tf_dsv41_mxfp4_group_place"),
             .gu_m8 = try mod.function("tf_dsv41_mxfp4_gu_m8"),
             .dn_m8 = try mod.function("tf_dsv41_mxfp4_dn_m8"),
             .dn_m8_n4 = try mod.function("tf_dsv41_mxfp4_dn_m8_n4"),
             .gu_m16 = try mod.function("tf_dsv41_mxfp4_gu_m16"),
             .dn_m16 = try mod.function("tf_dsv41_mxfp4_dn_m16"),
+            .gu_m8_split = try mod.function("tf_dsv41_mxfp4_gu_m8_split"),
+            .dn_m8_split = try mod.function("tf_dsv41_mxfp4_dn_m8_split"),
+            .gu_m16_split = try mod.function("tf_dsv41_mxfp4_gu_m16_split"),
+            .dn_m16_split = try mod.function("tf_dsv41_mxfp4_dn_m16_split"),
+            .gu_r2_split = try mod.function("tf_dsv41_mxfp4_gu_r2_split"),
+            .dn_r2_split = try mod.function("tf_dsv41_mxfp4_dn_r2_split"),
             .gu_r1 = try mod.function("tf_dsv41_mxfp4_gu_r1"),
             .gu_r2 = try mod.function("tf_dsv41_mxfp4_gu_r2"),
             .dn_r1 = try mod.function("tf_dsv41_mxfp4_dn_r1"),
@@ -183,34 +199,66 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         try par_join.?.record(sh_stream);
     }
 
-    // 1. Parallel single-CTA deterministic grouping (supports P <= 512)
-    a = .{};
-    a.add(pick);
-    for ([_]usize{ r, slots, top_k, e }) |v| i32a(&a, v);
-    for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members }) |v| a.add(v);
-    try cuda.launch.launch(k.group_decode, .{ .grid = .{ .x = 1 }, .block = .{ .x = 512 }, .pdl = true }, s, &a);
+    if (mx.host_e > 0) {
+        // 1. Split decode grouping: Grace NVLink-C2C host experts FIRST, HBM3e experts AFTER (100% overlap!)
+        a = .{};
+        a.add(pick);
+        for ([_]usize{ r, slots, top_k, e }) |v| i32a(&a, v);
+        a.add(mx.expert_slot);
+        i32a(&a, mx.hbm_e);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members }) |v| a.add(v);
+        try cuda.launch.launch(k.group_decode_split, .{ .grid = .{ .x = 1 }, .block = .{ .x = 512 }, .pdl = true }, s, &a);
 
-    // 2. Routed MXFP4 gate+up+SwiGLU: BN=32 FP32 MMA (72-reg gu_m8 for R<=8, single-pass gu_m16 for R>8 Zipfian hot experts)
-    a = .{};
-    a.add(x);
-    i32a(&a, x_stride);
-    i32a(&a, top_k);
-    for ([_]u64{ mx.w1_codes, mx.w1_scales, mx.w3_codes, mx.w3_scales }) |v| a.add(v);
-    for ([_]usize{ d, i }) |v| i32a(&a, v);
-    a.add(limit);
-    for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.xd }) |v| a.add(v);
-    const gu_fn = if (r <= 8) k.gu_m8 else k.gu_m16;
-    try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+        // 2. Unified split HBM3e + Grace NVLink-C2C 512B-coalesced SMEM gate+up+SwiGLU
+        a = .{};
+        a.add(x);
+        i32a(&a, x_stride);
+        i32a(&a, top_k);
+        for ([_]u64{ mx.w1_codes, mx.w1_scales, mx.w3_codes, mx.w3_scales, mx.host_w1_codes, mx.host_w1_scales, mx.host_w3_codes, mx.host_w3_scales }) |v| a.add(v);
+        for ([_]usize{ mx.hbm_e, d, i }) |v| i32a(&a, v);
+        a.add(limit);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.xd }) |v| a.add(v);
+        const gu_fn = if (r <= 8) k.gu_m8_split else k.gu_m16_split;
+        try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
 
-    // 3. Routed MXFP4 down: BN=32 FP32 MMA (42-reg dn_m8 for R<=8, single-pass dn_m16 for R>8 Zipfian hot experts)
-    a = .{};
-    a.add(sc.xd);
-    a.add(mx.w2_codes);
-    a.add(mx.w2_scales);
-    for ([_]usize{ i, d }) |v| i32a(&a, v);
-    for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
-    const dn_fn = if (r <= 8) k.dn_m8 else k.dn_m16;
-    try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+        // 3. Unified split HBM3e + Grace NVLink-C2C 512B-coalesced SMEM down
+        a = .{};
+        a.add(sc.xd);
+        for ([_]u64{ mx.w2_codes, mx.w2_scales, mx.host_w2_codes, mx.host_w2_scales }) |v| a.add(v);
+        for ([_]usize{ mx.hbm_e, i, d }) |v| i32a(&a, v);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
+        const dn_fn = if (r <= 8) k.dn_m8_split else k.dn_m16_split;
+        try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+    } else {
+        // 1. Parallel single-CTA deterministic grouping (supports P <= 512)
+        a = .{};
+        a.add(pick);
+        for ([_]usize{ r, slots, top_k, e }) |v| i32a(&a, v);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members }) |v| a.add(v);
+        try cuda.launch.launch(k.group_decode, .{ .grid = .{ .x = 1 }, .block = .{ .x = 512 }, .pdl = true }, s, &a);
+
+        // 2. Routed MXFP4 gate+up+SwiGLU: BN=32 FP32 MMA (72-reg gu_m8 for R<=8, single-pass gu_m16 for R>8 Zipfian hot experts)
+        a = .{};
+        a.add(x);
+        i32a(&a, x_stride);
+        i32a(&a, top_k);
+        for ([_]u64{ mx.w1_codes, mx.w1_scales, mx.w3_codes, mx.w3_scales }) |v| a.add(v);
+        for ([_]usize{ d, i }) |v| i32a(&a, v);
+        a.add(limit);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.xd }) |v| a.add(v);
+        const gu_fn = if (r <= 8) k.gu_m8 else k.gu_m16;
+        try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+
+        // 3. Routed MXFP4 down: BN=32 FP32 MMA (42-reg dn_m8 for R<=8, single-pass dn_m16 for R>8 Zipfian hot experts)
+        a = .{};
+        a.add(sc.xd);
+        a.add(mx.w2_codes);
+        a.add(mx.w2_scales);
+        for ([_]usize{ i, d }) |v| i32a(&a, v);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
+        const dn_fn = if (r <= 8) k.dn_m8 else k.dn_m16;
+        try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
+    }
 
     // 4. Shared sequential fallback when no parallel stream is attached (e.g., DSpark draft pass or small prompt chunks)
     if (par_s == null) {
@@ -273,38 +321,73 @@ pub fn prompt(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: *const c
     a.add(sc.counts);
     try cuda.launch.launch(k.group_count, .{ .grid = .{ .x = @intCast(e) }, .block = .{ .x = 256 } }, s, &a);
 
-    a = .{};
-    a.add(sc.counts);
-    i32a(&a, e);
-    for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.expert_off }) |v| a.add(v);
-    try cuda.launch.launch(k.group_prefix, .{ .grid = .{ .x = 1 }, .block = .{ .x = 32 } }, s, &a);
+    if (mx.host_e > 0) {
+        a = .{};
+        a.add(sc.counts);
+        i32a(&a, e);
+        a.add(mx.expert_slot);
+        i32a(&a, mx.hbm_e);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.expert_off }) |v| a.add(v);
+        try cuda.launch.launch(k.group_prefix_split, .{ .grid = .{ .x = 1 }, .block = .{ .x = 32 } }, s, &a);
 
-    a = .{};
-    a.add(pick);
-    for ([_]usize{ r, slots, top_k }) |v| i32a(&a, v);
-    for ([_]u64{ sc.counts, sc.expert_off, sc.members }) |v| a.add(v);
-    try cuda.launch.launch(k.group_place, .{ .grid = .{ .x = @intCast(e) }, .block = .{ .x = 256 } }, s, &a);
+        a = .{};
+        a.add(pick);
+        for ([_]usize{ r, slots, top_k }) |v| i32a(&a, v);
+        for ([_]u64{ sc.counts, sc.expert_off, sc.members }) |v| a.add(v);
+        try cuda.launch.launch(k.group_place, .{ .grid = .{ .x = @intCast(e) }, .block = .{ .x = 256 } }, s, &a);
 
-    // 2. Routed MXFP4 gate+up+SwiGLU (SK = 1, r2 -> 32 rows per loop iteration)
-    a = .{};
-    a.add(x);
-    i32a(&a, x_stride);
-    i32a(&a, top_k);
-    for ([_]u64{ mx.w1_codes, mx.w1_scales, mx.w3_codes, mx.w3_scales }) |v| a.add(v);
-    for ([_]usize{ d, i, p, 1 }) |v| i32a(&a, v);
-    a.add(limit);
-    i32a(&a, 1);
-    for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, 0, 0, sc.xd }) |v| a.add(v);
-    try cuda.launch.launch(k.gu_r2, .{ .grid = .{ .x = @intCast(e), .y = @intCast(i / bn), .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+        // 2. Unified split routed MXFP4 gate+up+SwiGLU (r2, BN=32)
+        a = .{};
+        a.add(x);
+        i32a(&a, x_stride);
+        i32a(&a, top_k);
+        for ([_]u64{ mx.w1_codes, mx.w1_scales, mx.w3_codes, mx.w3_scales, mx.host_w1_codes, mx.host_w1_scales, mx.host_w3_codes, mx.host_w3_scales }) |v| a.add(v);
+        for ([_]usize{ mx.hbm_e, d, i }) |v| i32a(&a, v);
+        a.add(limit);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.xd }) |v| a.add(v);
+        try cuda.launch.launch(k.gu_r2_split, .{ .grid = .{ .x = @intCast(e), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 } }, s, &a);
 
-    // 3. Routed MXFP4 down (r2)
-    a = .{};
-    a.add(sc.xd);
-    a.add(mx.w2_codes);
-    a.add(mx.w2_scales);
-    for ([_]usize{ i, d, 1 }) |v| i32a(&a, v);
-    for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
-    try cuda.launch.launch(k.dn_r2, .{ .grid = .{ .x = @intCast(e), .y = @intCast(d / bn) }, .block = .{ .x = 128 } }, s, &a);
+        // 3. Unified split routed MXFP4 down (r2, BN=32; host weights loaded once into SMEM per CTA!)
+        a = .{};
+        a.add(sc.xd);
+        for ([_]u64{ mx.w2_codes, mx.w2_scales, mx.host_w2_codes, mx.host_w2_scales }) |v| a.add(v);
+        for ([_]usize{ mx.hbm_e, i, d }) |v| i32a(&a, v);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
+        try cuda.launch.launch(k.dn_r2_split, .{ .grid = .{ .x = @intCast(e), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 } }, s, &a);
+    } else {
+        a = .{};
+        a.add(sc.counts);
+        i32a(&a, e);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.expert_off }) |v| a.add(v);
+        try cuda.launch.launch(k.group_prefix, .{ .grid = .{ .x = 1 }, .block = .{ .x = 32 } }, s, &a);
+
+        a = .{};
+        a.add(pick);
+        for ([_]usize{ r, slots, top_k }) |v| i32a(&a, v);
+        for ([_]u64{ sc.counts, sc.expert_off, sc.members }) |v| a.add(v);
+        try cuda.launch.launch(k.group_place, .{ .grid = .{ .x = @intCast(e) }, .block = .{ .x = 256 } }, s, &a);
+
+        // 2. Routed MXFP4 gate+up+SwiGLU (SK = 1, r2 -> 32 rows per loop iteration)
+        a = .{};
+        a.add(x);
+        i32a(&a, x_stride);
+        i32a(&a, top_k);
+        for ([_]u64{ mx.w1_codes, mx.w1_scales, mx.w3_codes, mx.w3_scales }) |v| a.add(v);
+        for ([_]usize{ d, i, p, 1 }) |v| i32a(&a, v);
+        a.add(limit);
+        i32a(&a, 1);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, 0, 0, sc.xd }) |v| a.add(v);
+        try cuda.launch.launch(k.gu_r2, .{ .grid = .{ .x = @intCast(e), .y = @intCast(i / bn), .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+
+        // 3. Routed MXFP4 down (r2)
+        a = .{};
+        a.add(sc.xd);
+        a.add(mx.w2_codes);
+        a.add(mx.w2_scales);
+        for ([_]usize{ i, d, 1 }) |v| i32a(&a, v);
+        for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
+        try cuda.launch.launch(k.dn_r2, .{ .grid = .{ .x = @intCast(e), .y = @intCast(d / bn) }, .block = .{ .x = 128 } }, s, &a);
+    }
 
     // 4. Shared FP8 expert via fast FP8->BF16 dequant + cuBLAS BF16 GEMM
     try fp8_linear.prefill(fp8k, blas, s, ws_w, mx.sh_w1, x, x_stride, sc.g_sh, false, i, r);
