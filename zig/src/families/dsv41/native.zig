@@ -20,9 +20,17 @@
 //!   TF_DS_DUMP_EXPERT_COUNTS=PATH               count each layer's routed expert activations into PATH (the
 //!                                               profile format), rewritten every 2 s
 //!   TF_DS_MXFP4_SC=0                            the pre-swap-AB MXFP4 decode kernels (same results, slower)
+//!   TF_DS_MXFP4_V15=0                           disable Grace/HBM CTA interleave on Grace-split MXFP4 MoE
+//!   TF_DS_MXFP4_V16=0                           disable sm_103a scaled E2M1 decode & multi-tile down MXFP4 MoE
 //!   TF_DS_MXFP4_TC=1                            the routed MXFP4 decode on tcgen05 block-scaled tensor cores (sm_103a:
 //!                                               E2M1 weights x E4M3 activations; other numerics, slower on GB300)
-//!   TF_DS_HOT_SWAP=1|count                      TF_TP_WORLD=1: move hot Grace experts into HBM3e (and cold ones out)
+//!   TF_DS_CONF_FUSE=0, TF_DS_QKV_FUSE=0, TF_DS_ABSORB_FUSE=0, TF_DS_ENGRAM_FUSE=0
+//!                                               opt out of V15/V16 DSpark confidence, q_norm+kvNormRope, multi-stage
+//!                                               absorb, or early-Engram gather fusions (all default on)
+//!   TF_DS_NATIVE_IDX=0, TF_DS_NATIVE_DEC_IDX=0  opt out of native sm_103a prompt/decode indexer scoring (default on)
+//!   TF_DS_NATIVE_HC=1                           opt in to native single-launch HC post+collapse (default off)
+//!   TF_RDMA_CHUNKS=2|3|4                        override adaptive 2-chunk (>=320 KiB) / 4-chunk (>=640 KiB) RDMA
+//!   TF_DS_HOT_SWAP=0|1|count                    TF_TP_WORLD=1 (default on): move hot Grace experts into HBM3e (and cold ones out)
 //!                                               between decode rounds, results unchanged (count: only count each
 //!                                               layer's Grace share); TF_DS_HOT_SWAP_PERIOD rounds between a layer's
 //!                                               swap plans (64), TF_DS_HOT_SWAP_STATS=PATH the counts every 2 s
