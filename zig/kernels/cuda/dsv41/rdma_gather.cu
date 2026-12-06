@@ -148,7 +148,7 @@ __device__ __forceinline__ void stage(const float4* __restrict__ src, int n4,
         }
         if (probe) {
             probe[0] += now_ns() - t0;
-            probe[4 + (q & 1)] = now_ns();
+            probe[4 + slot] = now_ns();
         }
     }
     if (own_dst) {
@@ -245,7 +245,7 @@ static __device__ __forceinline__ void collect(const float4* __restrict__ own,
     if (probe && blockIdx.x == 0) {
         __syncthreads();
         if (threadIdx.x == 0) {
-            probe[1] += t2 - probe[4 + (q & 1)];
+            probe[1] += t2 - probe[4 + slot];
             probe[2] += now_ns() - t2;
             probe[3] += 1;
         }
@@ -318,7 +318,7 @@ extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect
     if (probe && blockIdx.x == 0) {
         __syncthreads();
         if (threadIdx.x == 0) {
-            probe[1] += t2 - probe[4 + (q & 1)];
+            probe[1] += t2 - probe[4 + slot];
             probe[2] += now_ns() - t2;
             probe[3] += 1;
         }
@@ -365,7 +365,7 @@ static __device__ __forceinline__ void collect_bf16(const float* own,
     if (probe && blockIdx.x == 0) {
         __syncthreads();
         if (threadIdx.x == 0) {
-            probe[1] += t2 - probe[4 + (q & 1)];
+            probe[1] += t2 - probe[4 + slot];
             probe[2] += now_ns() - t2;
             probe[3] += 1;
         }

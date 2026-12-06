@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 #include <stdint.h>
 #include <limits.h>
 
@@ -1154,9 +1155,40 @@ __device__ __forceinline__ int attn_smem_col(int key, int col) {
     return col ^ ((key & 7) * 8);
 }
 
+// Four threads own one key. Each packed vector feeds both halves of the BF16 tile.
+__device__ __forceinline__ void attn_stage_comp128(const SparseDecode& a, int64_t cb, int64_t pick_lane,
+                                                  __nv_bfloat16* kv, int* valid) {
+    const int key = threadIdx.x / 4;
+    const int vec = threadIdx.x % 4;
+    const int64_t ci = __shfl_sync(0xffffffff, pick_lane, key);
+    if (vec == 0) valid[key] = ci >= 0;
+    for (int d = vec * 8; d < 64; d += 32) {
+        auto* lo = reinterpret_cast<uint32_t*>(kv + key * 128 + attn_smem_col(key, d));
+        auto* hi = lo + 32;
+        if (ci < 0) {
+            *reinterpret_cast<uint4*>(lo) = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(hi) = make_uint4(0, 0, 0, 0);
+        } else {
+            const int64_t row = cb + ci;
+            const uint64_t packed = *reinterpret_cast<const uint64_t*>(a.comp + row * 64 + d);
+            const uint32_t sl = a.csc[row * 8 + d / 16];
+            const uint32_t sh = a.csc[row * 8 + d / 16 + 4];
+            const uint32_t scale_lo = e4m3x2_to_bf16x2(sl | (sl << 8));
+            const uint32_t scale_hi = e4m3x2_to_bf16x2(sh | (sh << 8));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t pair = packed >> (j * 16);
+                lo[j] = mul2(e2m1x2_to_bf16x2((pair & 15) | ((pair >> 4) & 240)), scale_lo);
+                hi[j] = mul2(e2m1x2_to_bf16x2(((pair >> 4) & 15) | ((pair >> 8) & 240)), scale_hi);
+            }
+        }
+    }
+}
+
 template<int HD>
 __device__ __forceinline__ void attn_stage(const SparseDecode& a, int block, int row, int64_t pos,
-                                          int last_slot, int64_t wb, int64_t cb, __nv_bfloat16* kv, int* valid) {
+                                          int last_slot, int64_t wb, int64_t cb,
+                                          __nv_bfloat16* kv, int* valid) {
     constexpr int vecs = HD / 8;
     const int tid = threadIdx.x;
     const bool window = block < a.window / ATTN_KEYS;
@@ -1259,8 +1291,21 @@ __device__ __forceinline__ void attn_decode(const SparseDecode& a, __nv_bfloat16
         float mi[2] = {-1e30f, -1e30f};
         float li[2] = {};
         for (int block = split; block < blocks; block += m.splits) {
-            if (block < a.window / ATTN_KEYS && pos - a.window + (block + 1) * ATTN_KEYS < 0) continue;
-            attn_stage<HD>(a, block, row, pos, last_slot, wb, cb, kv, valid);
+            int64_t pick_lane = -1;
+            if (block < a.window / ATTN_KEYS) {
+                if (pos - a.window + (block + 1) * ATTN_KEYS < 0) continue;
+            } else {
+                // Every warp votes on the same picks, so no CTA barrier is needed to skip a tile.
+                const int pick = block * ATTN_KEYS - a.window + lane;
+                pick_lane = pick < a.n_idx ? a.idx[(size_t)row * a.n_idx + pick] : -1;
+                if (!__any_sync(0xffffffff, pick_lane >= 0)) continue;
+            }
+            if constexpr (HD == 128) {
+                if (block >= a.window / ATTN_KEYS) attn_stage_comp128(a, cb, pick_lane, kv, valid);
+                else attn_stage<HD>(a, block, row, pos, last_slot, wb, cb, kv, valid);
+            } else {
+                attn_stage<HD>(a, block, row, pos, last_slot, wb, cb, kv, valid);
+            }
             __syncthreads();
 
             float score[4] = {};
@@ -1360,7 +1405,7 @@ __device__ __forceinline__ void attn_decode(const SparseDecode& a, __nv_bfloat16
             for (int r = 0; r < 2; ++r) {
                 const size_t i = part + g + 8 * r;
                 if (warp == 0 && t == 0) {
-                    m.pm[i] = mi[r];
+                    m.pm[i] = li[r] == 0.0f ? -CUDART_INF_F : mi[r];
                     m.pl[i] = li[r];
                 }
 #pragma unroll
@@ -1380,8 +1425,9 @@ __device__ __forceinline__ void attn_decode(const SparseDecode& a, __nv_bfloat16
 #pragma unroll
             for (int j = 0; j < out_tiles; ++j) {
                 const int d = (j * 4 + warp) * 8 + t;
-                out[d / 2] = attn_rope_pair(attn_divide(merged[j][r * 2], denom),
-                                             attn_divide(merged[j][r * 2 + 1], denom), m, pos, d, HD);
+                out[d / 2] = ml[r] == 0.0f ? __floats2bfloat162_rn(0.0f, 0.0f)
+                    : attn_rope_pair(attn_divide(merged[j][r * 2], denom),
+                                     attn_divide(merged[j][r * 2 + 1], denom), m, pos, d, HD);
             }
         }
     }
@@ -1448,9 +1494,152 @@ tf_dsv41_sparse_attn_merge_rope(dsv41_fp8::SparseMerge m) {
             value.x = attn_merge_value(value.x, block.x, blend);
             value.y = attn_merge_value(value.y, block.y, blend);
         }
-        denom += attn_exp(m.sink[head] - max_score);
         auto* out = reinterpret_cast<__nv_bfloat162*>(m.out + attn_row(row, head, m.rows, m.heads, m.split_heads) * m.hd);
-        out[d / 2] = attn_rope_pair(attn_divide(value.x, denom), attn_divide(value.y, denom), m, m.pos[row], d, m.hd);
+        const bool empty = denom == 0.0f;
+        denom += attn_exp(m.sink[head] - max_score);
+        out[d / 2] = empty ? __floats2bfloat162_rn(0.0f, 0.0f)
+            : attn_rope_pair(attn_divide(value.x, denom), attn_divide(value.y, denom), m, m.pos[row], d, m.hd);
+    }
+    pdl_launch();
+}
+
+namespace dsv41_fp8 {
+
+struct IndexScoreRows {
+    const __nv_bfloat16* q;
+    const uint8_t* k;
+    const uint8_t* scales;
+    const __nv_bfloat16* weights;
+    const int64_t* vis;
+    void* out;
+    int64_t* tmax;
+    int n;
+    int keys;
+};
+
+static_assert(sizeof(IndexScoreRows) == 64, "Zig index score ABI");
+
+__device__ __forceinline__ int64_t index_score_key(float score, int col) {
+    const int bits = score == 0.0f ? 0 : __float_as_int(score);
+    const uint32_t ordered = bits < 0 ? bits ^ 0x7fffffffu : bits;
+    return int64_t((uint64_t(ordered) << 32) | (0xffffffffu - uint32_t(col)));
+}
+
+}  // namespace dsv41_fp8
+
+// One prompt row and 64 columns per CTA. Each warp scores eight keys against all 32 heads.
+extern "C" __global__ void __launch_bounds__(256)
+tf_dsv41_index_score_rows(dsv41_fp8::IndexScoreRows a) {
+    using namespace dsv41_fp8;
+    constexpr int heads = 32, dim = 128, tile = 64, threads = 256;
+    __shared__ __align__(16) __nv_bfloat16 qs[heads * dim], ks[tile * dim];
+    __shared__ int64_t keys[tile];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid / 32;
+    const int row = blockIdx.y;
+    const int first = blockIdx.x * tile;
+    const size_t out = size_t(row) * a.n;
+    const size_t max_out = size_t(row) * gridDim.x + blockIdx.x;
+
+    pdl_wait();
+    const int live = int(max(int64_t(0), min(int64_t(a.n), a.vis[row])));
+    if (first >= live) {
+        if (tid < min(tile, a.n - first)) {
+            const int col = first + tid;
+            if (a.keys) static_cast<int64_t*>(a.out)[out + col] = index_score_key(-CUDART_INF_F, col);
+            else static_cast<float*>(a.out)[out + col] = -CUDART_INF_F;
+        }
+        if (a.tmax && tid == 0) a.tmax[max_out] = index_score_key(-CUDART_INF_F, first);
+        pdl_launch();
+        return;
+    }
+
+    for (int i = tid; i < heads * dim / 8; i += threads) {
+        const int h = i / (dim / 8), d = (i % (dim / 8)) * 8;
+        *reinterpret_cast<uint4*>(qs + h * dim + attn_smem_col(h, d)) =
+            reinterpret_cast<const uint4*>(a.q)[size_t(row) * (heads * dim / 8) + i];
+    }
+    if (a.scales) {
+        for (int i = tid; i < tile * dim / 8; i += threads) {
+            const int k = i / (dim / 8), d = (i % (dim / 8)) * 4;
+            const int col = first + k;
+            const uint32_t code = col < live ? reinterpret_cast<const uint32_t*>(a.k)[(size_t(col) * dim / 2 + d) / 4] : 0;
+            const uint32_t sl = col < live ? a.scales[size_t(col) * (dim / 32) + d / 32] : 127;
+            const uint32_t sh = col < live ? a.scales[size_t(col) * (dim / 32) + 2 + d / 32] : 127;
+            auto* lo = reinterpret_cast<uint32_t*>(ks + k * dim + attn_smem_col(k, d));
+            auto* hi = lo + dim / 4;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const uint32_t pair = code >> (16 * j);
+                lo[j] = mul2(e2m1x2_to_bf16x2((pair & 15) | ((pair >> 4) & 240)), (sl << 7) | (sl << 23));
+                hi[j] = mul2(e2m1x2_to_bf16x2(((pair >> 4) & 15) | ((pair >> 8) & 240)), (sh << 7) | (sh << 23));
+            }
+        }
+    } else {
+        for (int i = tid; i < tile * dim / 8; i += threads) {
+            const int k = i / (dim / 8), d = (i % (dim / 8)) * 8;
+            const int col = first + k;
+            *reinterpret_cast<uint4*>(ks + k * dim + attn_smem_col(k, d)) = col < live
+                ? reinterpret_cast<const uint4*>(a.k)[size_t(col) * (dim / 8) + d / 8]
+                : make_uint4(0, 0, 0, 0);
+        }
+    }
+    __syncthreads();
+
+    const int kh = warp * 8 + (lane & 7);
+    const int qh = lane & 15;
+    const int g = lane / 4;
+    float sums[2][2];
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        float lo[4] = {}, hi[4] = {};
+        const int h = half * 16 + qh;
+#pragma unroll
+        for (int d = 0; d < dim; d += 16) {
+            uint32_t q0, q1, q2, q3, k0, k1;
+            ldmatrix_x4(q0, q1, q2, q3, qs + h * dim + attn_smem_col(h, d + (lane & 16) / 2));
+            ldmatrix_x2(k0, k1, ks + kh * dim + attn_smem_col(kh, d + (lane & 8)));
+            if (d < dim / 2) mma_m16n8k16(lo, q0, q1, q2, q3, k0, k1);
+            else mma_m16n8k16(hi, q0, q1, q2, q3, k0, k1);
+        }
+        const auto* w = a.weights + size_t(row) * heads + half * 16 + g;
+        const float w0 = __bfloat162float(w[0]), w1 = __bfloat162float(w[8]);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float x = __fmul_rn(fmaxf(lo[i] + hi[i], 0.0f), w0);
+            const float y = __fmul_rn(fmaxf(lo[i + 2] + hi[i + 2], 0.0f), w1);
+            // Triton's tree pairs h and h+8, then reduces h mod 8, then joins the two halves.
+            float sum = x + y;
+            sum += __shfl_xor_sync(0xffffffff, sum, 16);
+            sum += __shfl_xor_sync(0xffffffff, sum, 8);
+            sum += __shfl_xor_sync(0xffffffff, sum, 4);
+            sums[half][i] = sum;
+        }
+    }
+    if (g == 0) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int offset = warp * 8 + 2 * (lane & 3) + i;
+            const int col = first + offset;
+            const float score = col < live ? sums[0][i] + sums[1][i] : -CUDART_INF_F;
+            if (a.keys) {
+                const int64_t key = index_score_key(score, col);
+                if (col < a.n) static_cast<int64_t*>(a.out)[out + col] = key;
+                if (a.tmax) keys[offset] = col < a.n ? key : INT64_MIN;
+            } else if (col < a.n) {
+                static_cast<float*>(a.out)[out + col] = score;
+            }
+        }
+    }
+    if (a.tmax) {
+        __syncthreads();
+        if (warp == 0) {
+            int64_t best = max(keys[lane], keys[lane + 32]);
+#pragma unroll
+            for (int i = 16; i > 0; i /= 2) best = max(best, __shfl_xor_sync(0xffffffff, best, i));
+            if (lane == 0) a.tmax[max_out] = best;
+        }
     }
     pdl_launch();
 }

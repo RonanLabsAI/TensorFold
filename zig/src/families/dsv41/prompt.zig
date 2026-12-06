@@ -66,6 +66,7 @@ pub const Arena = struct {
     at: usize = 0, // its next free byte
     used: usize = 0,
     reserved: usize = 0,
+    index_module: ?cuda.Module = null,
 
     const max_blocks = 1024;
     const block: usize = 256 << 20;
@@ -91,6 +92,8 @@ pub const Arena = struct {
     pub fn deinit(a: *Arena) void {
         for (a.blocks[0..a.n]) |*b| b.free();
         a.n = 0;
+        if (a.index_module) |*m| m.unload();
+        a.index_module = null;
     }
 
     pub fn take(a: *Arena, bytes: usize) !u64 {
@@ -277,6 +280,7 @@ pub const Chunk = struct {
     iq4: u64 = 0, // bf16 [cap, index_heads * index_head_dim]: fp4_qd's bytes
     wl: u64 = 0, // fp32 [cap, index_heads]
     iw: u64 = 0, // bf16 [cap, index_heads]: the heads' weights
+    index_score: ?cuda.Function = null,
     vis: u64 = 0, // int64 [cap]: compressed entries a row sees
     vis_blk: u64 = 0, // int64 [cap]: an indexer row block's vis when its view of vis is not 16-byte aligned
     keys: u64 = 0, // int64 [rows of a block, n_comp]: at most key_elems
@@ -375,6 +379,7 @@ pub const Chunk = struct {
         }
         var rg: Regions = .{ .on = alias };
         var ch: Chunk = undefined;
+        ch.index_score = try loadIndexScore(e, a);
         ch.spans = &.{};
         ch.img_rows = 0;
         ch.cap = cap;
@@ -1491,10 +1496,10 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
             try tri_index.indexKeysCand(e.t, q, k, wb, vr, n_comp_end, ch.cblk + r0 * nblk * 4, nblk, nblk, cb, null, ch.keys, m, ih, id);
             try tri_index.topkSelect(e.t, ch.keys, nblk * cb, kk, vr, out, torch_topk, m, nblk * cb);
         } else if (keyed) {
-            try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.keys, null, true, ch.tmax, false, m, ih, id);
+            try indexScore(e, ch.index_score, q, k, wb, vr, n_comp_end, ch.keys, true, ch.tmax, m);
             try tri_index.topkSelectPruned(e.t, ch.keys, n_comp_end, ch.tmax, kk, vr, out, ch.pbufs, torch_topk, m, n_comp_end);
         } else {
-            try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.score, null, false, null, false, m, ih, id);
+            try indexScore(e, ch.index_score, q, k, wb, vr, n_comp_end, ch.score, false, null, m);
             const mrows = ch.pool + r0 * ch.pool_ms;
             if (pooled and li == c.candidate_source) {
                 try e.ops.blockMax(e.s, ch.score, n_comp_end, n_comp_end, cb, vr, ch.bmax, nbk, m);
@@ -1514,6 +1519,20 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     sh.kk = kk;
 }
 
+fn loadIndexScore(e: *const Engine, a: *Arena) !?cuda.Function {
+    if (e.c.index_heads != 32 or e.c.index_head_dim != 128) return null;
+    if (e.fp8) |fp8| return fp8.index_score_rows;
+    if (!fp8_linear.nativeIndexEnabled() or !cuda.kernels.available or
+        try e.ops.topk_i64.attribute(.binary_version) != 103) return null;
+    if (a.index_module == null) a.index_module = try cuda.Module.load(e.d, cuda.kernels.dsv41_fp8);
+    return fp8_linear.indexScoreKernel(a.index_module.?);
+}
+
+fn indexScore(e: *const Engine, native: ?cuda.Function, q: u64, k: tri_index.IndexK, w: u64, vis: u64, n: usize, out: u64, keys: bool, tmax: ?u64, rows: usize) !void {
+    if (native) |f| return fp8_linear.indexScoreRows(f, e.s, q, k, w, vis, n, out, keys, tmax, rows);
+    try tri_index.indexScore(e.t, q, k, w, vis, n, out, null, keys, tmax, false, rows, e.c.index_heads, e.c.index_head_dim);
+}
+
 /// TF_DS_IDX_SPLIT's keyed selection on this node (idx_split.zig): its columns' k largest keys a row in the served row
 /// blocks of rb rows, every node's over NCCL into ch.keys, and the k largest of those into cidx.
 fn splitKeyed(e: *const Engine, ch: *Chunk, k: tri_index.IndexK, n_comp_end: usize, kk: usize, ratio: usize, rb: usize, top: tri_index.TopK) !void {
@@ -1526,7 +1545,19 @@ fn splitKeyed(e: *const Engine, ch: *Chunk, k: tri_index.IndexK, n_comp_end: usi
     if (n > vis_host.len) return error.ChunkTooLong;
     for (0..n) |i| vis_host[i] = idx_split.nodeVis((ch.start + i + 1) / ratio, sp);
     try upload(e, ch.split_vis, &vis_host, n * 8);
-    try idx_split.nodeTop(e.t, e.ops, e.s, ch.iq4, k, ch.iw, ch.split_vis, ch.vis_blk, sp, ch.keys, ch.tmax, ch.pbufs, top, ch.split_top, n, rb, kk, c.index_heads, c.index_head_dim);
+    if (ch.index_score) |f| {
+        if (sp.n < kk) return error.SplitTooNarrow;
+        const node_keys = idx_split.nodeKeys(k, sp.c0, c.index_head_dim);
+        var r0: usize = 0;
+        while (r0 < n) : (r0 += rb) {
+            const m = @min(rb, n - r0);
+            try fp8_linear.indexScoreRows(f, e.s, ch.iq4 + r0 * c.index_heads * c.index_head_dim * 2, node_keys, ch.iw + r0 * c.index_heads * 2, ch.split_vis + r0 * 8, sp.n, ch.keys, true, ch.tmax, m);
+            try tri_index.topKeysPruned(e.t, ch.keys, sp.n, ch.tmax, kk, ch.split_top + r0 * kk * 8, ch.pbufs, top, m, sp.n);
+        }
+        try e.ops.keysRebase(e.s, ch.split_top, kk, kk, sp.n, sp.c0, n);
+    } else {
+        try idx_split.nodeTop(e.t, e.ops, e.s, ch.iq4, k, ch.iw, ch.split_vis, ch.vis_blk, sp, ch.keys, ch.tmax, ch.pbufs, top, ch.split_top, n, rb, kk, c.index_heads, c.index_head_dim);
+    }
     try e.comm.allGather(ch.split_top, ch.keys, n * kk, .i64, e.s);
     try idx_split.merge(e.t, e.ops, e.s, ch.keys, ch.keys + world * n * kk * 8, world, n, kk, ch.vis, ch.cidx, top);
 }
