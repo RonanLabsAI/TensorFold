@@ -1005,14 +1005,24 @@ pub const Model = struct {
     /// its per-layer, per-chunk f16->f32 conversion of [E, D] — the same elementwise values, converted once.
     /// TF_DS_GATE_F_CACHE=0 (or an allocation failure) leaves gate_f 0: moe converts as served.
     fn buildGateF(m: *Model, c: Config) !void {
-        if (!prompt.envOn(std.c.getenv("TF_DS_GATE_F_CACHE"), true)) return;
+        const env = std.c.getenv("TF_DS_GATE_F_CACHE");
+        if (!prompt.envOn(env, true)) return;
         const elems = c.experts * c.hidden;
         var n: usize = 0;
         for (m.w.layers) |lay| if (lay.gate_w != 0) {
             n += 1;
         };
         if (n == 0 or elems == 0) return;
-        var buf = cuda.DeviceBuffer.alloc(m.ctx.d, n * elems * 4) catch |err| {
+        const bytes = n * elems * 4;
+        if (env == null) {
+            var free: usize = 0;
+            var total: usize = 0;
+            if (m.ctx.d.api.cuMemGetInfo_v2(&free, &total) == cuda.abi.success and free < bytes + 4 * 1024 * 1024 * 1024) {
+                std.log.info("dsv41: skipping fp32 gate cache ({d:.1} MiB; free VRAM {d:.2} GiB < 4 GiB headroom)", .{ @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0), @as(f64, @floatFromInt(free)) / (1024.0 * 1024.0 * 1024.0) });
+                return;
+            }
+        }
+        var buf = cuda.DeviceBuffer.alloc(m.ctx.d, bytes) catch |err| {
             std.log.warn("dsv41: fp32 gate cache unavailable ({s}); prompt moe converts per chunk", .{@errorName(err)});
             return;
         };
