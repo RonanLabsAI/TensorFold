@@ -854,8 +854,8 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     const c = e.c;
     const R = rd.r;
     const sl = e.slots();
-    const kc: usize = if (lay.gate_w_bf16 != 0) blk: {
-        // Deterministic cublasLt tcgen05 BF16 (fixed sk=4, ~6 us flat across R=1..128, 0 bit diffs row-invariant!)
+    const kc: usize = if (R > 8 and lay.gate_w_bf16 != 0) blk: {
+        // Deterministic cublasLt tcgen05 BF16 (fixed sk=4, ~6 us flat across R=9..128; R<=8 stays on faster 3.5 us rowmmGate)
         try e.blas.linearBf16Strided(rd.x, c.hidden, lay.gate_w_bf16, rd.gl, c.experts, true, R, c.hidden, c.experts);
         break :blk 0;
     } else if (R > 32 and e.fp8 != null) blk: {

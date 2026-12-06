@@ -110,11 +110,15 @@ const LtState = struct {
     plans: std.AutoHashMapUnmanaged(LtKey, LtPlan) = .empty,
 
     fn open(stream: cuda.Stream, workspace: D, ws_bytes: usize) ?*LtState {
-        var lib = std.DynLib.open("libcublasLt.so.13") catch std.DynLib.open("libcublasLt.so") catch return null;
+        var lib = std.DynLib.open("libcublasLt.so.13") catch std.DynLib.open("libcublasLt.so") catch {
+            std.log.warn("cublasLt: dlopen failed", .{});
+            return null;
+        };
         var api: LtApi = undefined;
         const info = @typeInfo(LtApi).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
             @field(api, name) = lib.lookup(T, name) orelse {
+                std.log.warn("cublasLt: missing symbol {s}", .{name});
                 lib.close();
                 return null;
             };
@@ -132,11 +136,14 @@ const LtState = struct {
             .ws_bytes = ws_bytes,
             .plans = .empty,
         };
-        if (api.cublasLtCreate(&st.handle) != 0) {
+        const rc = api.cublasLtCreate(&st.handle);
+        if (rc != 0) {
+            std.log.warn("cublasLt: cublasLtCreate failed rc={d}", .{rc});
             lib.close();
             std.heap.page_allocator.destroy(st);
             return null;
         }
+        std.log.info("cublasLt: deterministic tcgen05 handle opened (ws={d} MiB)", .{ws_bytes >> 20});
         return st;
     }
 
@@ -359,6 +366,9 @@ pub const Blas = struct {
                 .out_f32 = out_f32,
             };
             if (lt.run(key, w, x, out)) |status| return b.check(status);
+            std.log.warn("cublasLt: FALLBACK to cublasGemmEx m={d} n={d} k={d} ldx={d} ldo={d} f32={}", .{ rows, n, k, ldx, ldo, out_f32 });
+        } else {
+            std.log.warn("cublasLt: NULL handle fallback m={d} n={d} k={d}", .{ rows, n, k });
         }
         const one: f32 = 1;
         const zero: f32 = 0;
@@ -383,6 +393,9 @@ pub const Blas = struct {
                 .out_f32 = out_f32,
             };
             if (lt.run(key, w, x, out)) |status| return b.check(status);
+            std.log.warn("cublasLt: FALLBACK to cublasGemmEx m={d} n={d} k={d} ldx={d} ldo={d} f32={}", .{ rows, n, k, ldx, ldo, out_f32 });
+        } else {
+            std.log.warn("cublasLt: NULL handle fallback m={d} n={d} k={d}", .{ rows, n, k });
         }
         const one: f32 = 1;
         const zero: f32 = 0;

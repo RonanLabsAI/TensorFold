@@ -16,30 +16,115 @@ const span_piece = 64 << 20;
 
 /// Per-layer routed MXFP4 expert buffer size at world == 1 (384 experts * 3 * (2304*2560 + 2304*160)).
 pub const mxfp4_layer_bytes_w1: u64 = 7_219_445_760;
+/// Single routed MXFP4 expert size at world == 1 (18.80 MB).
+pub const mxfp4_expert_bytes_w1: u64 = mxfp4_layer_bytes_w1 / 384;
+/// Embedding table size (`embed.weight`, [129280, 5120] bf16 = 1.233 GiB).
+pub const embed_bytes_w1: u64 = 129_280 * 5_120 * 2;
 
-/// Number of trailing target layers whose MXFP4 routed experts are placed in Grace pinned zero-copy host memory.
-/// Controlled by TF_DS_HOST_EXPERT_LAYERS=N; defaults to 9 (~60.5 GiB) when world == 1 and quant == .fp8_mxfp4.
-pub fn hostExpertLayers(world: u32, quant: @import("config.zig").QuantFormat) usize {
-    if (quant != .fp8_mxfp4) return 0;
+pub const HostExpertPolicy = enum { tail, bias_hi, bias_lo };
+
+pub const HostPlan = struct {
+    whole_layers: usize = 0,
+    per_layer: usize = 0,
+    host_embed: bool = false,
+
+    pub fn hostExpertsForLayer(p: HostPlan, layer_idx: usize, total_layers: usize, n_experts: usize) usize {
+        if (p.whole_layers > 0) return if (layer_idx >= total_layers -| p.whole_layers) n_experts else 0;
+        return @min(p.per_layer, n_experts);
+    }
+
+    pub fn overflowBytesW1(p: HostPlan, total_layers: usize, n_experts: usize) u64 {
+        const exp_bytes: u64 = if (p.whole_layers > 0)
+            @as(u64, @min(p.whole_layers, total_layers)) * mxfp4_layer_bytes_w1
+        else
+            @as(u64, total_layers) * @as(u64, @min(p.per_layer, n_experts)) * mxfp4_expert_bytes_w1;
+        return exp_bytes + (if (p.host_embed) embed_bytes_w1 else 0);
+    }
+};
+
+/// Grace NVLink-C2C pinned zero-copy overflow plan for single-station TP=1 (`fp8-mxfp4`).
+/// Defaults to per-expert split (70 host experts/layer with DSpark drafts or 60 without drafts, plus `embed.weight` in Grace),
+/// tunable via `TF_DS_HOST_EXPERTS_PER_LAYER=N` (per-layer split), `TF_DS_HOST_EXPERT_LAYERS=H` (whole-layer),
+/// and `TF_DS_HOST_EMBED=0|1`.
+pub fn hostPlan(world: u32, quant: @import("config.zig").QuantFormat, layers: usize, n_experts: usize, drafts: bool) HostPlan {
+    if (quant != .fp8_mxfp4) return .{};
+    const host_embed = if (std.c.getenv("TF_DS_HOST_EMBED")) |v| blk: {
+        const s = std.mem.span(v);
+        break :blk if (s.len > 0) !std.mem.eql(u8, s, "0") else (world == 1);
+    } else (world == 1);
     if (std.c.getenv("TF_DS_HOST_EXPERT_LAYERS")) |v| {
         const s = std.mem.span(v);
-        if (s.len > 0) return std.fmt.parseInt(usize, s, 10) catch 0;
+        if (s.len > 0) return .{ .whole_layers = @min(std.fmt.parseInt(usize, s, 10) catch 0, layers), .per_layer = 0, .host_embed = host_embed };
     }
-    return if (world == 1) 9 else 0;
+    if (std.c.getenv("TF_DS_HOST_EXPERTS_PER_LAYER")) |v| {
+        const s = std.mem.span(v);
+        if (s.len > 0) return .{ .whole_layers = 0, .per_layer = @min(std.fmt.parseInt(usize, s, 10) catch 0, n_experts), .host_embed = host_embed };
+    }
+    const default_per_layer: usize = if (drafts) 70 else 60;
+    if (world == 1) return .{ .whole_layers = 0, .per_layer = @min(default_per_layer, n_experts), .host_embed = host_embed };
+    return .{ .host_embed = host_embed };
+}
+
+pub fn hostExpertPolicy() HostExpertPolicy {
+    if (std.c.getenv("TF_DS_HOST_EXPERT_POLICY")) |v| {
+        const s = std.mem.span(v);
+        if (std.mem.eql(u8, s, "tail")) return .tail;
+        if (std.mem.eql(u8, s, "bias_lo")) return .bias_lo;
+        if (std.mem.eql(u8, s, "bias_hi")) return .bias_hi;
+    }
+    return .bias_hi;
+}
+
+/// Maps logical expert id `e in [0, n)` to physical slot: `slot < hbm_e` -> HBM3e[slot], `slot >= hbm_e` -> Host[slot - hbm_e].
+pub fn buildExpertSlots(gpa: std.mem.Allocator, n: usize, host_e: usize, gate_b: ?[]const f32, policy: HostExpertPolicy) ![]u16 {
+    const slots = try gpa.alloc(u16, n);
+    errdefer gpa.free(slots);
+    const hbm_e = n - host_e;
+    if (policy == .tail or host_e == 0 or hbm_e == 0 or gate_b == null or gate_b.?.len != n) {
+        for (0..n) |e| slots[e] = @intCast(e);
+        return slots;
+    }
+    const order = try gpa.alloc(u16, n);
+    defer gpa.free(order);
+    for (0..n) |e| order[e] = @intCast(e);
+    const Ctx = struct {
+        b: []const f32,
+        asc: bool,
+        fn lessThan(ctx: @This(), a: u16, c: u16) bool {
+            const ba = ctx.b[a];
+            const bc = ctx.b[c];
+            if (ba == bc) return a < c;
+            return if (ctx.asc) ba < bc else ba > bc;
+        }
+    };
+    // bias_hi: lowest gate_b (hottest during aux-loss-free balancing) -> HBM [0..hbm_e); highest gate_b (coldest) -> Host [hbm_e..n)
+    // bias_lo: highest gate_b -> HBM [0..hbm_e); lowest gate_b -> Host [hbm_e..n)
+    std.mem.sort(u16, order, Ctx{ .b = gate_b.?, .asc = (policy == .bias_hi) }, Ctx.lessThan);
+    for (order, 0..) |e, slot| slots[e] = @intCast(slot);
+    return slots;
 }
 
 /// An EXL3 linear (is_fp8 == false: trellis words, suh, svh), or an official FP8/BF16 linear (is_fp8 == true:
 /// words = [N, K] E4M3 or BF16 row-major, suh = [N/32, K/32] UE8M0 scale or 0 for BF16, optional cached bf16 [N, K]).
 pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, is_fp8: bool = false, bf16: u64 = 0 };
 
-/// Official DeepSeek-V4.1 MXFP4 routed experts + FP8 shared expert, packed into one contiguous device buffer per layer.
+/// Official DeepSeek-V4.1 MXFP4 routed experts + FP8 shared expert, packed into HBM3e and optional Grace NVLink-C2C buffers.
 pub const Mxfp4Experts = struct {
-    w1_codes: u64, // [E_routed, I, D/2] u8
-    w1_scales: u64, // [E_routed, I, D/32] u8
-    w3_codes: u64, // [E_routed, I, D/2] u8
-    w3_scales: u64, // [E_routed, I, D/32] u8
-    w2_codes: u64, // [E_routed, D, I/2] u8
-    w2_scales: u64, // [E_routed, D, I/32] u8
+    w1_codes: u64, // [hbm_e, I, D/2] u8 (0 when hbm_e == 0)
+    w1_scales: u64, // [hbm_e, I, D/32] u8
+    w3_codes: u64, // [hbm_e, I, D/2] u8
+    w3_scales: u64, // [hbm_e, I, D/32] u8
+    w2_codes: u64, // [hbm_e, D, I/2] u8
+    w2_scales: u64, // [hbm_e, D, I/32] u8
+    host_w1_codes: u64 = 0, // [host_e, I, D/2] u8 in Grace pinned zero-copy host memory
+    host_w1_scales: u64 = 0, // [host_e, I, D/32] u8
+    host_w3_codes: u64 = 0, // [host_e, I, D/2] u8
+    host_w3_scales: u64 = 0, // [host_e, I, D/32] u8
+    host_w2_codes: u64 = 0, // [host_e, D, I/2] u8
+    host_w2_scales: u64 = 0, // [host_e, D, I/32] u8
+    expert_slot: u64 = 0, // [e_routed] u16: slot < hbm_e -> HBM[slot], slot >= hbm_e -> Host[slot - hbm_e]
+    hbm_e: u32 = 0,
+    host_e: u32 = 0,
     sh_w1: Linear, // FP8 [I, D]
     sh_w3: Linear, // FP8 [I, D]
     sh_w2: Linear, // FP8 [D, I]
@@ -233,6 +318,16 @@ const Loader = struct {
         return b.ptr;
     }
 
+    fn uploadHost(L: *Loader, name: []const u8, bytes: []const u8) !u64 {
+        var b = try cuda.DeviceBuffer.allocHostMapped(L.d, bytes.len);
+        errdefer b.free();
+        try b.upload(0, bytes);
+        try L.w.buffers.append(L.gpa, b);
+        try L.w.named.append(L.gpa, .{ .name = try L.gpa.dupe(u8, name), .ptr = b.ptr, .len = bytes.len });
+        L.w.host_bytes += bytes.len;
+        return b.ptr;
+    }
+
     /// The entry's bytes, valid until the next entry() (a view into the span until endSpan).
     fn entry(L: *Loader, key: []const u8) ![]u8 {
         if (L.spanned(key)) |bytes| return bytes;
@@ -313,6 +408,12 @@ const Loader = struct {
         return L.upload(tensor, try L.entry(try plan.plainKey(&kb, tensor, dtype)));
     }
 
+    /// plain(name, dtype) in Grace pinned zero-copy host memory (NVLink-C2C).
+    fn plainHost(L: *Loader, tensor: []const u8, dtype: ?rank_cache.DType) !u64 {
+        var kb: [256]u8 = undefined;
+        return L.uploadHost(tensor, try L.entry(try plan.plainKey(&kb, tensor, dtype)));
+    }
+
     /// plain(name, null) converted from bf16 to fp16 when a checkpoint stores bf16 for a kernel expecting fp16.
     fn plainAsF16(L: *Loader, tensor: []const u8) !u64 {
         var kb: [256]u8 = undefined;
@@ -365,11 +466,13 @@ const Loader = struct {
         };
     }
 
-    /// Official MXFP4 routed experts + FP8 shared expert packed into one contiguous GPU (or Grace host-mapped) buffer per layer.
-    fn expertsMxfp4(L: *Loader, p: []const u8, n: usize, half: [2]usize, gu: [2]usize, dcols: ?[2]usize, d: usize, on_host: bool) !Experts {
+    /// Official MXFP4 routed experts + FP8 shared expert packed into HBM3e and optional Grace NVLink-C2C buffers.
+    fn expertsMxfp4(L: *Loader, p: []const u8, n: usize, half: [2]usize, gu: [2]usize, dcols: ?[2]usize, d: usize, host_e_in: usize, gate_b: ?[]const f32, policy: HostExpertPolicy) !Experts {
         const width = gu[1] - gu[0];
         const down_k = half[1] - half[0];
         const down_n = if (dcols) |dc| dc[1] - dc[0] else d;
+        const host_e = @min(host_e_in, n);
+        const hbm_e = n - host_e;
         var kb: [256]u8 = undefined;
         var nb: [256]u8 = undefined;
 
@@ -402,37 +505,80 @@ const Loader = struct {
         const w1s_one = width * (d / 32);
         const w2c_one = down_n * (down_k / 2);
         const w2s_one = down_n * (down_k / 32);
-        const off_w1c: usize = 0;
-        const off_w1s = std.mem.alignForward(usize, off_w1c + n * w1c_one, 256);
-        const off_w3c = std.mem.alignForward(usize, off_w1s + n * w1s_one, 256);
-        const off_w3s = std.mem.alignForward(usize, off_w3c + n * w1c_one, 256);
-        const off_w2c = std.mem.alignForward(usize, off_w3s + n * w1s_one, 256);
-        const off_w2s = std.mem.alignForward(usize, off_w2c + n * w2c_one, 256);
-        const total = std.mem.alignForward(usize, off_w2s + n * w2s_one, 256);
 
-        var buf = if (on_host) try cuda.DeviceBuffer.allocHostMapped(L.d, total) else try cuda.DeviceBuffer.alloc(L.d, total);
-        errdefer buf.free();
+        const Layout = struct {
+            off_w1c: usize,
+            off_w1s: usize,
+            off_w3c: usize,
+            off_w3s: usize,
+            off_w2c: usize,
+            off_w2s: usize,
+            total: usize,
+
+            fn compute(cnt: usize, w1c: usize, w1s: usize, w2c: usize, w2s: usize) @This() {
+                if (cnt == 0) return .{ .off_w1c = 0, .off_w1s = 0, .off_w3c = 0, .off_w3s = 0, .off_w2c = 0, .off_w2s = 0, .total = 0 };
+                const o1c: usize = 0;
+                const o1s = std.mem.alignForward(usize, o1c + cnt * w1c, 256);
+                const o3c = std.mem.alignForward(usize, o1s + cnt * w1s, 256);
+                const o3s = std.mem.alignForward(usize, o3c + cnt * w1c, 256);
+                const o2c = std.mem.alignForward(usize, o3s + cnt * w1s, 256);
+                const o2s = std.mem.alignForward(usize, o2c + cnt * w2c, 256);
+                const tot = std.mem.alignForward(usize, o2s + cnt * w2s, 256);
+                return .{ .off_w1c = o1c, .off_w1s = o1s, .off_w3c = o3c, .off_w3s = o3s, .off_w2c = o2c, .off_w2s = o2s, .total = tot };
+            }
+        };
+
+        const hbm_lay = Layout.compute(hbm_e, w1c_one, w1s_one, w2c_one, w2s_one);
+        const host_lay = Layout.compute(host_e, w1c_one, w1s_one, w2c_one, w2s_one);
+
+        const slots_u16 = try buildExpertSlots(L.gpa, n, host_e, gate_b, policy);
+        defer L.gpa.free(slots_u16);
+        const slot_dev: u64 = if (host_e > 0)
+            try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.experts.slot", .{p}), std.mem.sliceAsBytes(slots_u16))
+        else
+            0;
+
+        var buf_hbm: ?cuda.DeviceBuffer = if (hbm_e > 0) try cuda.DeviceBuffer.alloc(L.d, hbm_lay.total) else null;
+        errdefer if (buf_hbm) |*b| b.free();
+        var buf_host: ?cuda.DeviceBuffer = if (host_e > 0) try cuda.DeviceBuffer.allocHostMapped(L.d, host_lay.total) else null;
+        errdefer if (buf_host) |*b| b.free();
+
         for (0..n) |e| {
+            const slot: usize = slots_u16[e];
+            const on_host = slot >= hbm_e;
+            const dst = if (on_host) buf_host.? else buf_hbm.?;
+            const lay = if (on_host) host_lay else hbm_lay;
+            const idx = if (on_host) slot - hbm_e else slot;
             const p1 = try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{d}.w1", .{ p, e });
-            try buf.upload(off_w1c + e * w1c_one, try L.entry(try plan.partKey(&kb, p1, gu, null, "w")));
-            try buf.upload(off_w1s + e * w1s_one, try L.entry(try plan.partKey(&kb, p1, gu, null, "ms")));
+            try dst.upload(lay.off_w1c + idx * w1c_one, try L.entry(try plan.partKey(&kb, p1, gu, null, "w")));
+            try dst.upload(lay.off_w1s + idx * w1s_one, try L.entry(try plan.partKey(&kb, p1, gu, null, "ms")));
             const p3 = try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{d}.w3", .{ p, e });
-            try buf.upload(off_w3c + e * w1c_one, try L.entry(try plan.partKey(&kb, p3, gu, null, "w")));
-            try buf.upload(off_w3s + e * w1s_one, try L.entry(try plan.partKey(&kb, p3, gu, null, "ms")));
+            try dst.upload(lay.off_w3c + idx * w1c_one, try L.entry(try plan.partKey(&kb, p3, gu, null, "w")));
+            try dst.upload(lay.off_w3s + idx * w1s_one, try L.entry(try plan.partKey(&kb, p3, gu, null, "ms")));
             const p2 = try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{d}.w2", .{ p, e });
-            try buf.upload(off_w2c + e * w2c_one, try L.entry(try plan.partKey(&kb, p2, dcols, half, "w")));
-            try buf.upload(off_w2s + e * w2s_one, try L.entry(try plan.partKey(&kb, p2, dcols, half, "ms")));
+            try dst.upload(lay.off_w2c + idx * w2c_one, try L.entry(try plan.partKey(&kb, p2, dcols, half, "w")));
+            try dst.upload(lay.off_w2s + idx * w2s_one, try L.entry(try plan.partKey(&kb, p2, dcols, half, "ms")));
         }
-        try L.w.buffers.append(L.gpa, buf);
-        try L.w.named.append(L.gpa, .{ .name = try std.fmt.allocPrint(L.gpa, "{s}.ffn.experts.mxfp4", .{p}), .ptr = buf.ptr, .len = total });
-        if (on_host) L.w.host_bytes += total else L.w.bytes += total;
+
+        if (buf_hbm) |b| {
+            try L.w.buffers.append(L.gpa, b);
+            try L.w.named.append(L.gpa, .{ .name = try std.fmt.allocPrint(L.gpa, "{s}.ffn.experts.mxfp4", .{p}), .ptr = b.ptr, .len = hbm_lay.total });
+            L.w.bytes += hbm_lay.total;
+        }
+        if (buf_host) |b| {
+            try L.w.buffers.append(L.gpa, b);
+            try L.w.named.append(L.gpa, .{ .name = try std.fmt.allocPrint(L.gpa, "{s}.ffn.experts.mxfp4_host", .{p}), .ptr = b.ptr, .len = host_lay.total });
+            L.w.host_bytes += host_lay.total;
+        }
 
         const sh_w1 = try L.linearFp8(try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts.w1", .{p}), gu, null, true);
         const sh_w3 = try L.linearFp8(try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts.w3", .{p}), gu, null, true);
         const sh_w2 = try L.linearFp8(try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts.w2", .{p}), dcols, half, true);
 
+        const hbm_ptr: u64 = if (buf_hbm) |b| b.ptr else 0;
+        const host_ptr: u64 = if (buf_host) |b| b.ptr else 0;
         return .{
-            .trellis = buf.ptr,
+            .trellis = if (hbm_ptr != 0) hbm_ptr else host_ptr,
             .gate_ptr = 0,
             .up_ptr = 0,
             .down_ptr = 0,
@@ -457,12 +603,21 @@ const Loader = struct {
             .shared_down = .{ sh_w2.words, down_n * down_k },
             .rest = null,
             .mxfp4 = .{
-                .w1_codes = buf.ptr + off_w1c,
-                .w1_scales = buf.ptr + off_w1s,
-                .w3_codes = buf.ptr + off_w3c,
-                .w3_scales = buf.ptr + off_w3s,
-                .w2_codes = buf.ptr + off_w2c,
-                .w2_scales = buf.ptr + off_w2s,
+                .w1_codes = if (hbm_e > 0) hbm_ptr + hbm_lay.off_w1c else 0,
+                .w1_scales = if (hbm_e > 0) hbm_ptr + hbm_lay.off_w1s else 0,
+                .w3_codes = if (hbm_e > 0) hbm_ptr + hbm_lay.off_w3c else 0,
+                .w3_scales = if (hbm_e > 0) hbm_ptr + hbm_lay.off_w3s else 0,
+                .w2_codes = if (hbm_e > 0) hbm_ptr + hbm_lay.off_w2c else 0,
+                .w2_scales = if (hbm_e > 0) hbm_ptr + hbm_lay.off_w2s else 0,
+                .host_w1_codes = if (host_e > 0) host_ptr + host_lay.off_w1c else 0,
+                .host_w1_scales = if (host_e > 0) host_ptr + host_lay.off_w1s else 0,
+                .host_w3_codes = if (host_e > 0) host_ptr + host_lay.off_w3c else 0,
+                .host_w3_scales = if (host_e > 0) host_ptr + host_lay.off_w3s else 0,
+                .host_w2_codes = if (host_e > 0) host_ptr + host_lay.off_w2c else 0,
+                .host_w2_scales = if (host_e > 0) host_ptr + host_lay.off_w2s else 0,
+                .expert_slot = slot_dev,
+                .hbm_e = @intCast(hbm_e),
+                .host_e = @intCast(host_e),
                 .sh_w1 = sh_w1,
                 .sh_w3 = sh_w3,
                 .sh_w2 = sh_w2,
@@ -696,7 +851,7 @@ const Loader = struct {
         return r;
     }
 
-    fn block(L: *Loader, c: Config, s: plan.Split, p: []const u8, i: usize, n_experts: usize, host_experts: bool) !Layer {
+    fn block(L: *Loader, c: Config, s: plan.Split, p: []const u8, i: usize, n_experts: usize, host_e: usize, policy: HostExpertPolicy) !Layer {
         var nb: [256]u8 = undefined;
         const gl = s.groups(c);
         const is_fp8 = c.quant == .fp8_mxfp4;
@@ -757,9 +912,21 @@ const Loader = struct {
             }
         }
         lay.gate_w = try L.plain(try std.fmt.bufPrint(&nb, "{s}.ffn.gate.weight", .{p}), .f16);
-        lay.gate_b = try L.plain(try std.fmt.bufPrint(&nb, "{s}.ffn.gate.bias", .{p}), .f32);
+        var gate_b_cpu: ?[]f32 = null;
+        defer if (gate_b_cpu) |b| L.gpa.free(b);
+        {
+            var kb: [256]u8 = undefined;
+            const gb_name = try std.fmt.bufPrint(&nb, "{s}.ffn.gate.bias", .{p});
+            const gb_raw = try L.entry(try plan.plainKey(&kb, gb_name, .f32));
+            lay.gate_b = try L.upload(gb_name, gb_raw);
+            if (is_fp8 and host_e > 0 and host_e < n_experts and policy != .tail and gb_raw.len == n_experts * 4) {
+                const buf = try L.gpa.alloc(f32, n_experts);
+                for (0..n_experts) |e_idx| buf[e_idx] = @bitCast(std.mem.readInt(u32, gb_raw[4 * e_idx ..][0..4], .little));
+                gate_b_cpu = buf;
+            }
+        }
         const xp = s.expertParts(c);
-        lay.experts = if (is_fp8) try L.expertsMxfp4(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, host_experts) else try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, xp.rest, s.pair);
+        lay.experts = if (is_fp8) try L.expertsMxfp4(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, host_e, gate_b_cpu, policy) else try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, xp.rest, s.pair);
         if (c.engram_layers.has(i)) {
             lay.engram_wkv = if (is_fp8) try L.linearFp8(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), true) else try L.linear(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
             if (s.pair != null) lay.engram_wkv.?.plan_n = @intCast((c.hc + 1) * c.hidden);
@@ -786,24 +953,24 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
     errdefer w.deinit();
     var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w };
     defer L.deinit();
-    w.embed = try L.plain("embed.weight", null);
+    const hp = hostPlan(s.world, c.quant, c.layers, c.experts, dspark and c.dspark_block > 0);
+    const policy = hostExpertPolicy();
+    w.embed = if (hp.host_embed) try L.plainHost("embed.weight", null) else try L.plain("embed.weight", null);
     w.norm = try L.plain("norm.weight", null);
     const vr = s.headCols(c);
     w.head = if (c.quant == .fp8_mxfp4) try L.linearFp8("head", vr, null, false) else try L.linear("head", vr, null);
     if (s.pair != null) w.head.plan_n = @intCast(s.vocab(c)); // the vocabulary half's plan
     w.vocab_lo = vr[0];
     w.vocab_hi = vr[1];
-    const host_layers = @min(hostExpertLayers(s.world, c.quant), c.layers);
-    const host_from = c.layers - host_layers;
     w.layers = try gpa.alloc(Layer, c.layers);
     var nb: [64]u8 = undefined;
-    for (0..c.layers) |i| w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts, i >= host_from);
+    for (0..c.layers) |i| w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts, hp.hostExpertsForLayer(i, c.layers, c.experts), policy);
     if (dspark and c.dspark_block > 0) {
         const blocks = try gpa.alloc(Layer, c.draft_layers);
         errdefer gpa.free(blocks);
         // DSpark stays TP2 inside the pair on a 2D node (weights.py _load_2d)
         const tp2: plan.Split = .{ .rank = s.rank, .world = s.world };
-        for (0..c.draft_layers) |j| blocks[j] = try L.block(c, tp2, try std.fmt.bufPrint(&nb, "mtp.{d}", .{j}), c.layers + j, c.draft_experts, false);
+        for (0..c.draft_layers) |j| blocks[j] = try L.block(c, tp2, try std.fmt.bufPrint(&nb, "mtp.{d}", .{j}), c.layers + j, c.draft_experts, 0, .tail);
         var lb: [64]u8 = undefined;
         const last = try std.fmt.bufPrint(&lb, "mtp.{d}", .{c.draft_layers - 1});
         var tb: [128]u8 = undefined;
@@ -817,7 +984,13 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
             .conf = try L.plainAsF16(try std.fmt.bufPrint(&tb, "{s}.confidence_head.proj.weight", .{last})),
         };
     }
-    if (w.host_bytes > 0) std.log.info("dsv41: placed {d} trailing MXFP4 expert layers ({d:.1} GiB) in Grace pinned zero-copy host memory; {d:.1} GiB in GPU HBM", .{ host_layers, @as(f64, @floatFromInt(w.host_bytes)) / (1 << 30), @as(f64, @floatFromInt(w.bytes)) / (1 << 30) });
+    if (w.host_bytes > 0) {
+        if (hp.whole_layers > 0) {
+            std.log.info("dsv41: placed {d} trailing MXFP4 expert layers{s} ({d:.1} GiB) in Grace pinned zero-copy host memory; {d:.1} GiB in GPU HBM", .{ hp.whole_layers, if (hp.host_embed) " + embed" else "", @as(f64, @floatFromInt(w.host_bytes)) / (1 << 30), @as(f64, @floatFromInt(w.bytes)) / (1 << 30) });
+        } else {
+            std.log.info("dsv41: per-expert split ({d}/{d} MXFP4 experts/layer, policy={s}{s}; {d:.1} GiB Grace NVLink-C2C, {d:.1} GiB GPU HBM)", .{ hp.per_layer, c.experts, @tagName(policy), if (hp.host_embed) ", host_embed=1" else "", @as(f64, @floatFromInt(w.host_bytes)) / (1 << 30), @as(f64, @floatFromInt(w.bytes)) / (1 << 30) });
+        }
+    }
     if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
     return w;
 }
@@ -892,4 +1065,34 @@ test "rank cache span: entries read whole come back byte for byte, the rest one 
     const tail = try L.entry("after");
     try std.testing.expectEqual(@as(usize, 9000), tail.len);
     for (tail) |b| try std.testing.expectEqual(@as(u8, 5), b);
+}
+
+test "buildExpertSlots places tail, highest-bias, or lowest-bias experts in Grace host slots" {
+    const a = std.testing.allocator;
+    const bias = [_]f32{ 10.5, 9.2, 11.1, 10.0, 9.8, 12.0 };
+    // tail: experts 4, 5 -> host slots [4, 5]
+    const s_tail = try buildExpertSlots(a, 6, 2, &bias, .tail);
+    defer a.free(s_tail);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 1, 2, 3, 4, 5 }, s_tail);
+
+    // bias_hi: two highest biases are e=2 (11.1) and e=5 (12.0) -> slots >= 4
+    const s_hi = try buildExpertSlots(a, 6, 2, &bias, .bias_hi);
+    defer a.free(s_hi);
+    try std.testing.expect(s_hi[2] >= 4 and s_hi[5] >= 4);
+    for ([_]usize{ 0, 1, 3, 4 }) |e| try std.testing.expect(s_hi[e] < 4);
+
+    // bias_lo: two lowest biases are e=1 (9.2) and e=4 (9.8) -> slots >= 4
+    const s_lo = try buildExpertSlots(a, 6, 2, &bias, .bias_lo);
+    defer a.free(s_lo);
+    try std.testing.expect(s_lo[1] >= 4 and s_lo[4] >= 4);
+    for ([_]usize{ 0, 2, 3, 5 }) |e| try std.testing.expect(s_lo[e] < 4);
+
+    // HostPlan overflow accounting & TP=1/TP=2 defaults
+    const hp: HostPlan = .{ .per_layer = 70, .host_embed = true };
+    try std.testing.expectEqual(@as(usize, 70), hp.hostExpertsForLayer(0, 40, 384));
+    try std.testing.expectEqual(@as(u64, 40 * 70 * mxfp4_expert_bytes_w1 + embed_bytes_w1), hp.overflowBytesW1(40, 384));
+    const hp_w2 = hostPlan(2, .fp8_mxfp4, 40, 384, true);
+    try std.testing.expectEqual(@as(usize, 0), hp_w2.per_layer);
+    try std.testing.expectEqual(@as(usize, 0), hp_w2.whole_layers);
+    try std.testing.expect(!hp_w2.host_embed);
 }
