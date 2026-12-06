@@ -342,14 +342,14 @@ pub const Ops = struct {
         return o.k.router.route(o.s, picks, pairs, count, tile, p);
     }
 
-    /// experts.route's plan over the routed slots alone (rows <= 16, experts <= 128): the shared halves run apart.
+    /// experts.route's plan over the routed slots alone: the shared halves run apart.
     pub fn planRouted(o: Ops, picks: u64, rows: usize, slots: usize, routed: usize, count: usize, tile: usize, p: Plan) !void {
-        if (rows > 16 or slots > 8 or count > 128) return error.PlanTooWide;
+        if (!planRoutedFits(rows, slots, count)) return error.PlanTooWide;
         var a: cuda.Args = .{};
         a.add(picks);
         for ([_]usize{ rows, slots, routed, count, tile }) |v| a.add(int(v));
         for ([_]u64{ p.members, p.items, p.counts }) |v| a.add(v);
-        try o.go(o.k.plan_routed, .{ 1, 1, 1 }, 128, 0, &a);
+        try o.go(o.k.plan_routed, .{ 1, 1, 1 }, planRoutedBlock(count), 0, &a);
     }
 
     /// prefill_attention (head dim 128): q (rows, heads, 128) at positions p0.. against caches filled through them.
@@ -406,6 +406,39 @@ pub const Ops = struct {
         try o.go(o.k.serial_feed, .{ 1, 1, 1 }, 1, 0, &a);
     }
 };
+
+/// tf_plan_routed's reach (nemotron_ops.cu): its picks stage in shared memory, one thread counts an expert.
+pub const plan_max_pairs = 1024;
+pub const plan_max_experts = 1024;
+
+/// Whether tf_plan_routed plans `rows` rows of `slots` slots over `count` experts (its item and member
+/// order is the generic plan's, at any width it admits: experts in index order, pairs in row order).
+pub fn planRoutedFits(rows: usize, slots: usize, count: usize) bool {
+    return rows >= 1 and slots >= 1 and count >= 1 and count <= plan_max_experts and rows * slots <= plan_max_pairs;
+}
+
+/// tf_plan_routed's block for `count` experts: one thread an expert, at least the old 128.
+pub fn planRoutedBlock(count: usize) u32 {
+    var block: u32 = 128;
+    while (block < count) block *= 2;
+    return block;
+}
+
+test "the routed plan admits a 512-expert top-22 window and keeps the old shapes" {
+    // Nemotron 3.5 Super's classic shape: 16 rows of 24 slots (top_k 22 plus the shared halves), 512 experts
+    try std.testing.expect(planRoutedFits(16, 24, 512));
+    try std.testing.expectEqual(@as(u32, 512), planRoutedBlock(512));
+    // the Lightning shape the kernel was built for
+    try std.testing.expect(planRoutedFits(16, 8, 128));
+    try std.testing.expectEqual(@as(u32, 128), planRoutedBlock(128));
+    try std.testing.expect(planRoutedFits(1, 1, 1));
+    // past the staged picks or the thread an expert
+    try std.testing.expect(!planRoutedFits(16, 65, 512));
+    try std.testing.expect(!planRoutedFits(16, 24, 1025));
+    try std.testing.expect(!planRoutedFits(0, 8, 128));
+    try std.testing.expectEqual(@as(u32, 1024), planRoutedBlock(1024));
+    try std.testing.expectEqual(@as(u32, 256), planRoutedBlock(129));
+}
 
 test "items follow the Python shapes" {
     try std.testing.expectEqual(@as(usize, 135), maxItems(328, 130, 64));

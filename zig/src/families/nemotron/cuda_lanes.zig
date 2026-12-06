@@ -133,23 +133,27 @@ pub const Cuda = struct {
         @memcpy(out, held);
     }
 
-    /// The facts the round loop reads at setup: windows up to 16 rows, one stream a forward, this GPU's costs.
+    /// The facts the round loop reads at setup: windows up to 16 rows, shared forwards, this GPU's costs.
+    /// Batching does not ride on the draft head: verifyShared runs several streams' one-row windows in
+    /// one forward with or without drafts (a row's bits ignore its window), so --no-drafts batches to
+    /// engine.max_streams too. TF_NEMO_GB300_BATCH=0 restores the serialized no-drafts shape.
     pub fn facts(self: *const Cuda) lanes.Model {
         const drafting = self.head != null;
+        const caps = batchCaps(drafting, wideBatch());
         return .{
-            .exact_width = if (drafting) state.max_rows else 1,
+            .exact_width = caps.exact_width,
             .gpu_tokens = false,
             .mtp = drafting,
             .speculate = drafting,
             .speculate_early = false,
             .draft_prior = &config.draft_prior,
-            .drafts = mtp.max_chain,
+            .drafts = caps.drafts,
             .draft_streams = drafting, // a shared round's heads draft in one batch (Head.chains)
             .window_costs = self.costs[0..self.cost_count],
             .mtp_step_ms = self.mtp_ms,
-            .hidden_rows = drafting, // several streams' windows share a forward (Engine.verifyShared)
+            .hidden_rows = caps.hidden_rows, // several streams' windows share a forward (Engine.verifyShared)
             .batch_rows = state.max_rows,
-            .max_streams = if (drafting) engine.max_streams else 1,
+            .max_streams = caps.max_streams,
         };
     }
 
@@ -524,3 +528,50 @@ pub const Cuda = struct {
         if (l.own) self.own_free = true else self.e.freeSeq(l.seq);
     }
 };
+
+/// The round loop's batching shape: how wide a window may run, whether streams share forwards, how
+/// many a round holds, and how deep the head drafts (0 without one: the core never asks it to draft).
+pub const BatchCaps = struct { exact_width: u32, hidden_rows: bool, max_streams: u32, drafts: u32 };
+
+/// The caps `facts` reports: drafting batches as it always did (narrow rounds under the opt-out);
+/// without a head, the wide batch still shares forwards up to every stream a round holds.
+pub fn batchCaps(drafting: bool, wide: bool) BatchCaps {
+    if (drafting) return .{ .exact_width = state.max_rows, .hidden_rows = true, .max_streams = if (wide) engine.max_streams else engine.narrow_streams, .drafts = mtp.max_chain };
+    if (wide) return .{ .exact_width = state.max_rows, .hidden_rows = true, .max_streams = engine.max_streams, .drafts = 0 };
+    return .{ .exact_width = 1, .hidden_rows = false, .max_streams = 1, .drafts = 0 };
+}
+
+/// An opt-out flag's reading: unset or anything but "0" keeps the behavior.
+pub fn envOn(v: ?[]const u8) bool {
+    const s = v orelse return true;
+    return !std.mem.eql(u8, s, "0");
+}
+
+/// TF_NEMO_GB300_BATCH: the wide shared batch (16 streams a round, drafts or not); 0 puts the old caps back.
+pub fn wideBatch() bool {
+    const v = std.c.getenv("TF_NEMO_GB300_BATCH") orelse return true;
+    return envOn(std.mem.span(v));
+}
+
+test "no-drafts batches like drafting does, and the opt-out serializes it again" {
+    // --no-drafts (no head): shared forwards of one-row windows, every stream a round holds, no drafting
+    const d0 = batchCaps(false, true);
+    try std.testing.expectEqual(@as(u32, state.max_rows), d0.exact_width);
+    try std.testing.expect(d0.hidden_rows);
+    try std.testing.expectEqual(@as(u32, engine.max_streams), d0.max_streams);
+    try std.testing.expectEqual(@as(u32, 0), d0.drafts);
+    // the wide batch holds a full round of one-row streams
+    try std.testing.expect(engine.max_streams >= state.max_rows);
+    // TF_NEMO_GB300_BATCH=0: the old serialized shape, one stream of one row
+    const old = batchCaps(false, false);
+    try std.testing.expectEqual(@as(u32, 1), old.exact_width);
+    try std.testing.expect(!old.hidden_rows);
+    try std.testing.expectEqual(@as(u32, 1), old.max_streams);
+    // drafting keeps its shape at either setting; the opt-out only narrows its rounds
+    const d1 = batchCaps(true, true);
+    try std.testing.expectEqual(@as(u32, state.max_rows), d1.exact_width);
+    try std.testing.expectEqual(@as(u32, mtp.max_chain), d1.drafts);
+    try std.testing.expectEqual(@as(u32, engine.narrow_streams), batchCaps(true, false).max_streams);
+    // the flag: only an explicit 0 turns a behavior off
+    try std.testing.expect(envOn(null) and envOn("1") and envOn("on") and !envOn("0"));
+}

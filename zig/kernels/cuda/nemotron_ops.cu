@@ -17,10 +17,14 @@ extern "C" __global__ void tf_serial_feed(const int* __restrict__ sampled, int* 
 
 namespace {
 
-// Exclusive prefix sum over a 128-thread block (four warps); `total` gets the sum.
-__device__ __forceinline__ int scan128(int v, int* total) {
-    __shared__ int ws[4];
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+constexpr int PLAN_MAX_PAIRS = 1024;  // picks staged in shared memory (cuda_kernels.zig's plan_max_pairs)
+static_assert(PLAN_MAX_PAIRS == 1024, "tf_plan_routed's staged picks and the host's plan_max_pairs must agree");
+
+// Exclusive prefix sum over the whole block (128 to 1024 threads); `total` gets the sum. The scan order is
+// thread order at any block width, so a wider block writes the same items and members a 128-thread one did.
+__device__ __forceinline__ int scan_block(int v, int* total) {
+    __shared__ int ws[32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
     int s = v;
     for (int o = 1; o < 32; o <<= 1) {
         const int u = __shfl_up_sync(0xffffffffu, s, o);
@@ -28,20 +32,24 @@ __device__ __forceinline__ int scan128(int v, int* total) {
     }
     if (lane == 31) ws[warp] = s;
     __syncthreads();
-    int before = 0;
-    for (int w = 0; w < warp; ++w) before += ws[w];
-    *total = ws[0] + ws[1] + ws[2] + ws[3];
+    int before = 0, sum = 0;
+    for (int w = 0; w < warps; ++w) {
+        if (w < warp) before += ws[w];
+        sum += ws[w];
+    }
+    *total = sum;
     __syncthreads();
     return before + s - v;
 }
 
 }  // namespace
 
-// Routed slots retain plan_kernel item and member order for experts below E.
-extern "C" __global__ void __launch_bounds__(128) tf_plan_routed(const int* __restrict__ picks, int rows, int slots, int routed,
+// Routed slots retain plan_kernel item and member order for experts below E. The host keeps rows * slots
+// within PLAN_MAX_PAIRS and launches one thread an expert (E <= blockDim.x <= 1024).
+extern "C" __global__ void __launch_bounds__(1024) tf_plan_routed(const int* __restrict__ picks, int rows, int slots, int routed,
                                                                 int E, int T, int* __restrict__ members,
                                                                 int* __restrict__ items, int* __restrict__ counts) {
-    __shared__ int pk[16 * 8];
+    __shared__ int pk[PLAN_MAX_PAIRS];
     const int tid = threadIdx.x, P = rows * slots;
     for (int p = tid; p < P; p += blockDim.x) pk[p] = p % slots < routed ? picks[p] : -1;
     __syncthreads();
@@ -50,9 +58,9 @@ extern "C" __global__ void __launch_bounds__(128) tf_plan_routed(const int* __re
         for (int p = 0; p < P; ++p) c += pk[p] == tid;
     const int tiles = (c + T - 1) / T;
     int nmembers, ntiles, nused;
-    const int off = scan128(c, &nmembers);
-    const int ioff = scan128(tiles, &ntiles);
-    scan128(c > 0, &nused);
+    const int off = scan_block(c, &nmembers);
+    const int ioff = scan_block(tiles, &ntiles);
+    scan_block(c > 0, &nused);
     if (tid == 0) {
         counts[0] = ntiles;
         counts[1] = nused;

@@ -289,6 +289,12 @@ pub const Buffers = struct {
         };
     }
 
+    /// A latent MoE's shared expert plan at `rows` rows: share s's pairs (pair p reads row p / own) in order.
+    pub fn latentSharedPlan(b: *const Buffers, rows: usize, own: usize) kern.Plan {
+        const items = b.shared + latentSharedItemsAt(rows, own) * 4;
+        return .{ .members = b.shared, .items = items, .counts = items + 3 * @as(u64, own) * 4, .rank = 0, .hist = 0 };
+    }
+
     /// The shared expert's plan at `rows` rows: halves `experts` and `experts + 1` over slots top_k and top_k + 1.
     pub fn sharedPlan(b: *const Buffers, rows: usize) kern.Plan {
         const items = b.shared + (2 * max_rows + 8 * @as(u64, rows - 1)) * 4;
@@ -299,6 +305,12 @@ pub const Buffers = struct {
     pub fn initShared(b: *const Buffers, ops: kern.Ops, c: Config) !void {
         if (c.latent > 0) {
             try latent.initShareIds(ops.k.latent.?, ops.s, b.sids, pass_rows, c.ownShares());
+            // the shared expert's pairs never route, so its decode plan is fixed: it lets the shared
+            // expert run on the side stream while the routed pairs plan on the window's (cuda_latent.run)
+            if (latentSharedFits(c.ownShares())) {
+                const w = latentSharedWords(c.ownShares());
+                try ops.upload(b.shared, std.mem.sliceAsBytes(&w));
+            }
             return ops.s.synchronize();
         }
         var w: [shared_words]u32 = undefined;
@@ -363,3 +375,56 @@ pub const Buffers = struct {
         return if (b.carved) |x| x.kv[0].len + x.kv[1].len else 0;
     }
 };
+
+/// Words a latent shared plan takes: `own` member blocks of max_rows, then (items, counts) a row count.
+fn latentSharedWordsUsed(own: usize) usize {
+    return max_rows * own + max_rows * (3 * own + 2);
+}
+
+/// Whether the fixed latent shared plans fit Buffers.shared (a decode window's rows, one item a share).
+pub fn latentSharedFits(own: usize) bool {
+    return own >= 1 and latentSharedWordsUsed(own) <= shared_words;
+}
+
+/// The word latentSharedPlan's items sit at for `rows` rows (counts follow its `own` items).
+pub fn latentSharedItemsAt(rows: usize, own: usize) usize {
+    return max_rows * own + (rows - 1) * (3 * own + 2);
+}
+
+/// Every decode row count's latent shared plan: share s's members are pairs s, s + own, ... in pair
+/// order (the generic plan of cuda_latent's share ids), one item a share since a window's rows <= 16.
+pub fn latentSharedWords(own: usize) [shared_words]u32 {
+    var w: [shared_words]u32 = @splat(0);
+    for (0..own) |s| for (0..max_rows) |i| {
+        w[s * max_rows + i] = @intCast(i * own + s);
+    };
+    for (1..max_rows + 1) |rows| {
+        const at = latentSharedItemsAt(rows, own);
+        for (0..own) |s| {
+            w[at + 3 * s] = @intCast(s);
+            w[at + 3 * s + 1] = @intCast(s * max_rows);
+            w[at + 3 * s + 2] = @intCast(rows);
+        }
+        w[at + 3 * own] = @intCast(own);
+        w[at + 3 * own + 1] = @intCast(own);
+    }
+    return w;
+}
+
+test "latent shared plans group each share's pairs in order, one item a share" {
+    try std.testing.expect(latentSharedFits(1));
+    try std.testing.expect(latentSharedFits(2));
+    try std.testing.expect(!latentSharedFits(3));
+    try std.testing.expect(!latentSharedFits(0));
+    const w = latentSharedWords(2);
+    // share 0's members, then share 1's: pair p of row p / 2, share p % 2
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 4, 6 }, w[0..4]);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 5, 7 }, w[max_rows..][0..4]);
+    // three rows: items (expert, first member, pairs) a share, then counts (items, experts used)
+    const at = latentSharedItemsAt(3, 2);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 3, 1, max_rows, 3, 2, 2 }, w[at..][0..8]);
+    const one = latentSharedWords(1);
+    const at1 = latentSharedItemsAt(max_rows, 1);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, max_rows, 1, 1 }, one[at1..][0..5]);
+    try std.testing.expectEqual(@as(u32, max_rows - 1), one[max_rows - 1]);
+}

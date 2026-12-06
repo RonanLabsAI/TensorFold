@@ -60,6 +60,7 @@ pub const Forward = struct {
     slot: u32 = 0, // the bound sequence's lesson latch slot, which a window's rows read
     untaught: bool = false, // the pocket leaves rows (the model as shipped): `segs`' untaught sequences', else all
     segs: []const Seg = &.{}, // a window's sequences, as windowSegs runs them
+    decode_window: bool = false, // windowSegs' copy: a decode window on the engine's buffers, not a prompt chunk (a segment's sibling scratch holds no fixed plans)
     captures: []const kept.Mark = &.{}, // marks inside the prompt chunk: their Mamba states are copied out as it runs
     tp: ?*const cuda.tp_group.Group = null, // a latent MoE's ranks: their expert rows meet every MoE layer
     vision: ?*const @import("cuda_vision.zig").Vision = null, // a prompt pass's image rows, spliced after its embeds
@@ -131,6 +132,7 @@ pub const Forward = struct {
     pub fn windowSegs(f: *const Forward, segs: []const Seg) !void {
         var routed = f.*;
         routed.segs = segs;
+        routed.decode_window = true;
         routed.untaught = for (segs) |s| {
             if (s.untaught) break true;
         } else false;
