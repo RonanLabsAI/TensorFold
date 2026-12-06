@@ -72,7 +72,11 @@ pub const Taps = struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque, hid
 pub const lookahead = 4;
 
 /// Streams a shared window holds at most (their rows together at most state.max_rows).
-pub const max_streams = 8;
+/// Sixteen streams of one row fill a round by themselves; TF_NEMO_GB300_BATCH=0 reports the narrow count.
+pub const max_streams = 16;
+
+/// The stream count rounds held before the wide batch (the TF_NEMO_GB300_BATCH=0 shape).
+pub const narrow_streams = 8;
 
 // pinned words: the window's meta row, its ids, its sampled ids, a prompt chunk's ids, then 64 a shared window's stream
 const pin_meta = 0;
@@ -119,6 +123,7 @@ pub const Engine = struct {
     slot: u32 = 0, // the bound sequence's lesson latch slot
     decide: i64 = lesson_route.none, // the bound sequence's decision row
     trace: bool = false, // TF_SLIDE_TRACE: each reply's lesson scores logged (dev)
+    par_shared: bool = true, // TF_NEMO_PAR_SHARED=0: the shared expert stays on the window's stream
     bound: *state.Seq = undefined, // the sequence the calls act on
     head: ?*Head = null,
     load_seconds: f64 = 0,
@@ -141,6 +146,7 @@ pub const Engine = struct {
         errdefer gpa.destroy(e);
         e.* = .{ .gpa = gpa, .io = io, .ctx = ctx, .stream = undefined, .k = undefined, .w = undefined, .b = undefined, .c = undefined, .max_len = 0, .pinned = undefined, .history = undefined };
         e.trace = std.c.getenv("TF_SLIDE_TRACE") != null;
+        e.par_shared = !envIs("TF_NEMO_PAR_SHARED", "0");
         e.c = try Config.read(gpa, io, model_dir);
         try latent.place(&e.c);
         if (e.c.rank > 0) return error.RankServesExperts; // ranks past 0 run cuda_worker.serve, not an engine
@@ -383,7 +389,7 @@ pub const Engine = struct {
         f.untaught = e.bound.untaught;
         f.tp = if (e.tp) |*g| g else null;
         f.vision = e.vision;
-        if (dump == null and e.c.experts <= 128 and e.c.slots() <= 8) f.side = e.side; // tf_plan_routed's bounds
+        if (dump == null and e.par_shared and sharedSideFits(e.c)) f.side = e.side;
         return f;
     }
 
@@ -563,6 +569,18 @@ pub const Engine = struct {
         return tok;
     }
 };
+
+/// Whether a decode window's shared expert may run on the side stream: a latent MoE needs its fixed
+/// shared plan (cuda_state's latentSharedWords); a classic MoE needs tf_plan_routed's wider bounds.
+pub fn sharedSideFits(c: Config) bool {
+    if (c.latent > 0) return state.latentSharedFits(c.ownShares());
+    return kern.planRoutedFits(state.max_rows, c.slots(), c.experts);
+}
+
+fn envIs(name: [:0]const u8, want: []const u8) bool {
+    const v = std.c.getenv(name) orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), want);
+}
 
 pub fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     const now = std.Io.Clock.awake.now(io);

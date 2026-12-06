@@ -87,7 +87,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     const head: ?*Head = if (o.drafts) try Head.init(e) else null;
     errdefer if (head) |h| h.deinit();
     if (head) |h| try h.capture();
-    if (!o.drafts) try e.captureWindows(); // the one-row window: Engine.init captures windows only when drafting
+    if (!o.drafts) try e.captureWindows(); // Engine.init captures windows only when drafting; batched rounds replay them too
     // the sampled mode's sets: a placeholder rule now, each stream's own uploaded at its prefill
     try e.setSampling(.{ .seed = 0, .temperature = 1.0 });
     try e.captureWindows();
@@ -104,7 +104,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     return .{
         .backend = own.lanes.backend(),
         .facts = own.lanes.facts(),
-        .rows = if (head != null) state.max_rows else 1,
+        .rows = if (head != null or @import("cuda_lanes.zig").wideBatch()) state.max_rows else 1,
         .stream_bytes = e.seqBytes(),
         .ctx = own,
         .deinit = release,

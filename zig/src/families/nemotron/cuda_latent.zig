@@ -329,19 +329,32 @@ fn route(f: *const fwd.Forward, m: W.MoE, x: u64, rows: usize) !void {
     try go(fns.topk, g.s, .{ rows, 1, 1 }, 32, 0, &t);
 }
 
-/// One share set's expert rows into `out` (fp32): routed pairs by `picks`, then the shared expert's (row, share).
-pub fn partials(o: kern.Ops, t: Tables, s: Scratch, picks: u64, lat: u64, hidden: u64, rows: usize, own: usize, c: Config, out: u64) !void {
-    if (t.ck) |x| return four.partials(o, x, s.plan, s.act, s.sact, s.sids, s.ck4, picks, lat, hidden, rows, own, c, out);
+/// The routed pairs' rows into `out` (fp32): their plan over `picks`, then up and down.
+fn routedPart(o: kern.Ops, t: Tables, s: Scratch, picks: u64, lat: u64, rows: usize, own: usize, c: Config, out: u64) !void {
     const pairs = rows * c.top_k * own;
     const g = o.grouped();
     try o.plan(picks, pairs, t.routed.experts, 16, s.plan);
     const items = kern.maxItems(pairs, t.routed.experts, 16);
     try g.decode(o.s, .up, .{ .x = lat, .stride = c.latent, .slots = c.top_k * own }, t.routed, s.plan, s.act, items, -1);
     try g.decode(o.s, .down_f32, .{ .x = s.act, .stride = t.routed.width }, t.routed, s.plan, out, items, -1);
-    try o.plan(s.sids, rows * own, own, 16, s.plan);
+}
+
+/// The shared expert's rows into `out` (fp32) under a plan of its fixed (row, share) pairs: up and down.
+/// Its reads (`hidden`) and writes (`sact`, `out`) touch nothing the routed part's do, on any stream.
+fn sharedPart(o: kern.Ops, t: Tables, plan: kern.Plan, sact: u64, hidden: u64, rows: usize, own: usize, c: Config, out: u64) !void {
+    const g = o.grouped();
     const sh_items = kern.maxItems(rows * own, own, 16);
-    try g.decode(o.s, .up, .{ .x = hidden, .stride = c.hidden, .slots = own }, t.shared, s.plan, s.sact, sh_items, -1);
-    try g.decode(o.s, .down_f32, .{ .x = s.sact, .stride = t.shared.width }, t.shared, s.plan, out + @as(u64, pairs) * c.latent * 4, sh_items, -1);
+    try g.decode(o.s, .up, .{ .x = hidden, .stride = c.hidden, .slots = own }, t.shared, plan, sact, sh_items, -1);
+    try g.decode(o.s, .down_f32, .{ .x = sact, .stride = t.shared.width }, t.shared, plan, out, sh_items, -1);
+}
+
+/// One share set's expert rows into `out` (fp32): routed pairs by `picks`, then the shared expert's (row, share).
+pub fn partials(o: kern.Ops, t: Tables, s: Scratch, picks: u64, lat: u64, hidden: u64, rows: usize, own: usize, c: Config, out: u64) !void {
+    if (t.ck) |x| return four.partials(o, x, s.plan, s.act, s.sact, s.sids, s.ck4, picks, lat, hidden, rows, own, c, out);
+    const pairs = rows * c.top_k * own;
+    try routedPart(o, t, s, picks, lat, rows, own, c, out);
+    try o.plan(s.sids, rows * own, own, 16, s.plan);
+    try sharedPart(o, t, s.plan, s.sact, hidden, rows, own, c, out + @as(u64, pairs) * c.latent * 4);
 }
 
 /// The MoE block's delta into b.delta: the other ranks' shares asked for, ours run, all summed in share order.
@@ -355,11 +368,27 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
     const pairs = rows * c.top_k * own;
     const D: u64 = c.hidden;
     const Lw: u64 = c.latent;
+    // A decode window on one GPU: the shared expert needs no routing, so it runs on the side stream
+    // under its fixed plan while the router, the latent projection and the routed experts run here.
+    // Its rows land past the routed pairs' in ymoe, where moe_out reads them after the join below.
+    const side: ?fwd.Side = if (f.side != null and f.decode_window and f.tp == null and lt.t.ck == null and rows <= state.max_rows and state.latentSharedFits(own)) f.side.? else null;
+    if (side) |sd| {
+        try sd.fork.record(o.s);
+        try sd.s.wait(sd.fork);
+        const so: kern.Ops = .{ .k = o.k, .s = sd.s };
+        try sharedPart(so, lt.t, b.latentSharedPlan(rows, own), b.sact, b.y, rows, own, c, b.ymoe + @as(u64, pairs) * Lw * 4);
+        try sd.join.record(sd.s);
+    }
     try route(f, m, b.y, rows);
     try f.mark(.route);
     try o.linear().decode(o.s, lt.into, .{ .x = b.y }, b.lat, rows);
     if (f.tp != null) try worker.send(f, lt.id, rows); // the other ranks' shares start while ours run
-    try partials(o, lt.t, .{ .plan = b.plan, .act = b.act, .sact = b.sact, .sids = b.sids, .ck4 = b.ck4 }, b.pick, b.lat, b.y, rows, own, c, b.ymoe);
+    const scratch: Scratch = .{ .plan = b.plan, .act = b.act, .sact = b.sact, .sids = b.sids, .ck4 = b.ck4 };
+    if (side != null) {
+        try routedPart(o, lt.t, scratch, b.pick, b.lat, rows, own, c, b.ymoe);
+    } else {
+        try partials(o, lt.t, scratch, b.pick, b.lat, b.y, rows, own, c, b.ymoe);
+    }
     try f.mark(.experts_down);
     // one GPU: shares interleaved by pair; ranks: each rank's rows in its own region of ymoe, in rank order
     var share_stride: u64 = Lw;
@@ -386,6 +415,7 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
     a.add(int(c.latent));
     try go(fns.combine, o.s, .{ rows, (c.latent + 255) / 256, 1 }, 256, 0, &a);
     try o.linear().decode(o.s, lt.out, .{ .x = b.comb }, b.delta, rows);
+    if (side) |sd| try o.s.wait(sd.join); // moe_out adds the side stream's shared rows
     var z: cuda.Args = .{};
     z.add(b.delta);
     z.add(b.ymoe + @as(u64, pairs) * Lw * 4);
