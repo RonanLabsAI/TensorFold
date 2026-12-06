@@ -144,6 +144,26 @@ pub fn hcPre2(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, nor
     return src;
 }
 
+/// WORLD=1 hc_dots path: the caller already ran `hcPostW1` (into `h_out`) or fused `hcPostCollapseNormW1`
+/// (into `h_out` and `out`); finish collapse+norm here when `!collapsed`, then fork `_hc_mix_part(WORLD=1, POSTED=0)`
+/// + `_hc_sinkhorn` onto `sink` so the mixes leave the main stream (matching TP=2 without needing `_hc_post_only(WORLD=1)`).
+pub fn hcPre2SideW1(t: Tri, h_out: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, sink: ?Sink, collapsed: bool, rows: usize, d: usize) !u64 {
+    if (sink) |sk| if (hcDotsOn(d)) {
+        if (!collapsed) try finishSplit(t, h_out, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, true, rows, d);
+        const st = try sinkTri(t, sk);
+        try mixPart(st, h_out, null, post, comb, fn_w, part, rows, d);
+        try sinkhorn(st, part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
+        return h_out;
+    };
+    try mixPart(t, h_out, null, post, comb, fn_w, part, rows, d);
+    if (collapsed) {
+        try sinkhorn(t, part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
+        return h_out;
+    }
+    try finishSplit(t, h_out, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, false, rows, d);
+    return h_out;
+}
+
 /// hc_mix_pf: a prompt chunk's mixes' partial dots of h, or of the post written to h_out if `posted`; returns the src.
 pub fn hcMixPf(t: Tri, h: u64, fn_w: u64, part: u64, posted: ?Posted, post: u64, comb: u64, rows: usize, d: usize) !u64 {
     const rb = @max(1, @min(hc_pf_rb, rows));

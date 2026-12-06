@@ -729,11 +729,13 @@ pub const Drafter = struct {
             dr.side_out = true;
         } else |_| {};
         if (pending.*) |gp| {
-            // TF_DS_HC_W1_FUSE (default on): hcPre2's posted path at WORLD=1 too (round.zig mix); =0: V12's
-            // hcPostW1 + plain hcPre2
-            if (e.world == 1 and !ops_mod.hc_w1_fuse) {
+            // TF_DS_HC_W1_FUSE (default on): move WORLD=1 _hc_mix_part + _hc_sinkhorn onto dr.sink (round.zig mix)
+            if (e.world == 1) {
                 try e.ops.hcPostW1(e.s, gp, h, dr.post, dr.comb, spare.*, R, c.hidden);
-                const out = try tri_hc.hcPre2(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, dr.sink, R, c.hidden);
+                const out = if (ops_mod.hc_w1_fuse)
+                    try tri_hc.hcPre2SideW1(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, dr.sink, false, R, c.hidden)
+                else
+                    try tri_hc.hcPre2(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, dr.sink, R, c.hidden);
                 pending.* = null;
                 spare.* = h;
                 return out;

@@ -364,6 +364,18 @@ pub const Model = struct {
                     woa_runs += 1;
                 };
                 std.log.info("dsv41: wo_a BF16 in one contiguous run on {d}/{d} layers (batched: {})", .{ woa_runs, m.w.layers.len, prompt.woa_batch });
+            } else if (dense_mxfp8) {
+                var free_bytes: usize = 0;
+                var total_bytes: usize = 0;
+                const enough_vram = d.api.cuMemGetInfo_v2(&free_bytes, &total_bytes) == cuda.abi.success and free_bytes >= (2 << 30);
+                if (enough_vram) {
+                    var rbuf = try fp8_linear.buildRouterBf16(fk, d, m.stream, &m.w);
+                    if (rbuf.len > 0) {
+                        errdefer rbuf.free();
+                        try m.w.buffers.append(gpa, rbuf);
+                        std.log.info("dsv41: cached {d:.1} MiB BF16 router gates for tcgen05 (R > 8)", .{@as(f64, @floatFromInt(rbuf.len)) / (1 << 20)});
+                    } else rbuf.free();
+                }
             }
         }
         m.ops = try ops_mod.Ops.load(d, cuda.kernels.torch_pointwise, cuda.kernels.torch_movement, cuda.kernels.dsv41_ops);

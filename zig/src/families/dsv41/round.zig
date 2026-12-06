@@ -871,17 +871,24 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         .rot = if (c.quant == .fp8_mxfp4) null else .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
         .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
     };
-    try tri_attn.sparseAttn(t, attn_base);
-    if (split_h) {
-        var attn_hi = attn_base;
-        attn_hi.q = q1;
-        attn_hi.out = o1;
-        attn_hi.sink = lay.sink + hh * 4;
-        try tri_attn.sparseAttn(t, attn_hi);
-        try fp8_linear.ropeHeads(e.fp8.?, e.s, o0, rope.cos, rope.sin, pos, rd_dim, true, R, hh, hd);
-        try fp8_linear.ropeHeads(e.fp8.?, e.s, o1, rope.cos, rope.sin, pos, rd_dim, true, R, hh, hd);
-    } else if (c.quant == .fp8_mxfp4) {
-        try fp8_linear.ropeHeads(e.fp8.?, e.s, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
+    const use_native_attn = c.quant == .fp8_mxfp4 and e.fp8 != null and nativeAttnOn() and (hd == 128 or hd == 512) and hl % 16 == 0 and (!split_h or hl % 32 == 0) and (rd_dim == 64) and (ratio == 0 or rd.kk <= 128);
+    if (use_native_attn) {
+        var attn_native = attn_base;
+        attn_native.h = hl;
+        try fp8_linear.sparseAttnDecodeRope(e.fp8.?, e.s, attn_native, rope.cos, rope.sin, split_h);
+    } else {
+        try tri_attn.sparseAttn(t, attn_base);
+        if (split_h) {
+            var attn_hi = attn_base;
+            attn_hi.q = q1;
+            attn_hi.out = o1;
+            attn_hi.sink = lay.sink + hh * 4;
+            try tri_attn.sparseAttn(t, attn_hi);
+            try fp8_linear.ropeHeads(e.fp8.?, e.s, o0, rope.cos, rope.sin, pos, rd_dim, true, R, hh, hd);
+            try fp8_linear.ropeHeads(e.fp8.?, e.s, o1, rope.cos, rope.sin, pos, rd_dim, true, R, hh, hd);
+        } else if (c.quant == .fp8_mxfp4) {
+            try fp8_linear.ropeHeads(e.fp8.?, e.s, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
+        }
     }
     try rd.mark(e, .a_core);
     const uw = lay.groups * lay.wo_a[0].n;
@@ -1356,6 +1363,20 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 
+/// TF_DS_NATIVE_ATTN (default on): native sm_103a sparse attention decode + fused inverse RoPE on fp8_mxfp4
+/// (row-invariant across R=1..96; gated only on layer/context `rd.kk <= 128` so D0==D1 parity never depends on R).
+pub fn nativeAttnOn() bool {
+    const S = struct {
+        var init: bool = false;
+        var val: bool = true;
+    };
+    if (!S.init) {
+        if (std.c.getenv("TF_DS_NATIVE_ATTN")) |v| S.val = !std.mem.eql(u8, std.mem.span(v), "0");
+        S.init = true;
+    }
+    return S.val;
+}
+
 /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
 /// which becomes the streams), the Sinkhorn half deferred to the side stream (this one); returns the streams.
 fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
@@ -1365,17 +1386,21 @@ fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params
         rd.side_out = true;
     } else |_| {};
     if (pending.*) |gp| {
-        if (e.world == 1 and !ops_mod.hc_w1_fuse) {
+        if (e.world == 1) {
+            if (!ops_mod.hc_w1_fuse) {
+                try e.ops.hcPostW1(e.s, gp, h, rd.post, rd.comb, spare.*, R, c.hidden);
+                const out = try tri_hc.hcPre2(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, null, rd.sink, R, c.hidden);
+                pending.* = null;
+                spare.* = h;
+                return out;
+            }
+            // WORLD=1 hc_dots: post (+ collapse+norm) on main stream, _hc_mix_part(WORLD=1,POSTED=0) + _hc_sinkhorn on side stream.
             try e.ops.hcPostW1(e.s, gp, h, rd.post, rd.comb, spare.*, R, c.hidden);
-            const out = try tri_hc.hcPre2(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, null, rd.sink, R, c.hidden);
+            const out = try tri_hc.hcPre2SideW1(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, rd.sink, false, R, c.hidden);
             pending.* = null;
             spare.* = h;
             return out;
         }
-        // world > 1, or TF_DS_HC_W1_FUSE at world == 1: hcPre2's posted path (hc_dots: _hc_post_only and the
-        // deferred finish on this stream, _hc_mix_part + _hc_sinkhorn on rd.sink's stream) — at world == 1 the
-        // posted sum is the single rank's partial, so the post is hcPostW1's math in the served kernel, and the
-        // mixes leave the main stream as they do at TP=2. TF_DS_HC_W1_FUSE=0 restores the V12 path above.
         const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, rd.sink, R, c.hidden);
         pending.* = null;
         spare.* = h;
