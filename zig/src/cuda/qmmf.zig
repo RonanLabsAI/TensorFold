@@ -56,6 +56,28 @@ pub fn fastSharedBytes(mode: Mode, bm: u32) u32 {
     return @max(fastStages(bm) * stage, partials);
 }
 
+/// qmmf_fast_g at the 16-row tile: 3 stages of 4 groups (one barrier a 4 groups, the same sums in the same order).
+pub const g_groups = 4;
+pub const g_stages = 3;
+
+/// qmmf_fast_g's dynamic shared bytes at the 16-row tile (g_stages stages of g_groups groups, or the partials).
+pub fn gSharedBytes(mode: Mode) u32 {
+    const w: u32 = switch (mode) {
+        .fp4 => bn * group / 2,
+        .fp8, .fp8g => bn * group,
+        .bf16 => bn * group * 2,
+    };
+    const s: u32 = if (mode == .fp4 or mode == .fp8g) bn * 4 else 0;
+    const stage = (16 * group * 2 + w + s + 127) / 128 * 128;
+    const partials = 2 * 4 * threads * 4;
+    return @max(g_stages * g_groups * stage, partials);
+}
+
+/// Whether a call runs qmmf_fast_g: the 16-row unfused tile, and each K slice's groups a multiple of g_groups.
+pub fn takesG(p: Plan, k: usize) bool {
+    return p.bm == 16 and !p.fused and (k / group / p.sk) % g_groups == 0;
+}
+
 /// K slices for an (n, k) weight, from the shape alone so a row's bits never depend on the row count (qmm.split_k).
 pub fn splitK(n: usize, k: usize) u32 {
     const tiles = (n + bn - 1) / bn;
@@ -95,6 +117,24 @@ fn symbol(
         "EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii";
     const flags = .{ @intFromBool(wide), @intFromBool(cluster), @intFromBool(fused) };
     return std.fmt.comptimePrint(name, .{ @backingInt(mode), bm, flags[0], flags[1], flags[2] });
+}
+
+/// qmmf_fast_g's instance names at the 16-row tile: plain or with a cluster, bf16 or (FP4) fp32 out.
+fn gSymbol(comptime mode: Mode, comptime cluster: bool, comptime wide: bool) [:0]const u8 {
+    const name = "_ZN7tf_qmmf11qmmf_fast_gILi{d}ELi16ELi{d}ELi{d}ELb{d}ELb{d}EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii";
+    return std.fmt.comptimePrint(name, .{ @backingInt(mode), g_stages, g_groups, @intFromBool(wide), @intFromBool(cluster) });
+}
+
+fn loadG(mod: Module, comptime mode: Mode, comptime wide: bool) ![2]Function {
+    var set: [2]Function = undefined;
+    inline for (.{ false, true }, 0..) |cl, ci| {
+        const f = try mod.function(gSymbol(mode, cl, wide));
+        const sass = try f.attribute(.binary_version);
+        if (sass < 100 or sass > 109) return error.NotDatacenterBlackwell;
+        try f.allowDynamicShared(gSharedBytes(mode));
+        set[ci] = f;
+    }
+    return set;
 }
 
 /// qmmf_fast's instance names: the same tiles, slices and outputs as symbol(), its stages from the tile.
@@ -144,13 +184,30 @@ fn loadFast(mod: Module, comptime mode: Mode, comptime wide: bool) ![7]Function 
 pub const Fast = struct {
     fns: [modes.len][7]Function,
     fp4_f32: [7]Function,
+    g: ?G = null, // qmmf_fast_g at the 16-row tile when the image has it (TF_QMMF_G)
+
+    /// qmmf_fast_g per mode (plain, with a cluster) and FP4's fp32 form.
+    pub const G = struct { fns: [modes.len][2]Function, fp4_f32: [2]Function };
 
     fn resolve(mod: Module) !Fast {
         var f: Fast = .{ .fns = undefined, .fp4_f32 = try loadFast(mod, .fp4, true) };
         inline for (modes, 0..) |mode, mi| f.fns[mi] = try loadFast(mod, mode, false);
+        if (gEnabled()) f.g = resolveG(mod) catch null;
         return f;
     }
+
+    fn resolveG(mod: Module) !G {
+        var g: G = .{ .fns = undefined, .fp4_f32 = try loadG(mod, .fp4, true) };
+        inline for (modes, 0..) |mode, mi| g.fns[mi] = try loadG(mod, mode, false);
+        return g;
+    }
 };
+
+/// TF_QMMF_G=0 keeps the 16-row tile at one group a stage; unset or anything else lets it stage 4 (the same bits).
+pub fn gEnabled() bool {
+    const v = std.c.getenv("TF_QMMF_G") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(v), "0");
+}
 
 /// TF_SM103_QMMF=0 keeps the plain lane and prompt kernels on every GPU; unset or anything else lets sm_103 use the
 /// fast forms (qmmf_fast here, prompt_fast in nvfp4.zig).
@@ -205,7 +262,9 @@ pub const Lane = struct {
         const p = plan(m, w.n, w.k, l.clusters);
         const set = if (l.fast) |f| (if (out == .f32) f.fp4_f32 else f.fns[modeIndex(w.mode)]) else if (out == .f32) l.fp4_f32 else l.fns[modeIndex(w.mode)];
         const ti: usize = if (p.bm == 16) 0 else if (p.bm == 32) 1 else 2;
-        const f = if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
+        // qmmf_fast_g where it applies: the same tile, slices and sums, 4 groups a stage
+        const g: ?Fast.G = if (l.fast) |fast| (if (takesG(p, w.k)) fast.g else null) else null;
+        const f = if (g) |gs| (if (out == .f32) gs.fp4_f32 else gs.fns[modeIndex(w.mode)])[@intFromBool(p.cluster)] else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
         const rows_t = (m + p.bm - 1) / p.bm;
         const band = @max(1, @min(rows_t, (12 << 20) / (@as(usize, p.bm) * w.k * 2)));
         var args: launch_.Args = .{};
@@ -225,7 +284,7 @@ pub const Lane = struct {
         try launch_.launch(f, .{
             .grid = .{ .x = @intCast(rows_t * ((w.n + bn - 1) / bn)), .y = 1, .z = if (p.fused) 1 else p.sk },
             .block = .{ .x = threads, .y = 1, .z = 1 },
-            .shared = if (l.fast != null) fastSharedBytes(w.mode, p.bm) else sharedBytes(w.mode, p.bm),
+            .shared = if (g != null) gSharedBytes(w.mode) else if (l.fast != null) fastSharedBytes(w.mode, p.bm) else sharedBytes(w.mode, p.bm),
             .cluster = if (p.cluster) .{ .x = 1, .y = 1, .z = p.sk } else null,
         }, s, &args);
         if (p.reduce) {
@@ -315,6 +374,27 @@ test "the sm_103 forms' stages, shared bytes and names" {
         "_ZN7tf_qmmf9qmmf_fastILi0ELi64ELi4ELb1ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii",
         fastSymbol(.fp4, 64, false, true, true),
     );
+}
+
+test "qmmf_fast_g's names, shared bytes and the calls it takes" {
+    try std.testing.expectEqualStrings(
+        "_ZN7tf_qmmf11qmmf_fast_gILi0ELi16ELi3ELi4ELb1ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii",
+        gSymbol(.fp4, true, true),
+    );
+    try std.testing.expectEqualStrings(
+        "_ZN7tf_qmmf11qmmf_fast_gILi1ELi16ELi3ELi4ELb0ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii",
+        gSymbol(.fp8, false, false),
+    );
+    try std.testing.expectEqual(@as(u32, 12 * 4352), gSharedBytes(.fp4)); // 3 x 4 x (2048 + 2048 + 256)
+    try std.testing.expectEqual(@as(u32, 12 * 6144), gSharedBytes(.fp8));
+    try std.testing.expectEqual(@as(u32, 12 * 10240), gSharedBytes(.bf16));
+    // Nemotron's out_proj at one row: 4 slices of 32 groups; GLM's q_a (8 slices of 8 groups) and lm_head too
+    try std.testing.expect(takesG(plan(1, 4096, 8192, true), 8192));
+    try std.testing.expect(takesG(plan(1, 1536, 4096, true), 4096));
+    try std.testing.expect(takesG(plan(16, 131072, 4096, true), 4096));
+    try std.testing.expect(!takesG(plan(17, 4096, 8192, true), 8192)); // a 32-row tile
+    try std.testing.expect(!takesG(plan(300, 2560, 6144, true), 6144)); // fused
+    try std.testing.expect(!takesG(plan(1, 512, 2560, true), 2560)); // 4 slices of 10 groups
 }
 
 test "instance names are qmmf.cu's" {

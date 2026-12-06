@@ -369,21 +369,39 @@ pub const Nvfp4Experts = struct {
     /// nvfp4_experts.cu's sm_103 decode rows: Swap-AB mma (the weights' columns its rows, 8 decode rows its columns),
     /// a ring of cp.async stages a warp across units, the e2m1 and e4m3 cvt of arch-specific images; the decode form's
     /// bits. Wide: 4 stages, a group an iteration; deep: 16 stages, 4 groups an iteration, for calls of few blocks.
+    /// Split (when the image has it): 4 warps share each 8-row half of a block, each a quarter of its k32 groups'
+    /// products, then each thread one fp32 chain in group order; the decode bits again, for calls of fewer blocks.
     pub const Sm103 = struct {
         fns: [2][4]Function, // wide, deep; by fns' index
         resident: [2][4]usize,
         sms: usize,
+        split: ?[4]Function = null, // by fns' index; null without the entries or under TF_NVFP4_SPLIT=0
+        split_resident: [4]usize = @splat(0),
 
         pub const entries = [2][4][:0]const u8{
             .{ "tf_nvfp4_decode_swiglu", "tf_nvfp4_decode_down_f32", "tf_nvfp4_decode_down_bf16", "tf_nvfp4_decode_relu2" },
             .{ "tf_nvfp4_decode_swiglu_deep", "tf_nvfp4_decode_down_f32_deep", "tf_nvfp4_decode_down_bf16_deep", "tf_nvfp4_decode_relu2_deep" },
         };
+        pub const split_entries = [4][:0]const u8{ "tf_nvfp4_split_swiglu", "tf_nvfp4_split_down_f32", "tf_nvfp4_split_down_bf16", "tf_nvfp4_split_relu2" };
         pub const stages = [2]usize{ 4, 16 };
         pub const deep_groups = 4; // k32 groups a deep iteration: K / 32 a multiple of it
+        pub const split_warps = 4; // warps sharing a split unit's groups: K / 32 at least this
 
         /// Dynamic shared bytes: 4 warps' rings, a stage `parts` blocks of 36 uint4 and 16 rows' inputs (64 uint4).
         pub fn smem(parts: usize, depth: usize) u32 {
             return @intCast(4 * stages[depth] * (parts * 36 + 64) * 16);
+        }
+
+        /// The split form's dynamic shared bytes (split_smem_bytes<M, 4, 4>): 4 warps' rings of 4 stages of `parts`
+        /// blocks and 8 rows' inputs (32 uint4), then two rounds of 4 groups' products (float2) and scales.
+        pub fn splitSmem(parts: usize) u32 {
+            return @intCast(4 * 4 * (parts * 36 + 32) * 16 + 2 * 4 * (8 * parts) * 32 * 8 + 2 * 4 * (64 * parts) * 4);
+        }
+
+        /// Blocks (items x 32-column blocks) a call may hold for the split form: up to 2.5 a SM, so a shared
+        /// expert's (one or two items) take it and routed calls, which fill the GPU, keep the wide and deep forms.
+        pub fn splitUnits(sms: usize) usize {
+            return sms * 5 / 2;
         }
 
         /// The entries when the module has them and its SASS is datacenter Blackwell's (sm_100 / sm_103).
@@ -396,9 +414,28 @@ pub const Nvfp4Experts = struct {
                 x.fns[v][i] = f;
                 x.resident[v][i] = @max(1, try f.occupancy(128, need)) * sms;
             };
+            if (splitEnabled()) x.split = resolveSplit(mod, sms, &x.split_resident) catch null;
             return x;
         }
+
+        fn resolveSplit(mod: Module, sms: usize, resident: *[4]usize) ![4]Function {
+            var f: [4]Function = undefined;
+            for (split_entries, &f, resident, 0..) |name, *x, *r, i| {
+                x.* = try sm103Function(mod, name);
+                const need = splitSmem(if (i == 0) 2 else 1);
+                try x.allowDynamicShared(need);
+                r.* = @max(1, try x.occupancy(128, need)) * sms;
+            }
+            return f;
+        }
     };
+
+    /// TF_NVFP4_SPLIT=0 keeps calls of few blocks on the deep form; unset or anything else lets them split (the same
+    /// bits either way).
+    pub fn splitEnabled() bool {
+        const v = std.c.getenv("TF_NVFP4_SPLIT") orelse return true;
+        return !std.mem.eql(u8, std.mem.span(v), "0");
+    }
 
     pub fn unload(e: *Nvfp4Experts) void {
         e.mod.unload();
@@ -414,7 +451,9 @@ pub const Nvfp4Experts = struct {
         // the sm_103 rows read inputs 8 bytes at a time: rows 16-byte aligned (the Python engine's always are)
         const fast: ?*const Sm103 = if (e.sm103) |*x| (if (in.x % 16 == 0 and in.stride % 8 == 0) x else null) else null;
         const depth: usize = if (fast) |x| @intFromBool(units < 4 * x.sms and kg % Sm103.deep_groups == 0) else 0;
-        const grid = @min((units + 3) / 4, if (fast) |x| x.resident[depth][ei] else e.resident[ei]);
+        // the split form: a CTA a block's 8-row half, units <= splitUnits (both halves of every block a CTA's worth)
+        const split: ?Function = if (fast) |x| (if (x.split) |f| (if (units <= Sm103.splitUnits(x.sms) and kg >= Sm103.split_warps) f[ei] else null) else null) else null;
+        const grid = if (split != null) @min(2 * units, fast.?.split_resident[ei]) else @min((units + 3) / 4, if (fast) |x| x.resident[depth][ei] else e.resident[ei]);
         if (grid < 1) return;
         var a: launch_.Args = .{};
         a.add(in.x);
@@ -431,8 +470,8 @@ pub const Nvfp4Experts = struct {
         const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } };
         if (fast) |x| {
             var c = cfg;
-            c.shared = Sm103.smem(if (ei == 0) 2 else 1, depth);
-            return launch_.launch(x.fns[depth][ei], c, s, &a);
+            c.shared = if (split != null) Sm103.splitSmem(if (ei == 0) 2 else 1) else Sm103.smem(if (ei == 0) 2 else 1, depth);
+            return launch_.launch(split orelse x.fns[depth][ei], c, s, &a);
         }
         try launch_.launch(e.fns[ei], cfg, s, &a);
     }
@@ -562,6 +601,13 @@ test "nvfp4 rows of either kind are refused when the format is not loaded" {
     // nvfp4_experts.cu smem_bytes<M, 2, ST>(4): 4 warps x ST stages x (36 M + 64) uint4
     try std.testing.expectEqual(@as(u32, 4 * 4 * 100 * 16), Nvfp4Experts.Sm103.smem(1, 0));
     try std.testing.expectEqual(@as(u32, 4 * 16 * 136 * 16), Nvfp4Experts.Sm103.smem(2, 1));
+    // split_smem_bytes<M, 4, 4>: 4 warps x 4 stages x (36 M + 32) uint4, 2 x 4 groups x 8 M float2 x 32 lanes, 2 x 4 x 64 M floats
+    try std.testing.expectEqual(@as(u32, 17408 + 16384 + 2048), Nvfp4Experts.Sm103.splitSmem(1));
+    try std.testing.expectEqual(@as(u32, 26624 + 32768 + 4096), Nvfp4Experts.Sm103.splitSmem(2));
+    // GB300's 148 SMs: a shared expert's up (168 blocks an item, 2 items a forked call's bound) and down (128) split, a
+    // routed call at one row (22 items of 84 or 32 blocks) does not
+    try std.testing.expect(2 * 168 <= Nvfp4Experts.Sm103.splitUnits(148) and 2 * 128 <= Nvfp4Experts.Sm103.splitUnits(148));
+    try std.testing.expect(22 * 32 > Nvfp4Experts.Sm103.splitUnits(148));
 }
 
 test "a packed fp8 expert puts each word where fp8/experts.py's pack does" {

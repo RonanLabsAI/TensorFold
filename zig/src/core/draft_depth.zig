@@ -2,7 +2,9 @@
 
 const std = @import("std");
 
-pub const max_rows = 16;
+/// The widest window a cost table holds. Callers time 1 .. 16 rows today (Nemotron's and GLM's windows); the rest
+/// of the table stays zero, so a family whose windows grow to 64 rows (16 streams of 4) prices them in the same type.
+pub const max_rows = 64;
 
 /// Measured ms on this GPU: `verify[r]` for a window of r rows (index 0 unused), `level` for one chain level.
 pub const Costs = struct {
@@ -12,6 +14,7 @@ pub const Costs = struct {
 
     /// Timed costs with each extra row's ms pooled so it never rises with rows, as shared experts make them.
     pub fn measured(verify: []const f64, level: f64) Costs {
+        std.debug.assert(verify.len >= 2 and verify.len <= max_rows + 1);
         var sums: [max_rows]f64 = undefined;
         var counts: [max_rows]f64 = undefined;
         var n: usize = 0;
@@ -101,4 +104,20 @@ test "pooled costs never add more ms a row as rows grow" {
     try std.testing.expect(r.keep(1, 0.0) and r.keep(2, 0.99) and !r.keep(2, 0.1));
     r.done(4, 4, 3);
     try std.testing.expect(r.tokens > 2.0);
+}
+
+test "a 64-row table pools as a 16-row one does, and 16-row callers see the same costs" {
+    var v: [max_rows + 1]f64 = @splat(0);
+    for (1..max_rows + 1) |r| v[r] = 9.0 + 2.5 * @sqrt(@as(f64, @floatFromInt(r)));
+    const wide = Costs.measured(&v, 0.5);
+    try std.testing.expectEqual(@as(usize, max_rows), wide.rows);
+    for (2..max_rows) |k| try std.testing.expect(wide.row(k) <= wide.row(k - 1) + 1e-9);
+    try std.testing.expectApproxEqAbs(v[max_rows], wide.verify[max_rows], 1e-3);
+    // the first 17 entries alone: the table a 16-row family measures, its tail left at zero
+    const narrow = Costs.measured(v[0..17], 0.5);
+    try std.testing.expectEqual(@as(usize, 16), narrow.rows);
+    for (1..17) |r| try std.testing.expectApproxEqAbs(narrow.verify[r], wide.verify[r], 1e-9);
+    for (17..max_rows + 1) |r| try std.testing.expectEqual(@as(f64, 0), narrow.verify[r]);
+    const rule = DepthRule.init(wide, 63, null, 2.0);
+    try std.testing.expect(rule.keep(1, 0.0) and !rule.more(63, 1.0));
 }

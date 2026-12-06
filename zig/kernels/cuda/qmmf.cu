@@ -105,23 +105,26 @@ struct Tile {
     static constexpr int SMEM = STAGES * STAGE > PARTIALS ? STAGES * STAGE : PARTIALS;
 };
 
-template <int MODE, int BM, int BN, int WM, int WN, int STAGES, bool F32, bool CLUSTER, bool FUSE, bool HW>
+// G groups a stage (one barrier for G groups of 64 inputs, their products in the same order): 1 for the instances
+// below, 4 for qmmf_fast_g (the 16-row decode tile, fewer barriers), the same sums in the same order: the same bits.
+template <int MODE, int BM, int BN, int WM, int WN, int STAGES, bool F32, bool CLUSTER, bool FUSE, bool HW, int G = 1>
 __device__ __forceinline__ void qmmf_body(
         const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
         float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
         int group) {
     using T = Tile<MODE, BM, BN, WM, WN, STAGES>;
     static_assert(BN == 64, "a block reads one 64-column tile of words and scales");
+    static_assert(G >= 1 && (G == 1 || !FUSE), "the fused kernel stages one group at a time");
     extern __shared__ __align__(128) unsigned char buf[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp / WN, wn = warp % WN;
     const int KG = K / GS, slice_groups = KG / SK, per = FUSE ? KG : slice_groups;
     const int2 at = tile_of(blockIdx.x, M, N, BM, BN, group);
     const int m0 = at.x, n0 = at.y, slice = FUSE ? 0 : blockIdx.z, g0 = slice * per;
+    const int iters = per / G;  // the host takes G only when a slice's groups divide by it
 
-    auto stage = [&](int s) { return buf + s * T::STAGE; };
-    auto load = [&](int s, int g) {
-        unsigned char* p = stage(s);
+    auto stage = [&](int s) { return buf + s * (G * T::STAGE); };
+    auto load_one = [&](unsigned char* p, int g) {
         for (int c = tid; c < BM * T::CHUNKS; c += T::THREADS) {
             const int r = c / T::CHUNKS, ch = c % T::CHUNKS;
             const int row = min(m0 + r, M - 1);
@@ -140,6 +143,10 @@ __device__ __forceinline__ void qmmf_body(
                 cp16(ps + c * 16, bs + (static_cast<size_t>(n0 / 64) * KG + g) * T::S + c * 16);
         }
     };
+    auto load = [&](int s, int g) {
+#pragma unroll
+        for (int gi = 0; gi < G; ++gi) load_one(stage(s) + gi * T::STAGE, g + gi);
+    };
 
     float acc[T::MT][T::NT][4];
     float tot[FUSE ? T::MT : 1][FUSE ? T::NT : 1][4];
@@ -151,10 +158,10 @@ __device__ __forceinline__ void qmmf_body(
             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
 #pragma unroll
     for (int s = 0; s < STAGES - 1; ++s) {
-        if (s < per) load(s, g0 + s);
+        if (s < iters) load(s, g0 + s * G);
         commit();
     }
-    for (int it = 0; it < per; ++it) {
+    for (int it = 0; it < iters; ++it) {
         if constexpr (FUSE) {
             if (it > 0 && it % slice_groups == 0) {
 #pragma unroll
@@ -171,9 +178,11 @@ __device__ __forceinline__ void qmmf_body(
         wait<STAGES - 2>();
         __syncthreads();
         const int next = it + STAGES - 1;
-        if (next < per) load(next % STAGES, g0 + next);
+        if (next < iters) load(next % STAGES, g0 + next * G);
         commit();
-        const unsigned char* p = stage(it % STAGES);
+#pragma unroll
+        for (int gi = 0; gi < G; ++gi) {
+        const unsigned char* p = stage(it % STAGES) + gi * T::STAGE;
         const unsigned char* pw = p + T::X;
         const uint8_t* ps = p + T::X + T::W;
         float d[T::MT][T::NT][4];
@@ -277,6 +286,7 @@ __device__ __forceinline__ void qmmf_body(
                 }
             }
         }
+        }  // gi
     }
     wait<0>();
     __syncthreads();
@@ -370,6 +380,16 @@ __global__ void __launch_bounds__(128) qmmf_fast(
         float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
         int group) {
     qmmf_body<MODE, BM, 64, 1, 4, ST, F32, CLUSTER, FUSE, true>(x, w, bs, scale, out, part, M, N, K, SK, npad, ldx, group);
+}
+
+// qmmf_fast with G groups a stage (ST stages of G groups): decode tiles whose slices' groups divide by G, unfused.
+template <int MODE, int BM, int ST, int G, bool F32, bool CLUSTER>
+__global__ void __launch_bounds__(128) qmmf_fast_g(
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+        float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
+        int group) {
+    qmmf_body<MODE, BM, 64, 1, 4, ST, F32, CLUSTER, false, true, G>(x, w, bs, scale, out, part, M, N, K, SK, npad, ldx,
+                                                                    group);
 }
 
 template <bool F32>
@@ -470,6 +490,17 @@ template __global__ void qmmf_fast<FP4, 32, 4, true, true, false>(const __nv_bfl
 template __global__ void qmmf_fast<FP4, 64, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
 template __global__ void qmmf_fast<FP4, 64, 4, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
 template __global__ void qmmf_fast<FP4, 64, 4, true, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+// qmmf_fast_g at the 16-row tile: 3 stages of 4 groups (TF_QMMF_G), plain and with a cluster, then FP4 writing fp32.
+template __global__ void qmmf_fast_g<FP8G, 16, 3, 4, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast_g<FP8G, 16, 3, 4, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast_g<FP4, 16, 3, 4, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast_g<FP4, 16, 3, 4, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast_g<FP8, 16, 3, 4, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast_g<FP8, 16, 3, 4, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast_g<BF16, 16, 3, 4, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast_g<BF16, 16, 3, 4, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast_g<FP4, 16, 3, 4, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+template __global__ void qmmf_fast_g<FP4, 16, 3, 4, true, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
 template __global__ void reduce_kernel<false>(const float* __restrict__, void* __restrict__, long long, int, float);
 template __global__ void reduce_kernel<true>(const float* __restrict__, void* __restrict__, long long, int, float);
 }

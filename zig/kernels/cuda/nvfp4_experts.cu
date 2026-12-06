@@ -646,6 +646,192 @@ __device__ __forceinline__ void decode_body(const __nv_bfloat16* __restrict__ X,
   cp_wait<0>();
 }
 
+// Split decode rows for calls of few blocks: the S warps of a CTA share each (unit, 8-row half) of an item. Warp w
+// streams k32 groups w, w + S, ... through its own ring and puts each group's products (the k16 mma from zero, both
+// halves h) and its column scales in shared memory; then each thread runs the decode form's fp32 chain over its share
+// of the half's outputs: fmaf by its column's scale, h 0 before h 1, groups in order, the global scale last, the same
+// epilogue. The chain is the decode form's, so its bits are too; only the products, which no order touches, are spread
+// over the warps. An item's rows run as two halves of 8 (its rows 8 .. 15 a unit of their own), so a stage holds 8
+// rows' inputs and a group's products are 8 rows' (rows read their own inputs only: the same bits either way).
+template <int M, int S>
+struct Split {
+  static constexpr int WM = 36, W = M * WM, SLOT = W + 32;  // a ring stage (uint4): codes and scales, 8 rows' inputs
+  static constexpr int PG = 2 * M * 2 * 2;                  // float2 a lane a group: [h][m][jp][qp]
+  static constexpr int SG = 2 * M * 2 * 16;                 // floats a group of scales: [h][m][jp][qp][gq]
+};
+
+template <int M, int S, int ST>
+constexpr int split_smem_bytes() {
+  using SP = Split<M, S>;
+  return S * ST * SP::SLOT * 16 + 2 * S * SP::PG * 32 * 8 + 2 * S * SP::SG * 4;
+}
+
+// One k32 group's products and scales of an 8-row half into this round's slot.
+template <int M, int S>
+__device__ __forceinline__ void split_products(float2* __restrict__ P, float* __restrict__ SC, const uint4* st, int lane,
+                                               int gq, int t) {
+  using SP = Split<M, S>;
+  const uint2* xs = reinterpret_cast<const uint2*>(st + SP::W);
+  const int c = gq & 1;
+#pragma unroll
+  for (int m = 0; m < M; ++m) {
+    const uint4* blk = st + m * SP::WM;
+    const uint4 wv = blk[lane];
+    const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+    const uint4 sv = blk[SP::WM - 4 + (gq >> 1)];
+    uint32_t b[4][2][2];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) fp4quad(words[j], b[j]);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const uint2 x = xs[h * 32 + lane];
+#pragma unroll
+      for (int jp = 0; jp < 2; ++jp) {
+        float p[4] = {0.f, 0.f, 0.f, 0.f};
+        mma(p, b[2 * jp][h][0], b[2 * jp + 1][h][0], b[2 * jp][h][1], b[2 * jp + 1][h][1], x.x, x.y);
+        float2* d = P + (((h * M + m) * 2 + jp) * 2) * 32 + lane;
+        d[0] = make_float2(p[0], p[1]);
+        d[32] = make_float2(p[2], p[3]);
+        if (t == 0) {
+          const float2 s = e4m3gap(comp(sv, 2 * h + jp), c);
+          float* sd = SC + ((h * M + m) * 2 + jp) * 16 + gq;
+          sd[0] = s.x;
+          sd[8] = s.y;
+        }
+      }
+    }
+  }
+}
+
+template <int M, int EPI, int S, int ST>
+__device__ __forceinline__ void split_body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+                                           const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
+                                           int NB, const int* __restrict__ items, const int* __restrict__ counts,
+                                           const int* __restrict__ members, void* __restrict__ out, int N, float limit,
+                                           int skip) {
+  using SP = Split<M, S>;
+  constexpr int SW = M * BLOCK4, SLOT = SP::SLOT, PG = SP::PG, SG = SP::SG;
+  static_assert((ST & (ST - 1)) == 0 && ST >= 2 && (S == 4 || S == 8), "a power of two ring, 4 or 8 warps");
+  extern __shared__ uint4 ring_all[];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, gq = lane >> 2, t = lane & 3;
+  uint4* ring = ring_all + warp * (ST * SLOT);
+  float2* Pall = reinterpret_cast<float2*>(ring_all + S * ST * SLOT);  // [2 buf][S q][PG][32]
+  float* Sall = reinterpret_cast<float*>(Pall + 2 * S * PG * 32);      // [2 buf][S q][SG]
+  // units: (item, half, block), the halves of an item apart so its blocks of rows 0 .. 7 run first
+  const int units = __ldg(counts) * 2 * NB, stride = gridDim.x;
+  // The producer runs ST - 1 stages ahead on this warp's sequence: units, then k32 groups w, w + S, ...
+  int pu = blockIdx.x, pg = warp;
+  const uint4* pw = W;
+  const __nv_bfloat16* px = X;
+  bool pv = false;
+  auto pfind = [&]() {
+    for (; pu < units; pu += stride) {
+      const int it = pu / (2 * NB), rem = pu - it * 2 * NB, half = rem >= NB, cb = rem - half * NB;
+      const int e = __ldg(items + 3 * it), cnt = __ldg(items + 3 * it + 2) - 8 * half;
+      if (e == skip || cnt <= 0) continue;
+      pw = W + ((size_t)e * NB + cb) * (size_t)KG * SW;
+      pg = warp;
+      pv = gq < cnt;
+      const int p = pv ? __ldg(members + __ldg(items + 3 * it + 1) + 8 * half + gq) : 0;
+      px = X + (size_t)(slots ? p / slots : p) * x_stride + 4 * t;
+      return;
+    }
+  };
+  auto produce = [&](int s) {
+    if (pu < units) {
+      const uint4* b = pw + (size_t)pg * SW;
+      uint4* d = ring + s * SLOT;
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        cp16(d + m * SP::WM + lane, b + m * BLOCK4 + lane);
+        if (lane < 4) cp16(d + m * SP::WM + SP::WM - 4 + lane, b + m * BLOCK4 + 32 + lane);
+      }
+      if (pv) {
+        uint2* xd = reinterpret_cast<uint2*>(d + SP::W);
+        cp8(xd + lane, px + pg * 32);
+        cp8(xd + 32 + lane, px + pg * 32 + 16);
+      }
+      if ((pg += S) >= KG) {
+        pu += stride;
+        pfind();
+      }
+    }
+    cp_commit();
+  };
+  pfind();
+#pragma unroll
+  for (int s = 0; s < ST - 1; ++s) produce(s);
+  // this thread's outputs: S 4, tile pair jp and column half qp (both rows of a lane's pair); S 8, one row r of them
+  const int own = S == 4 ? 2 * warp : warp, jp = own >> 2, qp = (own >> 1) & 1, r1 = own & 1;
+  int ci = 0, buf = 0;
+  for (int unit = blockIdx.x; unit < units; unit += stride) {
+    const int it = unit / (2 * NB), rem = unit - it * 2 * NB, half = rem >= NB, cb = rem - half * NB;
+    const int e = __ldg(items + 3 * it), cnt = __ldg(items + 3 * it + 2) - 8 * half;
+    if (e == skip || cnt <= 0) continue;
+    const int first = __ldg(items + 3 * it + 1) + 8 * half;
+    float2 acc[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = make_float2(0.f, 0.f);
+    for (int g0 = 0; g0 < KG; g0 += S) {
+      if (g0 + warp < KG) {
+        cp_wait<ST - 2>();
+        __syncwarp();
+        produce((ci + ST - 1) & (ST - 1));
+        split_products<M, S>(Pall + (buf * S + warp) * PG * 32, Sall + (buf * S + warp) * SG,
+                             ring + (ci & (ST - 1)) * SLOT, lane, gq, t);
+        ++ci;
+      }
+      __syncthreads();
+      // every product and scale of the round first (a slot past the last group reads stale values, never used)
+      const int n = min(S, KG - g0);
+      float2 pv2[S][2][M];
+      float sv[S][2][M];
+#pragma unroll
+      for (int q = 0; q < S; ++q)
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+          for (int m = 0; m < M; ++m) {
+            const float2* pp = Pall + (buf * S + q) * PG * 32 + (((h * M + m) * 2 + jp) * 2 + qp) * 32 + lane;
+            sv[q][h][m] = Sall[(buf * S + q) * SG + ((h * M + m) * 2 + jp) * 16 + qp * 8 + gq];
+            if constexpr (S == 4) pv2[q][h][m] = *pp;
+            else pv2[q][h][m].x = reinterpret_cast<const float*>(pp)[r1];
+          }
+#pragma unroll
+      for (int q = 0; q < S; ++q)
+        if (q < n)
+#pragma unroll
+          for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+              if constexpr (S == 4) fma2(acc[m].x, acc[m].y, pv2[q][h][m].x, pv2[q][h][m].y, sv[q][h][m]);
+              else acc[m].x = fmaf(pv2[q][h][m].x, sv[q][h][m], acc[m].x);
+            }
+      buf ^= 1;
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const float gs = __ldg(scale + e * M + m);
+      acc[m].x *= gs, acc[m].y *= gs;
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      if (S == 8 && r > 0) break;
+      const int row = 2 * t + (S == 4 ? r : r1);
+      if (row >= cnt) continue;
+      const size_t at = (size_t)__ldg(members + first + row) * N + cb * COLS + (2 * jp + qp) * 8 + gq;
+      const float v = r ? acc[0].y : acc[0].x;
+      if constexpr (EPI == 0) {
+        reinterpret_cast<float*>(out)[at] = v;
+      } else {
+        const float u = r ? acc[M - 1].y : acc[M - 1].x;
+        reinterpret_cast<__nv_bfloat16*>(out)[at] = __float2bfloat16_rn(epi_value<EPI>(v, u, limit));
+      }
+    }
+  }
+  cp_wait<0>();
+}
+
 }  // namespace tf_nvfp4_sm103
 
 // The sm_103 decode entries (4 warps, a ring of 4 stages each): SwiGLU gate-up, fp32 and bf16 down, relu^2 up, each
@@ -666,3 +852,18 @@ TF_NVFP4_DECODE(tf_nvfp4_decode_swiglu_deep, 2, 2, 16, 4)
 TF_NVFP4_DECODE(tf_nvfp4_decode_down_f32_deep, 1, 0, 16, 4)
 TF_NVFP4_DECODE(tf_nvfp4_decode_down_bf16_deep, 1, 3, 16, 4)
 TF_NVFP4_DECODE(tf_nvfp4_decode_relu2_deep, 1, 1, 16, 4)
+
+// The split decode entries (4 warps sharing each 8-row half of an item's 32-column block, a ring of 4 stages each):
+// SwiGLU gate-up, fp32 and bf16 down, relu^2 up, for calls of few blocks (a shared expert's rows), the decode bits.
+#define TF_NVFP4_SPLIT(NAME, M, EPI)                                                                                  \
+  extern "C" __global__ void __launch_bounds__(128) NAME(                                                              \
+      const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,                     \
+      const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items, const int* __restrict__ counts, \
+      const int* __restrict__ members, void* __restrict__ out, int N, float limit, int skip) {                       \
+    tf_nvfp4_sm103::split_body<M, EPI, 4, 4>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N,  \
+                                             limit, skip);                                                           \
+  }
+TF_NVFP4_SPLIT(tf_nvfp4_split_swiglu, 2, 2)
+TF_NVFP4_SPLIT(tf_nvfp4_split_down_f32, 1, 0)
+TF_NVFP4_SPLIT(tf_nvfp4_split_down_bf16, 1, 3)
+TF_NVFP4_SPLIT(tf_nvfp4_split_relu2, 1, 1)
