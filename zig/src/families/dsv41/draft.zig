@@ -891,7 +891,11 @@ pub const Drafter = struct {
             try e.ops.toF32(e.s, dr.x, dr.xf, R * c.hidden);
             try e.blas.xwT(dr.xf, dr.gate_f[j], dr.gl, R, c.hidden, ne);
         }
-        try tri_norm.route(e.t, dr.gl, kc, lay.gate_b, dr.topk, c.routed_scaling, lay.experts.count - 1, dr.pick, dr.mw, R, ne, dr.slots_moe);
+        const routed = if (e.fp8 != null and round.nativeRouteOn())
+            try fp8_linear.route(e.fp8.?, e.s, dr.gl, kc, lay.gate_b, dr.topk, c.routed_scaling, lay.experts.count - 1, dr.pick, dr.mw, R, ne, dr.slots_moe)
+        else
+            false;
+        if (!routed) try tri_norm.route(e.t, dr.gl, kc, lay.gate_b, dr.topk, c.routed_scaling, lay.experts.count - 1, dr.pick, dr.mw, R, ne, dr.slots_moe);
         if (lay.experts.mxfp4 != null) {
             // The target round's decode window directly (mxfp4_experts.prompt forwards here at these
             // shapes): the BN=32 decode kernels, with the shared expert beside the routed ones on

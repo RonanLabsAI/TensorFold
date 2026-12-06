@@ -872,7 +872,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         .rot = if (c.quant == .fp8_mxfp4) null else .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
         .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
     };
-    const use_native_attn = c.quant == .fp8_mxfp4 and e.fp8 != null and nativeAttnOn() and (hd == 128 or hd == 512) and hl % 16 == 0 and (!split_h or hl % 32 == 0) and (rd_dim == 64) and (ratio == 0 or rd.kk <= nativeAttnMaxKk());
+    const use_native_attn = c.quant == .fp8_mxfp4 and e.fp8 != null and nativeAttnOn() and (hd == 128 or hd == 512) and hl % 16 == 0 and (!split_h or hl % 32 == 0) and (rd_dim == 64) and (ratio == 0 or rd.kk <= nativeAttnMaxKkFor(split_h));
     if (use_native_attn) {
         var attn_native = attn_base;
         attn_native.h = hl;
@@ -949,7 +949,11 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try fp8_linear.routerGate(e.fp8.?, e.s, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
         break :blk 0;
     } else try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
-    try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - 1, rd.pick, rd.mw, R, c.experts, sl);
+    const routed = if (e.fp8 != null and nativeRouteOn())
+        try fp8_linear.route(e.fp8.?, e.s, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - 1, rd.pick, rd.mw, R, c.experts, sl)
+    else
+        false;
+    if (!routed) try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - 1, rd.pick, rd.mw, R, c.experts, sl);
     try rd.mark(e, .m_rt);
     if (lay.experts.mxfp4 != null) {
         const pb: ?*const cublas.Blas = if (rd.par_blas) |*b| b else null;
@@ -1364,24 +1368,34 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 
-/// TF_DS_NATIVE_ATTN_MAX_KK (default 512): the largest indexer pick count the native attention takes.
-/// `rd.kk` depends only on layer/context (the 512 min-bucket included), never on R, so D0==D1 parity
-/// never depends on the round's rows. Unparseable values keep the default.
+/// TF_DS_NATIVE_ATTN_MAX_KK (default 512 on split_h H=64 TP=1, 128 on H=32 TP=2): the largest indexer pick count
+/// the native attention takes. `rd.kk` depends only on layer/context, never on R, so D0==D1 parity never depends on R.
+pub fn parseNativeAttnMaxKkFor(text: ?[]const u8, split_h: bool) usize {
+    const def: usize = if (split_h) 512 else 128;
+    const t = text orelse return def;
+    return std.fmt.parseInt(usize, t, 10) catch def;
+}
+
 pub fn parseNativeAttnMaxKk(text: ?[]const u8) usize {
-    const t = text orelse return 512;
-    return std.fmt.parseInt(usize, t, 10) catch 512;
+    return parseNativeAttnMaxKkFor(text, true);
+}
+
+pub fn nativeAttnMaxKkFor(split_h: bool) usize {
+    const S = struct {
+        var init: bool = false;
+        var override: ?usize = null;
+    };
+    if (!S.init) {
+        if (std.c.getenv("TF_DS_NATIVE_ATTN_MAX_KK")) |v| {
+            S.override = std.fmt.parseInt(usize, std.mem.span(v), 10) catch null;
+        }
+        S.init = true;
+    }
+    return S.override orelse (if (split_h) @as(usize, 512) else 128);
 }
 
 pub fn nativeAttnMaxKk() usize {
-    const S = struct {
-        var init: bool = false;
-        var val: usize = 512;
-    };
-    if (!S.init) {
-        S.val = parseNativeAttnMaxKk(if (std.c.getenv("TF_DS_NATIVE_ATTN_MAX_KK")) |v| std.mem.span(v) else null);
-        S.init = true;
-    }
-    return S.val;
+    return nativeAttnMaxKkFor(true);
 }
 
 /// TF_DS_HC_W1_FUSE=2 (default off): at world == 1 a mix posts through the fused
@@ -1399,6 +1413,19 @@ pub fn hcW1FuseCollapse() bool {
     };
     if (!S.init) {
         S.val = parseHcW1FuseCollapse(if (std.c.getenv("TF_DS_HC_W1_FUSE")) |v| std.mem.span(v) else null);
+        S.init = true;
+    }
+    return S.val;
+}
+
+/// TF_DS_NATIVE_ROUTE (default on): bit-exact native sm_103a top-k MoE routing kernel (fp8_linear.route).
+pub fn nativeRouteOn() bool {
+    const S = struct {
+        var init: bool = false;
+        var val: bool = true;
+    };
+    if (!S.init) {
+        if (std.c.getenv("TF_DS_NATIVE_ROUTE")) |v| S.val = !std.mem.eql(u8, std.mem.span(v), "0");
         S.init = true;
     }
     return S.val;
@@ -1597,11 +1624,14 @@ fn stamp(eh: *const prompt.EngramHost) u64 {
 }
 
 test "native-attn kk cap and HC W1 fuse=2 env parsing" {
+    try std.testing.expectEqual(@as(usize, 512), parseNativeAttnMaxKkFor(null, true));
+    try std.testing.expectEqual(@as(usize, 128), parseNativeAttnMaxKkFor(null, false));
     try std.testing.expectEqual(@as(usize, 512), parseNativeAttnMaxKk(null));
     try std.testing.expectEqual(@as(usize, 512), parseNativeAttnMaxKk("512"));
     try std.testing.expectEqual(@as(usize, 128), parseNativeAttnMaxKk("128"));
     try std.testing.expectEqual(@as(usize, 0), parseNativeAttnMaxKk("0"));
     try std.testing.expectEqual(@as(usize, 512), parseNativeAttnMaxKk("nope"));
+    try std.testing.expectEqual(@as(usize, 128), parseNativeAttnMaxKkFor("nope", false));
     try std.testing.expectEqual(@as(usize, 512), parseNativeAttnMaxKk(""));
     try std.testing.expectEqual(@as(usize, 512), parseNativeAttnMaxKk("-1"));
     try std.testing.expect(parseHcW1FuseCollapse("2"));
