@@ -7,6 +7,7 @@ const Config = @import("config.zig").Config;
 const weights = @import("weights.zig");
 const cublas = @import("cublas.zig");
 const exl3_linear = @import("exl3_linear.zig");
+const tri_attn = @import("tri_attn.zig");
 
 pub const gmax = 8;
 pub const bn = 32; // output columns per CTA (4 warps x 8 cols = 1 FP8 scale block, 128 threads/CTA)
@@ -80,6 +81,9 @@ pub const Kernels = struct {
     kv_norm_rope: cuda.Function,
     rope_heads: cuda.Function,
     router_gate: cuda.Function,
+    split_bf16_rows: cuda.Function,
+    sparse_merge_rope: cuda.Function,
+    sparse_decode_rope: [2]cuda.Function,
 
     pub fn load(d: *const cuda.Driver, fatbin: []const u8) !Kernels {
         var mod = try cuda.Module.load(d, fatbin);
@@ -105,6 +109,12 @@ pub const Kernels = struct {
             .kv_norm_rope = try mod.function("tf_dsv41_kv_norm_rope"),
             .rope_heads = try mod.function("tf_dsv41_rope_heads"),
             .router_gate = try mod.function("tf_dsv41_router_gate"),
+            .split_bf16_rows = try mod.function("tf_dsv41_split_bf16_rows"),
+            .sparse_merge_rope = try mod.function("tf_dsv41_sparse_attn_merge_rope"),
+            .sparse_decode_rope = .{
+                try mod.function("tf_dsv41_sparse_attn_decode_rope"),
+                try mod.function("tf_dsv41_sparse_attn_decode_rope_hd512"),
+            },
         };
     }
 
@@ -260,7 +270,7 @@ comptime {
 
 /// Pack each source activation once per group into the caller's temporary scratch.
 pub fn mxfp8Group(k: *const Kernels, blas: *const cublas.Blas, stream: cuda.Stream, rows: usize, calls: []const exl3_linear.Call, scratch: u64, bytes: usize, batched: bool) !bool {
-    if (rows < 12 or calls.len == 0 or calls.len > gmax or scratch == 0 or scratch % 16 != 0) return false;
+    if (rows == 0 or calls.len == 0 or calls.len > gmax or scratch == 0 or scratch % 16 != 0) return false;
     var prep: Mxfp8PrepareGroup = .{ .count = @intCast(calls.len) };
     var plans: [gmax]cublas.Blas.Mxfp8 = undefined;
     const group_plan = if (batched) blas.planMxfp8Group(scratch, calls.len) else null;
@@ -413,6 +423,53 @@ pub fn prefill(k: *const Kernels, blas: *const cublas.Blas, stream: cuda.Stream,
     try blas.linearBf16Strided(x, ldx, w_ptr, out, os, out_f32, m, l.k, l.n);
 }
 
+fn routerWeightElems(lay: weights.Layer) usize {
+    // The shared expert has no router score.
+    return @as(usize, lay.experts.count - 1) * lay.experts.dims;
+}
+
+/// Cache the main model's FP16 router weights when the rest of the dense linears use MXFP8.
+pub fn buildRouterBf16(kern: *const Kernels, d: *const cuda.Driver, st: cuda.Stream, w: *weights.Weights) !cuda.DeviceBuffer {
+    var total: usize = 0;
+    for (w.layers) |lay| {
+        if (lay.gate_w != 0 and lay.gate_w_bf16 == 0) total += routerWeightElems(lay) * 2;
+    }
+    var buf = try cuda.DeviceBuffer.alloc(d, total);
+    errdefer buf.free();
+    if (total == 0) return buf;
+
+    var off: usize = 0;
+    for (w.layers) |lay| {
+        if (lay.gate_w == 0 or lay.gate_w_bf16 != 0) continue;
+        const count = routerWeightElems(lay);
+        try f16ToBf16(kern, st, lay.gate_w, buf.ptr + off, count);
+        off += count * 2;
+    }
+    off = 0;
+    for (w.layers) |*lay| {
+        if (lay.gate_w == 0 or lay.gate_w_bf16 != 0) continue;
+        lay.gate_w_bf16 = buf.ptr + off;
+        off += routerWeightElems(lay.*) * 2;
+    }
+    // The caller owns the returned allocation and must keep it alive with the weights.
+    return buf;
+}
+
+const Bf16CacheUpdate = struct {
+    ptr: *u64,
+    dst: u64,
+    buffer: ?usize = null,
+
+    fn nativeSource(w: *const weights.Weights, l: weights.Linear) ?usize {
+        if (!l.is_fp8 or l.suh != 0 or l.words == 0) return null;
+        const bytes = @as(usize, l.n) * l.k * 2;
+        for (w.buffers.items, 0..) |buf, i| {
+            if (buf.ptr == l.words and buf.len == bytes and !buf.borrowed and !buf.host_mapped) return i;
+        }
+        return null;
+    }
+};
+
 /// Load-time FP8 -> BF16 dense/shared/Engram/DSpark + router gate weight cache in one contiguous device buffer.
 /// Eliminates on-the-fly dequant and enables 5-7 us cuBLAS tcgen05 BF16 Tensor Core GEMMs for M >= bf16_min_m.
 /// Packs each layer's wo_a[0..groups] contiguously so cublasGemmStridedBatchedEx runs all groups in one launch.
@@ -428,9 +485,14 @@ pub fn buildDenseBf16(k: *const Kernels, d: *const cuda.Driver, stream: cuda.Str
         }
     }.f;
     const blockBytes = struct {
-        fn f(lay: weights.Layer, gate_elems: usize) usize {
-            var tot: usize = 0;
-            for ([_]weights.Linear{ lay.wq_a, lay.wkv, lay.wq_b, lay.wo_b }) |l| tot = align256(tot + linBytes(l));
+        fn f(wts: *const weights.Weights, lay: weights.Layer, gate_elems: usize) usize {
+            var tot = linBytes(lay.wq_a) + linBytes(lay.wkv);
+            for ([_]?weights.Linear{ lay.comp_wkv, lay.comp_wgate }) |maybe| {
+                const l = maybe orelse continue;
+                tot += if (Bf16CacheUpdate.nativeSource(wts, l)) |i| wts.buffers.items[i].len else linBytes(l);
+            }
+            tot = align256(tot);
+            for ([_]weights.Linear{ lay.wq_b, lay.wo_b }) |l| tot = align256(tot + linBytes(l));
             // Pack wo_a[0..groups] contiguously with no inter-group padding for strided batched GEMM.
             var woa: usize = 0;
             for (lay.wo_a[0..lay.groups]) |l| woa += linBytes(l);
@@ -447,62 +509,100 @@ pub fn buildDenseBf16(k: *const Kernels, d: *const cuda.Driver, stream: cuda.Str
 
     var total: usize = 0;
     const gate_elems = c.experts * c.hidden;
-    for (w.layers) |lay| total += blockBytes(lay, gate_elems);
+    for (w.layers) |lay| total += blockBytes(w, lay, gate_elems);
     if (w.dspark) |ds| {
         total = align256(total + linBytes(ds.main_proj));
-        for (ds.blocks) |lay| total += blockBytes(lay, 0);
+        for (ds.blocks) |lay| total += blockBytes(w, lay, 0);
     }
     if (total == 0) return 0;
 
+    try w.buffers.ensureUnusedCapacity(w.gpa, 1);
     var buf = try cuda.DeviceBuffer.alloc(d, total);
     errdefer buf.free();
     var off: usize = 0;
+    var updates: std.ArrayList(Bf16CacheUpdate) = .empty;
+    defer updates.deinit(w.gpa);
 
     const fillLin = struct {
-        fn f(kern: *const Kernels, st: cuda.Stream, base: u64, cursor: *usize, l: *weights.Linear, pad_after: bool) !void {
+        fn f(kern: *const Kernels, st: cuda.Stream, base: u64, cursor: *usize, l: *weights.Linear, pad_after: bool, pending: *std.ArrayList(Bf16CacheUpdate), gpa: std.mem.Allocator) !void {
             if (!l.is_fp8 or l.suh == 0) return;
             const sz = @as(usize, l.n) * l.k * 2;
             const dst = base + cursor.*;
+            try pending.append(gpa, .{ .ptr = &l.bf16, .dst = dst });
             try dequantBf16(kern, st, l.*, dst);
-            l.bf16 = dst;
             cursor.* = if (pad_after) std.mem.alignForward(usize, cursor.* + sz, 256) else cursor.* + sz;
         }
     }.f;
 
     const fillBlock = struct {
-        fn f(kern: *const Kernels, st: cuda.Stream, base: u64, cursor: *usize, lay: *weights.Layer, g_elems: usize) !void {
-            try fillLin(kern, st, base, cursor, &lay.wq_a, true);
-            try fillLin(kern, st, base, cursor, &lay.wkv, true);
-            try fillLin(kern, st, base, cursor, &lay.wq_b, true);
-            try fillLin(kern, st, base, cursor, &lay.wo_b, true);
-            for (lay.wo_a[0..lay.groups]) |*wo| try fillLin(kern, st, base, cursor, wo, false);
+        fn f(kern: *const Kernels, drv: *const cuda.Driver, st: cuda.Stream, base: u64, cursor: *usize, wts: *weights.Weights, lay: *weights.Layer, g_elems: usize, pending: *std.ArrayList(Bf16CacheUpdate)) !void {
+            try fillLin(kern, st, base, cursor, &lay.wq_a, false, pending, wts.gpa);
+            try fillLin(kern, st, base, cursor, &lay.wkv, false, pending, wts.gpa);
+            // The compressor's native BF16 weights move into the same run.
+            for ([_]*?weights.Linear{ &lay.comp_wkv, &lay.comp_wgate }) |maybe| {
+                if (maybe.*) |*l| {
+                    if (Bf16CacheUpdate.nativeSource(wts, l.*)) |i| {
+                        const dst = base + cursor.*;
+                        const bytes = wts.buffers.items[i].len;
+                        try pending.append(wts.gpa, .{ .ptr = &l.words, .dst = dst, .buffer = i });
+                        try drv.check(drv.api.cuMemcpyDtoDAsync_v2(dst, l.words, bytes, st.handle), "cuMemcpyDtoDAsync");
+                        cursor.* += bytes;
+                    } else {
+                        try fillLin(kern, st, base, cursor, l, false, pending, wts.gpa);
+                    }
+                }
+            }
+            cursor.* = align256(cursor.*);
+            try fillLin(kern, st, base, cursor, &lay.wq_b, true, pending, wts.gpa);
+            try fillLin(kern, st, base, cursor, &lay.wo_b, true, pending, wts.gpa);
+            for (lay.wo_a[0..lay.groups]) |*wo| try fillLin(kern, st, base, cursor, wo, false, pending, wts.gpa);
             cursor.* = std.mem.alignForward(usize, cursor.*, 256);
-            if (lay.idx_wq_b) |*l| try fillLin(kern, st, base, cursor, l, true);
-            if (lay.engram_wkv) |*l| try fillLin(kern, st, base, cursor, l, true);
+            if (lay.idx_wq_b) |*l| try fillLin(kern, st, base, cursor, l, true, pending, wts.gpa);
+            if (lay.engram_wkv) |*l| try fillLin(kern, st, base, cursor, l, true, pending, wts.gpa);
             if (lay.experts.mxfp4) |*mx| {
-                try fillLin(kern, st, base, cursor, &mx.sh_w1, true);
-                try fillLin(kern, st, base, cursor, &mx.sh_w3, true);
-                try fillLin(kern, st, base, cursor, &mx.sh_w2, true);
+                try fillLin(kern, st, base, cursor, &mx.sh_w1, true, pending, wts.gpa);
+                try fillLin(kern, st, base, cursor, &mx.sh_w3, true, pending, wts.gpa);
+                try fillLin(kern, st, base, cursor, &mx.sh_w2, true, pending, wts.gpa);
             }
             if (g_elems > 0 and lay.gate_w != 0) {
                 const dst = base + cursor.*;
                 try f16ToBf16(kern, st, lay.gate_w, dst, g_elems);
-                lay.gate_w_bf16 = dst;
+                try pending.append(wts.gpa, .{ .ptr = &lay.gate_w_bf16, .dst = dst });
                 cursor.* = std.mem.alignForward(usize, cursor.* + g_elems * 2, 256);
             }
         }
     }.f;
 
-    for (w.layers) |*lay| try fillBlock(k, stream, buf.ptr, &off, lay, gate_elems);
+    for (w.layers) |*lay| try fillBlock(k, d, stream, buf.ptr, &off, w, lay, gate_elems, &updates);
     if (w.dspark) |*ds| {
-        try fillLin(k, stream, buf.ptr, &off, &ds.main_proj, true);
-        for (ds.blocks) |*lay| try fillBlock(k, stream, buf.ptr, &off, lay, 0);
+        try fillLin(k, stream, buf.ptr, &off, &ds.main_proj, true, &updates, w.gpa);
+        for (ds.blocks) |*lay| try fillBlock(k, d, stream, buf.ptr, &off, w, lay, 0, &updates);
     }
     std.debug.assert(off == total);
 
-    try w.buffers.append(w.gpa, buf);
-    w.bytes += total;
-    return total;
+    for (updates.items) |update| {
+        if (update.buffer != null) {
+            try stream.synchronize();
+            break;
+        }
+    }
+    var added = total;
+    for (updates.items) |update| {
+        if (update.buffer) |i| {
+            const old = &w.buffers.items[i];
+            const bytes = old.len;
+            for (w.named.items) |*entry| {
+                if (entry.ptr == old.ptr) entry.ptr = update.dst;
+            }
+            old.free();
+            old.* = .{ .d = d, .ptr = update.dst, .len = bytes, .borrowed = true };
+            added -= bytes;
+        }
+        update.ptr.* = update.dst;
+    }
+    w.buffers.appendAssumeCapacity(buf);
+    w.bytes += added;
+    return added;
 }
 
 /// Alignment-agnostic window KV RMSNorm + RoPE + FP8 quant-dequant + ring write (works for any odd/even R).
@@ -527,6 +627,143 @@ pub fn ropeHeads(k: *const Kernels, stream: cuda.Stream, x: u64, cos: u64, sin: 
     for ([_]usize{ rows, h, hd, rd }) |v| args.add(@as(c_int, @intCast(v)));
     args.add(@as(c_int, @intFromBool(inverse)));
     try cuda.launch.launch(k.rope_heads, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = 256 }, .pdl = true }, stream, &args);
+}
+
+pub const Bf16RowSlice = extern struct {
+    out: u64 = 0,
+    width: c_int = 0,
+    stride: c_int = 0,
+};
+
+pub fn splitBf16Rows(k: *const Kernels, stream: cuda.Stream, src: u64, rows: usize, width: usize, slices: [4]Bf16RowSlice, count: usize) !void {
+    var args: cuda.Args = .{};
+    args.add(src);
+    args.add(slices);
+    args.add(@as(c_int, @intCast(width)));
+    try cuda.launch.launch(k.split_bf16_rows, .{
+        .grid = .{ .x = @intCast(rows), .y = @intCast(count) },
+        .block = .{ .x = 128 },
+        .pdl = true,
+    }, stream, &args);
+}
+
+const SparseMerge = extern struct {
+    pm: u64,
+    pl: u64,
+    po: u64,
+    sink: u64,
+    cos: u64,
+    sin: u64,
+    pos: u64,
+    out: u64,
+    rows: c_int,
+    heads: c_int,
+    hd: c_int,
+    splits: c_int,
+    split_heads: c_int,
+    online: c_int,
+
+    fn init(a: tri_attn.Attn, cos: u64, sin: u64, splits: usize, split_heads: bool, online: bool) SparseMerge {
+        return .{
+            .pm = a.parts.pm,
+            .pl = a.parts.pl,
+            .po = a.parts.po,
+            .sink = a.sink,
+            .cos = cos,
+            .sin = sin,
+            .pos = a.pos,
+            .out = a.out,
+            .rows = @intCast(a.rows),
+            .heads = @intCast(a.h),
+            .hd = @intCast(a.hd),
+            .splits = @intCast(splits),
+            .split_heads = @intFromBool(split_heads),
+            .online = @intFromBool(online),
+        };
+    }
+
+    fn launch(m: SparseMerge, k: *const Kernels, stream: cuda.Stream) !void {
+        if (m.pm == 0 or m.pl == 0 or m.po == 0) return error.MissingAttentionParts;
+        var args: cuda.Args = .{};
+        args.add(m);
+        const pairs: usize = @as(usize, @intCast(m.heads)) * @as(usize, @intCast(m.hd)) / 2;
+        try cuda.launch.launch(k.sparse_merge_rope, .{
+            .grid = .{ .x = @intCast(m.rows), .y = @intCast((pairs + 127) / 128) },
+            .block = .{ .x = 128 },
+            .pdl = true,
+        }, stream, &args);
+    }
+};
+
+const SparseDecode = extern struct {
+    q: u64,
+    wsrc: u64,
+    comp: u64,
+    csc: u64,
+    idx: u64,
+    wbase: u64,
+    cbase: u64,
+    merge: SparseMerge,
+    n_idx: c_int,
+    ring_rows: c_int,
+    window: c_int,
+    scale: f32,
+    direct: c_int,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(SparseMerge) == 88);
+    std.debug.assert(@sizeOf(SparseDecode) == 168);
+}
+
+/// Merge Triton partials in [R, head_group, splits, 16] order (with HD appended to PO).
+/// The inverse RoPE rotates the last 64 dimensions. split_heads writes two [R, H/2, HD] slabs.
+pub fn sparseAttnMergeRope(k: *const Kernels, stream: cuda.Stream, a: tri_attn.Attn, cos: u64, sin: u64, splits: usize, split_heads: bool) !void {
+    if (a.rows == 0 or a.h == 0 or (split_heads and a.h % 2 != 0) or (a.hd != 128 and a.hd != 512) or
+        splits == 0 or splits > tri_attn.attn_splits) return error.InvalidArgs;
+    try SparseMerge.init(a, cos, sin, splits, split_heads, false).launch(k, stream);
+}
+
+/// Decode ring KV and optional E2M1/E4M3 compressed keys, with inverse RoPE on the last 64 dimensions.
+/// split_heads uses two [R, H/2, HD] slabs for both Q and OUT. For split launches, parts must
+/// hold up to R * H * attn_splits FP32 states (times HD for PO), as for Triton.
+pub fn sparseAttnDecodeRope(k: *const Kernels, stream: cuda.Stream, a: tri_attn.Attn, cos: u64, sin: u64, split_heads: bool) !void {
+    if (a.rows == 0 or a.h == 0 or a.h % 16 != 0 or (split_heads and a.h % 32 != 0) or
+        (a.hd != 128 and a.hd != 512) or !a.ring or a.window == 0 or a.window % 32 != 0) return error.InvalidArgs;
+    const ring_rows = if (a.ring_rows != 0) a.ring_rows else a.wsrc_rows;
+    if (ring_rows < a.window) return error.InvalidArgs;
+    const n_idx = if (a.comp == .none) 0 else a.n_idx;
+    if (n_idx != 0 and (a.comp != .fp4 or a.idx == 0)) return error.InvalidArgs;
+    const blocks = a.window / 32 + (n_idx + 31) / 32;
+    const groups = a.h / 16;
+    const splits = @min(blocks, tri_attn.attn_splits);
+    // Keep the same logical splits in both launch paths so the BF16 probability
+    // rounding and the merge's accumulation order are independent of R.
+    const direct = splits == 1 or (a.rows * groups >= 128 and blocks <= 16);
+    const merge = SparseMerge.init(a, cos, sin, splits, split_heads, true);
+    if (!direct and (merge.pm == 0 or merge.pl == 0 or merge.po == 0)) return error.MissingAttentionParts;
+    var args: cuda.Args = .{};
+    args.add(SparseDecode{
+        .q = a.q,
+        .wsrc = a.wsrc,
+        .comp = if (n_idx != 0) a.comp.fp4.codes else 0,
+        .csc = if (n_idx != 0) a.comp.fp4.scales else 0,
+        .idx = a.idx,
+        .wbase = a.wbase orelse 0,
+        .cbase = a.cbase orelse 0,
+        .merge = merge,
+        .n_idx = @intCast(n_idx),
+        .ring_rows = @intCast(ring_rows),
+        .window = @intCast(a.window),
+        .scale = a.scale,
+        .direct = @intFromBool(direct),
+    });
+    try cuda.launch.launch(k.sparse_decode_rope[@intFromBool(a.hd == 512)], .{
+        .grid = .{ .x = @intCast(a.rows), .y = @intCast(groups), .z = if (direct) 1 else @intCast(splits) },
+        .block = .{ .x = 128 },
+        .pdl = true,
+    }, stream, &args);
+    if (!direct) try merge.launch(k, stream);
 }
 
 /// Native CUDA router gate for arbitrary R (unlocks ROUND_ROWS=48/64 past Triton _rowmm_parts AOT cap).
