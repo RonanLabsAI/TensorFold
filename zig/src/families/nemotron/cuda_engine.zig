@@ -71,9 +71,9 @@ pub const Taps = struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque, hid
 /// Serial rounds a host keeps queued ahead of the one it reads.
 pub const lookahead = 4;
 
-/// Streams a shared window holds at most (their rows together at most state.max_rows).
-/// Sixteen streams of one row fill a round by themselves; TF_NEMO_GB300_BATCH=0 reports the narrow count.
-pub const max_streams = 16;
+/// Streams a shared window holds at most (their rows together at most state.decode_max_rows).
+/// Every stream of one row fills a round by itself; TF_NEMO_GB300_BATCH=0 reports the narrow count.
+pub const max_streams = state.decode_max_rows;
 
 /// The stream count rounds held before the wide batch (the TF_NEMO_GB300_BATCH=0 shape).
 pub const narrow_streams = 8;
@@ -107,6 +107,10 @@ pub const Engine = struct {
     history_dev: u64 = 0,
     serial: ?cuda.graph.Exec = null,
     windows: [2][state.max_rows + 1]?cuda.graph.Exec = @splat(@splat(null)), // [greedy, sampled]: argmax or sample.cu
+    graphs_on: bool = false, // Options.graphs: window and shared graphs may be captured at all
+    shared_graph: ?cuda.graph.Exec = null, // the last shared round's capture, replayed while its shape holds
+    shared_sig: u64 = 0, // that capture's shape: part buffers, rows, draw modes and the graph epoch
+    shared_graph_off: bool = false, // TF_NEMO_SHARED_GRAPH=0, or a capture that failed once: shared rounds stay eager
     stats: seq_graphs.Stats = .{},
     epoch: u32 = 0, // cuda_slide's recapture moves it on: other sequences capture their graphs again
     mask_bits: u64 = 0, // the grammar bits a masked window's graphs read (one place for every single-stream window)
@@ -146,6 +150,8 @@ pub const Engine = struct {
         errdefer gpa.destroy(e);
         e.* = .{ .gpa = gpa, .io = io, .ctx = ctx, .stream = undefined, .k = undefined, .w = undefined, .b = undefined, .c = undefined, .max_len = 0, .pinned = undefined, .history = undefined };
         e.trace = std.c.getenv("TF_SLIDE_TRACE") != null;
+        e.graphs_on = opts.graphs;
+        e.shared_graph_off = envIs("TF_NEMO_SHARED_GRAPH", "0");
         e.par_shared = !envIs("TF_NEMO_PAR_SHARED", "0");
         e.c = try Config.read(gpa, io, model_dir);
         try latent.place(&e.c);
@@ -244,6 +250,7 @@ pub const Engine = struct {
     pub const Body = union(enum) {
         window: struct { rows: usize, feed: bool, mask: Mask = .{} },
         head: struct { h: *Head, rows: usize, j: usize },
+        shared: struct { segs: []const Seg, views: []const state.Buffers }, // a shared round and its parts' sampled downloads
     };
 
     /// One graph of `body` on the bound sequence's buffers, instantiated and uploaded.
@@ -276,6 +283,11 @@ pub const Engine = struct {
                 try e.ops().download(std.mem.sliceAsBytes(e.pinned.slice(u32)[pin_sampled..][0..w.rows]), e.b.sampled);
             },
             .head => |x| try x.h.level(x.rows, x.j),
+            .shared => |x| {
+                try e.forward(null).windowSegs(x.segs);
+                const host = e.pinned.slice(u32)[pin_shared..][0 .. max_streams * 64];
+                for (x.views, x.segs, 0..) |v, s, k| try e.ops().download(std.mem.sliceAsBytes(host[k * 64 + 32 ..][0..s.rows]), v.sampled);
+            },
         }
     }
 
@@ -305,6 +317,7 @@ pub const Engine = struct {
         e.stream.synchronize() catch {};
         e.spares.deinit();
         if (e.serial) |*g| g.deinit();
+        if (e.shared_graph) |*g| g.deinit();
         seq_graphs.free(e.gpa, &e.own.graphs); // masked windows'
         for (&e.windows) |*set| for (set) |*g| if (g.*) |*x| x.deinit();
         if (e.seg) |*s| s.deinit();
@@ -483,15 +496,17 @@ pub const Engine = struct {
         return mask.bits == e.mask_bits;
     }
 
-    /// Several streams' windows in one forward (eager): each stream's rows read its own caches, state and rule.
+    /// Several streams' windows in one forward: each stream's rows read its own caches, state and rule.
+    /// A round whose shape repeats replays one captured graph of the whole forward (sharedWindow);
+    /// the ids and meta uploads stay outside it, so positions and tokens move while the graph holds.
     pub fn verifyShared(e: *Engine, parts: []const Shared) !void {
         if (parts.len < 1 or parts.len > max_streams) return error.BadWindow;
         var total: usize = 0;
         for (parts) |p| {
-            if (p.rows < 1 or p.ids.len < 1 or p.ids.len > p.rows) return error.BadWindow;
+            if (p.rows < 1 or p.rows > state.max_rows or p.ids.len < 1 or p.ids.len > p.rows) return error.BadWindow;
             total += p.rows;
         }
-        if (total > state.max_rows) return error.WindowTooWide;
+        if (total > state.effectiveDecodeRows()) return error.WindowTooWide;
         try e.copied.synchronize();
         const host = e.pinned.slice(u32)[pin_shared..][0 .. max_streams * 64];
         var views: [max_streams]state.Buffers = undefined;
@@ -510,14 +525,56 @@ pub const Engine = struct {
             row0 += p.rows;
         }
         try e.copied.record(e.stream);
-        try e.forward(null).windowSegs(parts_f[0..parts.len]);
-        for (parts, 0..) |p, k| try e.ops().download(std.mem.sliceAsBytes(host[k * 64 + 32 ..][0..p.rows]), views[k].sampled);
+        if (!try e.sharedWindow(parts, parts_f[0..parts.len], views[0..parts.len], total)) {
+            try e.forward(null).windowSegs(parts_f[0..parts.len]);
+            for (parts, 0..) |p, k| try e.ops().download(std.mem.sliceAsBytes(host[k * 64 + 32 ..][0..p.rows]), views[k].sampled);
+        }
         try e.sampled_ready.record(e.stream);
         for (parts) |p| {
             e.bind(p.seq);
             e.parity ^= 1;
             e.rows = p.rows;
         }
+    }
+
+    /// Runs a shared round as a graph when its shape allows (seq_graphs.sharedEligible): the shape's
+    /// first round captures, later rounds of the same shape replay; a shape change recaptures. A
+    /// capture the driver refuses turns shared graphs off and the round runs eagerly instead.
+    fn sharedWindow(e: *Engine, parts: []const Shared, parts_f: []const Seg, views: []const state.Buffers, total: usize) !bool {
+        if (e.shared_graph_off) return false;
+        var masks_zero = true;
+        for (parts) |p| masks_zero = masks_zero and p.mask.bits == 0;
+        if (!seq_graphs.sharedEligible(e.graphs_on, e.tp != null, masks_zero, parts.len, total, state.decode_max_rows)) return false;
+        const sig = e.sharedSignature(parts, parts_f);
+        if (e.shared_graph == null or sig != e.shared_sig) {
+            if (e.shared_graph) |*g| {
+                g.deinit();
+                e.shared_graph = null;
+            }
+            e.shared_graph = e.record(.{ .shared = .{ .segs = parts_f, .views = views } }) catch {
+                e.shared_graph_off = true;
+                return false;
+            };
+            e.shared_sig = sig;
+        }
+        e.stats.replays += 1;
+        try e.shared_graph.?.launchOn(e.stream);
+        return true;
+    }
+
+    /// A shared round's shape for graph reuse: the graph epoch and, a part, its sequence's device
+    /// buffers (a freed sequence's address alone could be recycled), rows, draw mode and lesson slot.
+    fn sharedSignature(e: *const Engine, parts: []const Shared, parts_f: []const Seg) u64 {
+        var h = std.hash.Wyhash.init(e.epoch);
+        for (parts, parts_f) |p, s| {
+            h.update(std.mem.asBytes(&p.seq.ptr));
+            h.update(std.mem.asBytes(&p.seq.head));
+            h.update(std.mem.asBytes(&p.rows));
+            h.update(std.mem.asBytes(&s.sampled));
+            h.update(std.mem.asBytes(&s.slot));
+            h.update(std.mem.asBytes(&s.untaught));
+        }
+        return h.final();
     }
 
     /// Part k's drawn ids from the last shared window (row r: the token at its position + r + 1).
@@ -574,7 +631,7 @@ pub const Engine = struct {
 /// shared plan (cuda_state's latentSharedWords); a classic MoE needs tf_plan_routed's wider bounds.
 pub fn sharedSideFits(c: Config) bool {
     if (c.latent > 0) return state.latentSharedFits(c.ownShares());
-    return kern.planRoutedFits(state.max_rows, c.slots(), c.experts);
+    return kern.planRoutedFits(state.decode_max_rows, c.slots(), c.experts);
 }
 
 fn envIs(name: [:0]const u8, want: []const u8) bool {

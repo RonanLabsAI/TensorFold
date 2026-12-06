@@ -408,7 +408,7 @@ pub const Ops = struct {
 };
 
 /// tf_plan_routed's reach (nemotron_ops.cu): its picks stage in shared memory, one thread counts an expert.
-pub const plan_max_pairs = 1024;
+pub const plan_max_pairs = 2048; // nemotron_ops.cu's staged picks: 64 rows of 24 slots (32-row decode uses 768)
 pub const plan_max_experts = 1024;
 
 /// Whether tf_plan_routed plans `rows` rows of `slots` slots over `count` experts (its item and member
@@ -432,8 +432,11 @@ test "the routed plan admits a 512-expert top-22 window and keeps the old shapes
     try std.testing.expect(planRoutedFits(16, 8, 128));
     try std.testing.expectEqual(@as(u32, 128), planRoutedBlock(128));
     try std.testing.expect(planRoutedFits(1, 1, 1));
+    // wide decode rounds: 32 rows of 24 slots stage 768 picks, 64 rows 1536, both inside the 2048 staging
+    try std.testing.expect(planRoutedFits(32, 24, 512));
+    try std.testing.expect(planRoutedFits(64, 24, 512));
     // past the staged picks or the thread an expert
-    try std.testing.expect(!planRoutedFits(16, 65, 512));
+    try std.testing.expect(!planRoutedFits(16, 129, 512));
     try std.testing.expect(!planRoutedFits(16, 24, 1025));
     try std.testing.expect(!planRoutedFits(0, 8, 128));
     try std.testing.expectEqual(@as(u32, 1024), planRoutedBlock(1024));

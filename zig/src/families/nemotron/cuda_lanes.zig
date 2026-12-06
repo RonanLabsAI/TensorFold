@@ -139,7 +139,7 @@ pub const Cuda = struct {
     /// engine.max_streams too. TF_NEMO_GB300_BATCH=0 restores the serialized no-drafts shape.
     pub fn facts(self: *const Cuda) lanes.Model {
         const drafting = self.head != null;
-        const caps = batchCaps(drafting, wideBatch());
+        const caps = batchCapsRows(drafting, wideBatch(), state.effectiveDecodeRows());
         return .{
             .exact_width = caps.exact_width,
             .gpu_tokens = false,
@@ -152,7 +152,7 @@ pub const Cuda = struct {
             .window_costs = self.costs[0..self.cost_count],
             .mtp_step_ms = self.mtp_ms,
             .hidden_rows = caps.hidden_rows, // several streams' windows share a forward (Engine.verifyShared)
-            .batch_rows = state.max_rows,
+            .batch_rows = caps.batch_rows, // every stream's rows together: at 32, C16 keeps a draft a stream
             .max_streams = caps.max_streams,
         };
     }
@@ -474,15 +474,27 @@ pub const Cuda = struct {
         }
     }
 
-    /// Absorb kept rows with their following tokens, then draft: several drafting streams batched (Head.chains).
+    /// Absorb kept rows with their following tokens, then draft: several drafting streams batched
+    /// (Head.chains), and several zero-draft streams' absorbs batched too (Head.absorbs). The second
+    /// batch is the C16 fix: with every depth 0 the old loop ran a serial absorb a stream, rereading
+    /// the head's weights 16 times a round for drafts nobody would verify.
     fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
         const self = of(ptr);
         const h = self.head orelse return error.NoDraftHead;
         var drafting: usize = 0;
-        for (requests) |r| drafting += @intFromBool(r.depth > 0);
+        var zero: usize = 0;
+        for (requests) |r| {
+            drafting += @intFromBool(r.depth > 0);
+            zero += @intFromBool(r.depth == 0);
+        }
+        const plan = draftPlan(drafting, zero);
+        const total_cap = state.effectiveDecodeRows();
         var parts: [engine.max_streams]mtp.Part = undefined;
+        var aparts: [engine.max_streams]mtp.Part = undefined;
         var batched: usize = 0;
+        var abatched: usize = 0;
         var rows: usize = 0;
+        var arows: usize = 0;
         for (requests) |r| {
             const l = try self.bindLane(r.stream, if (r.rows) |path| path.len else null);
             if (r.position != self.e.pos + 1) return error.PositionMismatch;
@@ -494,7 +506,21 @@ pub const Cuda = struct {
                 first[0] = self.value(r.first orelse return error.NoFirstToken);
                 break :blk first[0..];
             };
-            if (drafting < 2 or r.depth == 0 or batched == parts.len or rows + follow.len > state.max_rows) {
+            if (r.depth == 0 and plan.batched_absorbs) {
+                if (abatched > 0 and (abatched == aparts.len or arows + follow.len > total_cap)) {
+                    try h.absorbs(aparts[0..abatched]);
+                    abatched = 0;
+                    arows = 0;
+                }
+                try self.e.ops().upload(self.e.b.sampled, std.mem.sliceAsBytes(follow));
+                aparts[abatched] = .{ .k_cache = h.k_cache, .v_cache = h.v_cache, .probs = h.probs, .ids = self.e.b.ids, .hidden = self.e.b.hidden, .sampled = self.e.b.sampled, .rule = if (self.e.sampling != null) self.e.b.rule else null, .pos = h.pos, .keep = follow.len, .depth = 0 };
+                l.keep = follow.len;
+                h.pos += follow.len;
+                abatched += 1;
+                arows += follow.len;
+                continue;
+            }
+            if (!plan.batched_drafts or r.depth == 0 or batched == parts.len or rows + follow.len > total_cap) {
                 try h.chain(follow, r.depth);
                 l.keep = h.keep;
                 continue;
@@ -507,6 +533,7 @@ pub const Cuda = struct {
             batched += 1;
             rows += follow.len;
         }
+        if (abatched > 0) try h.absorbs(aparts[0..abatched]);
         if (batched > 0) try h.chains(parts[0..batched]);
     }
 
@@ -529,16 +556,36 @@ pub const Cuda = struct {
     }
 };
 
-/// The round loop's batching shape: how wide a window may run, whether streams share forwards, how
-/// many a round holds, and how deep the head drafts (0 without one: the core never asks it to draft).
-pub const BatchCaps = struct { exact_width: u32, hidden_rows: bool, max_streams: u32, drafts: u32 };
+/// How a draft round batches: drafting streams share Head.chains and zero-draft streams share
+/// Head.absorbs, each only from two streams up (one stream keeps its captured per-stream graphs).
+pub const DraftPlan = struct { batched_drafts: bool, batched_absorbs: bool, serial: usize };
+
+pub fn draftPlan(drafting: usize, zero: usize) DraftPlan {
+    return .{
+        .batched_drafts = drafting >= 2,
+        .batched_absorbs = zero >= 2,
+        .serial = @intFromBool(drafting == 1) + @intFromBool(zero == 1),
+    };
+}
+
+/// The round loop's batching shape: how wide one stream's window may run (exact_width, the Mamba
+/// scan's bound), how many rows every stream together may take (batch_rows), whether streams share
+/// forwards, how many a round holds, and how deep the head drafts (0 without one).
+pub const BatchCaps = struct { exact_width: u32, batch_rows: u32, hidden_rows: bool, max_streams: u32, drafts: u32 };
 
 /// The caps `facts` reports: drafting batches as it always did (narrow rounds under the opt-out);
 /// without a head, the wide batch still shares forwards up to every stream a round holds.
 pub fn batchCaps(drafting: bool, wide: bool) BatchCaps {
-    if (drafting) return .{ .exact_width = state.max_rows, .hidden_rows = true, .max_streams = if (wide) engine.max_streams else engine.narrow_streams, .drafts = mtp.max_chain };
-    if (wide) return .{ .exact_width = state.max_rows, .hidden_rows = true, .max_streams = engine.max_streams, .drafts = 0 };
-    return .{ .exact_width = 1, .hidden_rows = false, .max_streams = 1, .drafts = 0 };
+    return batchCapsRows(drafting, wide, state.decode_max_rows);
+}
+
+/// batchCaps at a runtime total width (TF_NEMO_WIDE_ROWS / TF_NEMO_MAX_ROWS): a stream's own window
+/// never widens past state.max_rows, only the rows all streams share in one round do.
+pub fn batchCapsRows(drafting: bool, wide: bool, total_rows: usize) BatchCaps {
+    const total: u32 = @intCast(@max(1, @min(total_rows, state.decode_max_rows)));
+    if (drafting) return .{ .exact_width = state.max_rows, .batch_rows = total, .hidden_rows = true, .max_streams = if (wide) engine.max_streams else engine.narrow_streams, .drafts = mtp.max_chain };
+    if (wide) return .{ .exact_width = state.max_rows, .batch_rows = total, .hidden_rows = true, .max_streams = engine.max_streams, .drafts = 0 };
+    return .{ .exact_width = 1, .batch_rows = 1, .hidden_rows = false, .max_streams = 1, .drafts = 0 };
 }
 
 /// An opt-out flag's reading: unset or anything but "0" keeps the behavior.
@@ -574,4 +621,27 @@ test "no-drafts batches like drafting does, and the opt-out serializes it again"
     try std.testing.expectEqual(@as(u32, engine.narrow_streams), batchCaps(true, false).max_streams);
     // the flag: only an explicit 0 turns a behavior off
     try std.testing.expect(envOn(null) and envOn("1") and envOn("on") and !envOn("0"));
+}
+
+test "zero-draft streams absorb in one batch, and wide rounds keep a draft a stream at C16" {
+    // C16 at the old 16-row cap: every stream's depth is 0; none may run a serial MTP pass
+    const c16 = draftPlan(0, 16);
+    try std.testing.expect(c16.batched_absorbs and !c16.batched_drafts);
+    try std.testing.expectEqual(@as(usize, 0), c16.serial);
+    // a lone stream, drafting or not, keeps its captured per-stream chain
+    try std.testing.expectEqual(@as(usize, 1), draftPlan(1, 0).serial);
+    try std.testing.expectEqual(@as(usize, 1), draftPlan(0, 1).serial);
+    try std.testing.expect(!draftPlan(0, 1).batched_absorbs);
+    // mixed rounds batch each side from two streams up
+    const mixed = draftPlan(3, 2);
+    try std.testing.expect(mixed.batched_drafts and mixed.batched_absorbs and mixed.serial == 0);
+    try std.testing.expectEqual(@as(usize, 1), draftPlan(3, 1).serial);
+    // wide caps: a stream's window stays at the Mamba bound while the shared total doubles,
+    // so the core's draft budget at C16 is 32 - 16 = a draft a stream instead of none
+    const wide = batchCapsRows(true, true, 32);
+    try std.testing.expectEqual(@as(u32, state.max_rows), wide.exact_width);
+    try std.testing.expectEqual(@as(u32, @min(32, state.decode_max_rows)), wide.batch_rows);
+    try std.testing.expectEqual(@as(u32, state.decode_max_rows), batchCaps(true, true).batch_rows);
+    try std.testing.expectEqual(@as(u32, 1), batchCapsRows(false, false, 32).batch_rows);
+    try std.testing.expect(engine.max_streams >= 16);
 }

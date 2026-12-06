@@ -33,7 +33,10 @@ pub const Fns = struct {
     topk: cuda.Function,
     combine: cuda.Function,
     moe_out: cuda.Function,
+    combine4: cuda.Function,
+    moe_out4: cuda.Function,
     share_ids: cuda.Function,
+    vec4: bool, // TF_NEMO_FUSE=0: the scalar combine/moe_out kernels, bit-identical but narrower loads
 
     pub fn load(d: *const cuda.Driver) !Fns {
         var mod = try cuda.Module.load(d, cuda.kernels.nemotron_latent);
@@ -43,7 +46,10 @@ pub const Fns = struct {
             .topk = try mod.function("tf_super_topk"),
             .combine = try mod.function("tf_super_combine"),
             .moe_out = try mod.function("tf_super_moe_out"),
+            .combine4 = try mod.function("tf_super_combine4"),
+            .moe_out4 = try mod.function("tf_super_moe_out4"),
             .share_ids = try mod.function("tf_super_share_ids"),
+            .vec4 = fuseOn(if (std.c.getenv("TF_NEMO_FUSE")) |v| std.mem.span(v) else null),
         };
     }
 
@@ -51,6 +57,24 @@ pub const Fns = struct {
         x.mod.unload();
     }
 };
+
+/// TF_NEMO_FUSE's reading: unset or anything but "0" keeps the vectorized latent glue.
+pub fn fuseOn(v: ?[]const u8) bool {
+    const s = v orelse return true;
+    return !std.mem.eql(u8, s, "0");
+}
+
+/// Whether the float4 combine/moe_out kernels may run: the width and both strides in whole float4s
+/// (config.parse keeps a latent model's widths in 64s, so this is the shape it serves).
+pub fn vec4Fits(width: usize, share_stride: usize, other_stride: usize) bool {
+    return width >= 4 and width % 4 == 0 and share_stride % 4 == 0 and other_stride % 4 == 0;
+}
+
+/// Blocks of 256 threads over `width` elements, four a thread when `vec4`.
+fn vecBlocks(width: usize, vec4: bool) usize {
+    const n = if (vec4) width / 4 else width;
+    return (n + 255) / 256;
+}
 
 /// Picks a row the wide top-k keeps (one a lane), and experts it ranks (32 a lane); config.parse refuses past them.
 pub const max_picks = @import("config.zig").latent_max_picks;
@@ -371,7 +395,7 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
     // A decode window on one GPU: the shared expert needs no routing, so it runs on the side stream
     // under its fixed plan while the router, the latent projection and the routed experts run here.
     // Its rows land past the routed pairs' in ymoe, where moe_out reads them after the join below.
-    const side: ?fwd.Side = if (f.side != null and f.decode_window and f.tp == null and lt.t.ck == null and rows <= state.max_rows and state.latentSharedFits(own)) f.side.? else null;
+    const side: ?fwd.Side = if (f.side != null and f.decode_window and f.tp == null and lt.t.ck == null and rows <= state.decode_max_rows and state.latentSharedFits(own)) f.side.? else null;
     if (side) |sd| {
         try sd.fork.record(o.s);
         try sd.s.wait(sd.fork);
@@ -413,7 +437,8 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
     a.add(int(c.top_k));
     a.add(b.comb);
     a.add(int(c.latent));
-    try go(fns.combine, o.s, .{ rows, (c.latent + 255) / 256, 1 }, 256, 0, &a);
+    const combine4 = fns.vec4 and vec4Fits(c.latent, share_stride, pair_stride);
+    try go(if (combine4) fns.combine4 else fns.combine, o.s, .{ rows, vecBlocks(c.latent, combine4), 1 }, 256, 0, &a);
     try o.linear().decode(o.s, lt.out, .{ .x = b.comb }, b.delta, rows);
     if (side) |sd| try o.s.wait(sd.join); // moe_out adds the side stream's shared rows
     var z: cuda.Args = .{};
@@ -423,7 +448,8 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
     z.add(@as(i64, @intCast(shared_row)));
     z.add(int(n));
     z.add(int(c.hidden));
-    try go(fns.moe_out, o.s, .{ rows, (c.hidden + 255) / 256, 1 }, 256, 0, &z);
+    const out4 = fns.vec4 and vec4Fits(c.hidden, shared_share, shared_row);
+    try go(if (out4) fns.moe_out4 else fns.moe_out, o.s, .{ rows, vecBlocks(c.hidden, out4), 1 }, 256, 0, &z);
 }
 
 /// The shared expert's pair ids for up to `rows` rows (share i % own), written once at load.
@@ -433,6 +459,24 @@ pub fn initShareIds(fns: Fns, s: cuda.Stream, ids: u64, rows: usize, own: usize)
     a.add(int(rows * own));
     a.add(int(own));
     try go(fns.share_ids, s, .{ (rows * own + 255) / 256, 1, 1 }, 256, 0, &a);
+}
+
+test "the float4 latent glue admits only whole-float4 shapes, and TF_NEMO_FUSE=0 is its opt-out" {
+    // a latent model's own shapes: widths and strides in 64s, one GPU and across ranks
+    try std.testing.expect(vec4Fits(1024, 1024, 2048));
+    try std.testing.expect(vec4Fits(4096, 4096, 8192));
+    try std.testing.expect(vec4Fits(1024, 4096 * (22 * 2 * 1024 + 2 * 4096), 1024)); // a rank's partFloats stride
+    // anything short of a whole float4 keeps the scalar kernel
+    try std.testing.expect(!vec4Fits(1026, 1024, 2048));
+    try std.testing.expect(!vec4Fits(1024, 1022, 2048));
+    try std.testing.expect(!vec4Fits(1024, 1024, 2046));
+    try std.testing.expect(!vec4Fits(0, 0, 0));
+    // the block count shrinks fourfold and never to zero
+    try std.testing.expectEqual(@as(usize, 16), vecBlocks(4096, false));
+    try std.testing.expectEqual(@as(usize, 4), vecBlocks(4096, true));
+    try std.testing.expectEqual(@as(usize, 1), vecBlocks(1024, true));
+    // the flag: only an explicit 0 turns the vectorized glue off
+    try std.testing.expect(fuseOn(null) and fuseOn("1") and fuseOn("on") and !fuseOn("0"));
 }
 
 test "router slices and a rank's expert rows" {
