@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <stdint.h>
 
 // `.float()` of fp16 values (exact): the MoE gate's weights before torch's fp32 GEMM (model.py moe, prompt rows).
@@ -862,4 +863,211 @@ tf_ds_bf16_to_f32_vec8(const __nv_bfloat16* __restrict__ in, float* __restrict__
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
+}
+
+// ---- V15 launch fusions (ops.zig: TF_DS_CONF_FUSE / TF_DS_QKV_FUSE / TF_DS_ABSORB_FUSE, each default on with a
+// =0 opt-out restoring the unfused launches). All take device pointers and scalar metadata by value and never
+// branch on device data on the host, so every launch captures into a CUDA graph as the unfused sequence does.
+
+__device__ __forceinline__ void tf_dsv41_pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void tf_dsv41_pdl_launch() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
+// The DSpark confidence head in one launch (draft.zig body): conf[r] for r = stream * steps + s is the fp32 dot
+// of confw [D + rank] with [xc row (stream * block_rows + s) widened from bf16, the markov_embed row of token
+// out_idx[stream * ts + s] widened from bf16] -- the unfused chain's gatherRows + toF32 + toF32 + 2 copyRows +
+// cuBLAS xv (2 * N + 4 launches), fused. The bf16 -> fp32 widenings are exact, as toF32's are. The dot is a fixed
+// per-thread FMA stride over D + rank then a warp/warp-tree sum (256 threads, a row a block): deterministic, but
+// not cuBLAS SGEMM's internal order, so conf can differ from the unfused chain in the last ulps (live A/B via
+// TF_DS_CONF_FUSE=0). A token outside [0, vocab) sets *invalid (when non-null) and reads the stale embs row, and
+// a valid row is also written back to embs [rows, rank], so embs and *invalid hold exactly the unfused bytes; the
+// caller still zeroes *invalid ahead of the launch (the one memset the fusion keeps). Plain launch (no PDL): its
+// predecessor is that memset, as the unfused gathers' was.
+extern "C" __global__ void __launch_bounds__(256) tf_dsv41_dspark_conf(
+    const __nv_bfloat16* __restrict__ xc, const __nv_bfloat16* __restrict__ markov_embed,
+    const int64_t* __restrict__ out_idx, const float* __restrict__ confw, float* __restrict__ conf,
+    __nv_bfloat16* __restrict__ embs, unsigned int* invalid, int steps, int block_rows, int ts, int D, int rank_,
+    long long vocab) {
+    const int row = blockIdx.x;
+    const int stream = row / steps, s = row % steps;
+    const int64_t tok = out_idx[(long long)stream * ts + s];
+    const bool ok = tok >= 0 && tok < vocab;
+    if (!ok && invalid && threadIdx.x == 0) atomicExch(invalid, 1u);
+    const __nv_bfloat16* xr = xc + ((long long)stream * block_rows + s) * D;
+    const __nv_bfloat16* er = ok ? markov_embed + tok * rank_ : embs + (long long)row * rank_;
+    if (ok) {
+        __nv_bfloat16* eb = embs + (long long)row * rank_;
+        for (int j = threadIdx.x; j < rank_; j += blockDim.x) eb[j] = er[j];
+    }
+    const int W = D + rank_;
+    float part = 0.f;
+    for (int j = threadIdx.x; j < W; j += blockDim.x) {
+        const float x = j < D ? __bfloat162float(xr[j]) : __bfloat162float(er[j - D]);
+        part = __fmaf_rn(x, confw[j], part);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) part = __fadd_rn(part, __shfl_down_sync(0xffffffffu, part, off));
+    __shared__ float warp_sums[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sums[warp] = part;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = lane < 8 ? warp_sums[lane] : 0.f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) tot = __fadd_rn(tot, __shfl_down_sync(0xffffffffu, tot, off));
+        if (lane == 0) conf[row] = tot;
+    }
+}
+
+// dsv41_fp8.cu tf_dsv41_kv_norm_rope's body, op for op with explicit round-to-nearest intrinsics (this file builds
+// --fmad=false, that one does not; every expression there is a lone mul/add/div or an explicit __fmaf_rn, so the
+// intrinsics keep the same roundings): RMSNorm(y) * w rounded to bf16 and widened back, interleaved RoPE on the
+// last RD dims (bf16-rounded again), the 32-element UE8M0 FP8 quant-dequant when `quant`, then OUT[row] (skipped
+// when OUT is null) and RING[SLOT_OF[row]] when the slot is non-negative. 512 threads, a row a block, D <= 512 and
+// (D - RD) a multiple of 32 (ops.zig gates both): threads at or past D carry 0 through every shuffle and barrier
+// and store nothing, which at D == 512 -- the served head_dim, the fp8 kernel's own block width -- is no thread.
+__device__ __forceinline__ void tf_dsv41_kv_norm_rope_body(
+    const __nv_bfloat16* __restrict__ Y, const __nv_bfloat16* __restrict__ W, const float* __restrict__ COS,
+    const float* __restrict__ SIN, const int64_t* __restrict__ POS, __nv_bfloat16* __restrict__ OUT,
+    __nv_bfloat16* __restrict__ RING, const int64_t* __restrict__ SLOT_OF, float eps, int D, int RD, int quant,
+    int row) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const bool live = tid < D;
+    const float y = live ? __bfloat162float(Y[(size_t)row * D + tid]) : 0.f;
+    float ss = __fmul_rn(y, y);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss = __fadd_rn(ss, __shfl_down_sync(0xffffffffu, ss, off));
+    __shared__ float wsum[16];
+    if (lane == 0) wsum[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < (D >> 5)) ? wsum[lane] : 0.f;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) tot = __fadd_rn(tot, __shfl_down_sync(0xffffffffu, tot, off));
+        if (lane == 0) wsum[0] = rsqrtf(__fadd_rn(__fdiv_rn(tot, (float)D), eps));
+    }
+    __syncthreads();
+    const float rstd = wsum[0];
+    const float w = live ? __bfloat162float(W[tid]) : 0.f;
+    float v = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fmul_rn(y, rstd), w)));
+    const int rope_start = D - RD;
+    if (RD > 0 && tid >= rope_start) {
+        const int half = RD >> 1;
+        const int k = min((tid - rope_start) >> 1, half - 1);  // clamped: threads past D read a discarded pair
+        const int64_t pos = POS[row];
+        const float c = __ldg(COS + pos * half + k);
+        const float s = __ldg(SIN + pos * half + k);
+        const float partner = __shfl_xor_sync(0xffffffffu, v, 1);
+        const float rot = ((tid & 1) == 0) ? __fmaf_rn(v, c, -__fmul_rn(partner, s))
+                                           : __fmaf_rn(v, c, __fmul_rn(partner, s));
+        v = __bfloat162float(__float2bfloat16_rn(rot));
+    }
+    if (quant) {
+        float amax = fabsf(v);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        float sc = __fmul_rn(fmaxf(amax, 1e-4f), (1.0f / 448.0f));
+        uint32_t bits = __float_as_uint(sc);
+        bits = (bits + 0x007FFFFFu) & 0x7F800000u;
+        sc = __uint_as_float(bits);
+        const float qv = fminf(fmaxf(__fdiv_rn(v, sc), -448.0f), 448.0f);
+        const __nv_fp8_e4m3 f8(qv);
+        v = __fmul_rn((float)f8, sc);
+    }
+    if (!live) return;
+    const __nv_bfloat16 out_v = __float2bfloat16_rn(v);
+    if (OUT) OUT[(size_t)row * D + tid] = out_v;
+    const int64_t slot = SLOT_OF[row];
+    if (slot >= 0) RING[(size_t)slot * D + tid] = out_v;
+}
+
+// The FP8 path's q RMSNorm and window-KV norm-rope of one layer in one PDL launch (round.zig): grid (rows, 2),
+// blockIdx.y == 0 RMSNorms the q rows (XQ [rows, DQ] bf16, row strides xs / os in elements, into OUTQ) while
+// blockIdx.y == 1 runs tf_dsv41_kv_norm_rope_body on the KV rows, the two halves concurrent across SMs. The KV
+// half is dsv41_fp8.cu's kernel at its own geometry, so its bytes match the unfused launch's; the q half is a
+// fixed 512-thread stride + the same warp tree and rsqrtf, deterministic but not Triton _rmsnorm's tl.sum order,
+// so qr can differ in the last ulps (live A/B via TF_DS_QKV_FUSE=0). Launched .pdl = true, as both unfused
+// kernels are: pdl_wait before the first load, pdl_launch after the last store.
+extern "C" __global__ void __launch_bounds__(512) tf_dsv41_q_kv_norm_rope(
+    const __nv_bfloat16* __restrict__ XQ, long long xs, const __nv_bfloat16* __restrict__ WQ,
+    __nv_bfloat16* __restrict__ OUTQ, long long os, const __nv_bfloat16* __restrict__ Y,
+    const __nv_bfloat16* __restrict__ WK, const float* __restrict__ COS, const float* __restrict__ SIN,
+    const int64_t* __restrict__ POS, __nv_bfloat16* __restrict__ KOUT, __nv_bfloat16* __restrict__ RING,
+    const int64_t* __restrict__ SLOT_OF, float eps, int DQ, int DK, int RD, int quant) {
+    tf_dsv41_pdl_wait();
+    const int row = blockIdx.x;
+    if (blockIdx.y == 1) {
+        tf_dsv41_kv_norm_rope_body(Y, WK, COS, SIN, POS, KOUT, RING, SLOT_OF, eps, DK, RD, quant, row);
+    } else {
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const __nv_bfloat16* xr = XQ + (long long)row * xs;
+        float ss = 0.f;
+        for (int j = tid; j < DQ; j += blockDim.x) {
+            const float x = __bfloat162float(xr[j]);
+            ss = __fmaf_rn(x, x, ss);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) ss = __fadd_rn(ss, __shfl_down_sync(0xffffffffu, ss, off));
+        __shared__ float wsum[16];
+        if (lane == 0) wsum[warp] = ss;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = lane < 16 ? wsum[lane] : 0.f;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) tot = __fadd_rn(tot, __shfl_down_sync(0xffffffffu, tot, off));
+            if (lane == 0) wsum[0] = rsqrtf(__fadd_rn(__fdiv_rn(tot, (float)DQ), eps));
+        }
+        __syncthreads();
+        const float rstd = wsum[0];
+        __nv_bfloat16* orow = OUTQ + (long long)row * os;
+        for (int j = tid; j < DQ; j += blockDim.x) {
+            const float x = __bfloat162float(xr[j]);
+            orow[j] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(x, rstd), __bfloat162float(WQ[j])));
+        }
+    }
+    tf_dsv41_pdl_launch();
+}
+
+// DSpark absorb's per-stage kv_norm_rope launches in one PDL launch (draft.zig absorb / absorbMany): grid
+// (rows, stages), blockIdx.y the stage, each running tf_dsv41_kv_norm_rope_body on its own (y, w, ring) over the
+// shared positions and slots. Only stage `out_stage` writes `out` (the absorbs' shared, unread normed rows): the
+// caller passes the last stage, so `out` ends with exactly the sequential loop's final bytes and no two stages
+// race on it. The stages ride by value in one struct (ops.zig KvNormRopeMulti mirrors this layout).
+struct TfDsv41KvStage {
+    const __nv_bfloat16* y;
+    const __nv_bfloat16* w;
+    __nv_bfloat16* ring;
+};
+struct TfDsv41KvMulti {
+    TfDsv41KvStage stages[4];
+    const float* cos;
+    const float* sin;
+    const int64_t* pos;
+    const int64_t* slot_of;
+    __nv_bfloat16* out;
+    float eps;
+    int D;
+    int RD;
+    int quant;
+    int out_stage;
+};
+static_assert(sizeof(TfDsv41KvStage) == 24 && sizeof(TfDsv41KvMulti) == 160, "ops.zig KvNormRopeMulti layout");
+extern "C" __global__ void __launch_bounds__(512) tf_dsv41_kv_norm_rope_multi(TfDsv41KvMulti a) {
+    tf_dsv41_pdl_wait();
+    const TfDsv41KvStage st = a.stages[blockIdx.y];
+    tf_dsv41_kv_norm_rope_body(st.y, st.w, a.cos, a.sin, a.pos, (int)blockIdx.y == a.out_stage ? a.out : nullptr,
+                               st.ring, a.slot_of, a.eps, a.D, a.RD, a.quant, blockIdx.x);
+    tf_dsv41_pdl_launch();
 }

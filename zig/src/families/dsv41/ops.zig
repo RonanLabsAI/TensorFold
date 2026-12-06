@@ -24,10 +24,28 @@ pub var hc_w1_fuse: bool = true;
 /// scatterRows2 + gatherCompress2 (2 launches, no gathered intermediates) instead of 2 scatters + a memset + 2
 /// gathers + exact.compress2. TF_DS_COMP2_FUSE=0 restores the V12 chain bit for bit.
 pub var comp2_fuse: bool = true;
+/// TF_DS_CONF_FUSE (resolved at Ops.load; default on): the DSpark confidence head as dsparkConf (one launch)
+/// instead of N gathers + N+1 widenings + 2 copies + the cuBLAS xv. TF_DS_CONF_FUSE=0 restores that chain.
+pub var conf_fuse: bool = true;
+/// TF_DS_QKV_FUSE (resolved at Ops.load; default on): the FP8 path's q RMSNorm + kv norm-rope as qKvNormRope
+/// (one PDL launch a layer) instead of the two launches. TF_DS_QKV_FUSE=0 restores them.
+pub var qkv_fuse: bool = true;
+/// TF_DS_ABSORB_FUSE (resolved at Ops.load; default on): DSpark absorb's per-stage kv norm-ropes as
+/// kvNormRopeMulti (one PDL launch) instead of a launch a stage. TF_DS_ABSORB_FUSE=0 restores the loop.
+pub var absorb_fuse: bool = true;
+
+/// A fuse switch's value: unset or anything but a leading "0" is on (the switches above read the same way).
+fn fuseFlag(text: ?[]const u8) bool {
+    const t = text orelse return true;
+    return t.len == 0 or t[0] != '0';
+}
 
 fn fuseEnv() void {
     if (std.c.getenv("TF_DS_HC_W1_FUSE")) |v| hc_w1_fuse = v[0] != '0';
     if (std.c.getenv("TF_DS_COMP2_FUSE")) |v| comp2_fuse = v[0] != '0';
+    if (std.c.getenv("TF_DS_CONF_FUSE")) |v| conf_fuse = fuseFlag(std.mem.span(v));
+    if (std.c.getenv("TF_DS_QKV_FUSE")) |v| qkv_fuse = fuseFlag(std.mem.span(v));
+    if (std.c.getenv("TF_DS_ABSORB_FUSE")) |v| absorb_fuse = fuseFlag(std.mem.span(v));
 }
 
 /// tf_ds_l2_prefetch_kernel's argument: up to 16 device ranges (their first byte and length).
@@ -67,6 +85,9 @@ pub const Ops = struct {
     hc_post_collapse_norm_w1: cuda.Function,
     f32_to_bf16_vec8: cuda.Function,
     bf16_to_f32_vec8: cuda.Function,
+    dspark_conf: cuda.Function,
+    q_kv_norm_rope: cuda.Function,
+    kv_norm_rope_multi: cuda.Function,
 
     /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
     pub fn load(d: *const cuda.Driver, pointwise: []const u8, movement: []const u8, family: []const u8) !Ops {
@@ -111,6 +132,9 @@ pub const Ops = struct {
             .hc_post_collapse_norm_w1 = try fm.function("tf_dsv41_hc_post_collapse_norm_w1"),
             .f32_to_bf16_vec8 = try fm.function("tf_ds_f32_to_bf16_vec8"),
             .bf16_to_f32_vec8 = try fm.function("tf_ds_bf16_to_f32_vec8"),
+            .dspark_conf = try fm.function("tf_dsv41_dspark_conf"),
+            .q_kv_norm_rope = try fm.function("tf_dsv41_q_kv_norm_rope"),
+            .kv_norm_rope_multi = try fm.function("tf_dsv41_kv_norm_rope_multi"),
         };
     }
 
@@ -510,10 +534,113 @@ pub const Ops = struct {
         a.add(@as(c_int, @intCast(c)));
         try cuda.launch.launch(o.gather_compress2, .{ .grid = .{ .x = @min(4096, blocks(g * c, 256)) }, .block = .{ .x = 256 } }, s, &a);
     }
+
+    /// The fused kv norm-rope body's shapes (dsv41_ops.cu tf_dsv41_kv_norm_rope_body): a 512-thread block a row,
+    /// interleaved RoPE pairs inside warps. The served head_dim 512 / rope_dim 64 qualify; anything else keeps
+    /// the unfused launches.
+    pub fn kvFusedOk(dk: usize, rd: usize) bool {
+        return dk > 0 and dk <= 512 and dk % 2 == 0 and rd > 0 and rd <= dk and rd % 2 == 0 and (dk - rd) % 32 == 0;
+    }
+
+    /// qKvNormRope's shapes: kvFusedOk for the KV half, any positive width for the strided q half.
+    pub fn qKvFusedOk(dq: usize, dk: usize, rd: usize) bool {
+        return dq > 0 and kvFusedOk(dk, rd);
+    }
+
+    /// The DSpark confidence head in one launch (TF_DS_CONF_FUSE): conf fp32 [streams * steps] =
+    /// [xc rows, markov_embed rows of out_idx] widened from bf16, dotted with confw fp32 [d + rank], a row
+    /// (stream * steps + s) taking xc row stream * block_rows + s and token out_idx[stream * ts + s] (int64
+    /// [streams, ts]). embs bf16 [streams * steps, rank] and the uint32 `invalid` end with the unfused chain's
+    /// bytes (the caller zeroes `invalid` first, as it does for gatherRows). Graph-safe: pointers and scalars
+    /// by value, the token read on the device.
+    pub fn dsparkConf(o: *const Ops, s: cuda.Stream, xc: u64, markov_embed: u64, out_idx: u64, confw: u64, conf: u64, embs: u64, invalid: u64, streams: usize, steps: usize, block_rows: usize, ts: usize, d: usize, rank: usize, vocab: usize) !void {
+        const rows = streams * steps;
+        if (rows == 0) return;
+        if (steps == 0 or ts < steps or block_rows < steps or d == 0 or rank == 0 or vocab == 0) return error.UnsupportedShape;
+        var a: cuda.Args = .{};
+        for ([_]u64{ xc, markov_embed, out_idx, confw, conf, embs, invalid }) |v| a.add(v);
+        for ([_]usize{ steps, block_rows, ts, d, rank }) |v| a.add(@as(c_int, @intCast(v)));
+        a.add(@as(c_longlong, @intCast(vocab)));
+        try cuda.launch.launch(o.dspark_conf, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
+    }
+
+    /// One layer's q RMSNorm and window-KV norm-rope in one PDL launch (TF_DS_QKV_FUSE, the FP8 path):
+    /// outq [rows, dq] bf16 (row strides xs / os in elements) = RMSNorm(xq, wq, eps) beside the KV rows
+    /// normed, roped on their last rd dims, FP8 quant-dequanted when `quant`, into kout [rows, dk] and
+    /// ring row slots[r] -- tri_basic.rmsnorm + fp8_linear.kvNormRope's pair (their ring_rows goes unused
+    /// there too, so it is not taken). qKvFusedOk gates the shapes; anything else is UnsupportedShape.
+    pub fn qKvNormRope(o: *const Ops, s: cuda.Stream, xq: u64, xs: usize, wq: u64, outq: u64, os: usize, y: u64, wk: u64, cos: u64, sin: u64, pos: u64, kout: u64, ring: u64, slots: u64, eps: f32, quant: bool, rows: usize, dq: usize, dk: usize, rd: usize) !void {
+        if (rows == 0) return;
+        if (!qKvFusedOk(dq, dk, rd)) return error.UnsupportedShape;
+        var a: cuda.Args = .{};
+        a.add(xq);
+        a.add(@as(c_longlong, @intCast(xs)));
+        a.add(wq);
+        a.add(outq);
+        a.add(@as(c_longlong, @intCast(os)));
+        for ([_]u64{ y, wk, cos, sin, pos, kout, ring, slots }) |v| a.add(v);
+        a.add(eps);
+        for ([_]usize{ dq, dk, rd }) |v| a.add(@as(c_int, @intCast(v)));
+        a.add(@as(c_int, @intFromBool(quant)));
+        try cuda.launch.launch(o.q_kv_norm_rope, .{ .grid = .{ .x = @intCast(rows), .y = 2 }, .block = .{ .x = 512 }, .pdl = true }, s, &a);
+    }
+
+    /// One DSpark stage's half of kvNormRopeMulti: its wkv rows, norm weight and ring plane.
+    pub const KvStage = extern struct { y: u64 = 0, w: u64 = 0, ring: u64 = 0 };
+
+    /// tf_dsv41_kv_norm_rope_multi's argument, by value (dsv41_ops.cu TfDsv41KvMulti; the static_assert there
+    /// and the test below pin this layout): up to 4 stages over shared positions, slots and `out`, which only
+    /// stage `out_stage` writes.
+    pub const KvNormRopeMulti = extern struct {
+        stages: [4]KvStage = @splat(.{}),
+        cos: u64 = 0,
+        sin: u64 = 0,
+        pos: u64 = 0,
+        slot_of: u64 = 0,
+        out: u64 = 0,
+        eps: f32 = 0,
+        d: c_int = 0,
+        rd: c_int = 0,
+        quant: c_int = 0,
+        out_stage: c_int = 0,
+    };
+
+    /// Every stage's kv norm-rope in one PDL launch (TF_DS_ABSORB_FUSE): grid (rows, stages), each stage's
+    /// rows normed, roped and (when a.quant) FP8 quant-dequanted into its ring at a.slot_of, `a.out` written
+    /// by a.out_stage alone. kvFusedOk gates the shapes; anything else is UnsupportedShape.
+    pub fn kvNormRopeMulti(o: *const Ops, s: cuda.Stream, a: KvNormRopeMulti, rows: usize, stages: usize) !void {
+        if (rows == 0 or stages == 0) return;
+        if (stages > 4 or a.d <= 0 or a.rd <= 0 or a.out_stage < 0 or a.out_stage >= @as(c_int, @intCast(stages)) or !kvFusedOk(@intCast(a.d), @intCast(a.rd))) return error.UnsupportedShape;
+        var args: cuda.Args = .{};
+        args.add(a);
+        try cuda.launch.launch(o.kv_norm_rope_multi, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(stages) }, .block = .{ .x = 512 }, .pdl = true }, s, &args);
+    }
 };
 
 test "launch geometry of the development launchers" {
     try std.testing.expectEqual(@as(u32, 1), blocks(1, 256));
     try std.testing.expectEqual(@as(u32, 2), blocks(257, 256));
     try std.testing.expectEqual(@as(u32, 65535), blocks(1 << 40, 256));
+}
+
+test "fuse switches, fused norm shapes and the multi-stage argument layout" {
+    try std.testing.expect(fuseFlag(null));
+    try std.testing.expect(fuseFlag(""));
+    try std.testing.expect(fuseFlag("1"));
+    try std.testing.expect(!fuseFlag("0"));
+    try std.testing.expect(!fuseFlag("00"));
+    // the served head_dim / rope_dim and q_lora take the fused launches; off-shapes keep the unfused ones
+    try std.testing.expect(Ops.kvFusedOk(512, 64));
+    try std.testing.expect(Ops.qKvFusedOk(1280, 512, 64));
+    try std.testing.expect(!Ops.kvFusedOk(1024, 64));
+    try std.testing.expect(!Ops.kvFusedOk(512, 0));
+    try std.testing.expect(!Ops.kvFusedOk(512, 80)); // (512 - 80) % 32 != 0: RoPE pairs would straddle warps
+    try std.testing.expect(!Ops.kvFusedOk(511, 64));
+    try std.testing.expect(!Ops.qKvFusedOk(0, 512, 64));
+    // dsv41_ops.cu TfDsv41KvMulti, pinned there by static_assert
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(Ops.KvStage));
+    try std.testing.expectEqual(@as(usize, 160), @sizeOf(Ops.KvNormRopeMulti));
+    try std.testing.expectEqual(@as(usize, 96), @offsetOf(Ops.KvNormRopeMulti, "cos"));
+    try std.testing.expectEqual(@as(usize, 136), @offsetOf(Ops.KvNormRopeMulti, "eps"));
+    try std.testing.expectEqual(@as(usize, 152), @offsetOf(Ops.KvNormRopeMulti, "out_stage"));
 }
