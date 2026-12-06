@@ -20,6 +20,12 @@
 //!   TF_DS_DUMP_EXPERT_COUNTS=PATH               count each layer's routed expert activations into PATH (the
 //!                                               profile format), rewritten every 2 s
 //!   TF_DS_MXFP4_SC=0                            the pre-swap-AB MXFP4 decode kernels (same results, slower)
+//!   TF_DS_MXFP4_TC=1                            the routed MXFP4 decode on tcgen05 block-scaled tensor cores (sm_103a:
+//!                                               E2M1 weights x E4M3 activations; other numerics, slower on GB300)
+//!   TF_DS_HOT_SWAP=1|count                      TF_TP_WORLD=1: move hot Grace experts into HBM3e (and cold ones out)
+//!                                               between decode rounds, results unchanged (count: only count each
+//!                                               layer's Grace share); TF_DS_HOT_SWAP_PERIOD rounds between a layer's
+//!                                               swap plans (64), TF_DS_HOT_SWAP_STATS=PATH the counts every 2 s
 //!   TF_DS_WINDOW                                the streams' shared pool of positions (unset: --context; the
 //!                                               four-node lane's 2,097,152 with requests of up to --context)
 //!   TF_DS_ROUND_ROWS, TF_DS_STREAMS             a round's rows at most (16; the four-node lane's 48) and the pool's
