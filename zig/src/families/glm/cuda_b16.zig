@@ -37,7 +37,8 @@ const decode_tiles = [_]DecodeTile{
     .{ .n = 77440, .k = 4096, .bn = 64, .st = 2 }, .{ .n = 154880, .k = 4096, .bn = 64, .st = 2 },
 };
 
-fn decodeTile(n: usize, k: usize) ?DecodeTile {
+fn decodeTile(n: usize, k: usize, fast: bool) ?DecodeTile {
+    if (fast and n == 4096 and (k == 4096 or k == 5632)) return .{ .n = n, .k = k, .bn = 64, .st = 2 };
     for (decode_tiles) |t| if (t.n == n and t.k == k) return t;
     return null;
 }
@@ -71,8 +72,12 @@ pub fn matmul(set: glue.Set, stream: cuda.Stream, x: u64, x_stride: usize, w: u6
         return cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(m, 128)), .y = @intCast(cdiv(n, bn)) }, .block = .{ .x = 256 }, .shared = shared }, stream, &a);
     }
     if (m >= rows_from) return cuda.launch.launch(set.glue.bmm_rows, .{ .grid = .{ .x = @intCast(cdiv(m, 128)), .y = @intCast(cdiv(n, 64)) }, .block = .{ .x = 128 } }, stream, &a);
-    if (decodeTile(n, k)) |t| {
-        if (x % 16 == 0 and x_stride % 8 == 0 and n % 8 == 0 and out % 16 == 0 and part % 16 == 0) {
+    if (x % 16 == 0 and x_stride % 8 == 0 and n % 8 == 0 and out % 16 == 0 and part % 16 == 0) {
+        if (set.fast_b16 and sk == 1 and m <= 16 and k == 4096 and (n == 24896 or n == 154880)) {
+            try cuda.launch.launch(set.glue.bmm_d64k128s3, .{ .grid = .{ .x = 1, .y = @intCast(cdiv(n, 64)) }, .block = .{ .x = 128 }, .shared = glue.bmm_d64k128s3_smem }, stream, &a);
+            return;
+        }
+        if (decodeTile(n, k, set.fast_b16)) |t| {
             const f = switch (t.bn * 10 + t.st) {
                 321 => set.glue.bmm_d32s1,
                 322 => set.glue.bmm_d32s2,

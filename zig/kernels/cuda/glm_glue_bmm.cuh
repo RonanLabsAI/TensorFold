@@ -130,7 +130,7 @@ struct Tile {
     const int tile = f32 ? BM * LDO * 4 : BM * LDH * 2;
     return tile > STAGED ? tile : STAGED;
   }
-  static_assert(KS == 32 || KS == 64, "swizzles for rows of 4 or 8 chunks");
+  static_assert(KS == 32 || KS == 64 || KS == 128, "swizzles for rows of 4, 8 or 16 chunks");
   __device__ static int swz(int r) { return KS == 32 ? (r >> 1) & 3 : r & 7; }
 };
 
@@ -380,25 +380,27 @@ extern "C" __global__ void __launch_bounds__(128)
   glm_bmm::bmm<16, 64, 64, 1, 4>(x, w, out, part, m, x_stride, n, k, sk, 0, f32);
 }
 
-// Decode windows on aligned rows as Triton's _bmm stages a row (cuda_b16.decodeTile, 4 warps): 16 x BN, K 64, slice z.
+// Decode windows on aligned rows as Triton's _bmm stages a row (cuda_b16.decodeTile, 4 warps): 16 x BN, slice z.
 namespace glm_bmm {
-template <int BN, int ST>
+template <int BN, int ST, int KS>
 __device__ __forceinline__ void dec_tile(const __nv_bfloat16* x, const __nv_bfloat16* w, void* out, float* part,
                                          int64_t m, int64_t x_stride, int64_t n, int64_t k, int sk, int f32) {
   void* o = sk > 1 ? static_cast<void*>(part + blockIdx.z * m * n) : out;
-  bmm_tiles<16, BN, 64, ST, 1, 4, false, true>(x, w, o, m, x_stride, n, k, sk, sk > 1 ? 1 : f32);
+  bmm_tiles<16, BN, KS, ST, 1, 4, false, true>(x, w, o, m, x_stride, n, k, sk, sk > 1 ? 1 : f32);
 }
 }  // namespace glm_bmm
-#define TF_GLM_DEC_TILE(name, BN, ST)                                                                              \
-  extern "C" __global__ void __launch_bounds__(128)                                                                \
-      name(const __nv_bfloat16* x, const __nv_bfloat16* w, void* out, float* part, int64_t m, int64_t x_stride,  \
-           int64_t n, int64_t k, int sk, int f32) {                                                                \
-    glm_bmm::dec_tile<BN, ST>(x, w, out, part, m, x_stride, n, k, sk, f32);                                       \
+#define TF_GLM_DEC_TILE(name, BN, ST, KS)                                                                \
+  extern "C" __global__ void __launch_bounds__(128)                                                      \
+      name(const __nv_bfloat16* x, const __nv_bfloat16* w, void* out, float* part, int64_t m, int64_t x_stride,\
+           int64_t n, int64_t k, int sk, int f32) {                                                      \
+    glm_bmm::dec_tile<BN, ST, KS>(x, w, out, part, m, x_stride, n, k, sk, f32);                          \
   }
-TF_GLM_DEC_TILE(tf_glm_bmm_d32s1, 32, 1)
-TF_GLM_DEC_TILE(tf_glm_bmm_d32s2, 32, 2)
-TF_GLM_DEC_TILE(tf_glm_bmm_d32s3, 32, 3)
-TF_GLM_DEC_TILE(tf_glm_bmm_d64s2, 64, 2)
+TF_GLM_DEC_TILE(tf_glm_bmm_d32s1, 32, 1, 64)
+TF_GLM_DEC_TILE(tf_glm_bmm_d32s2, 32, 2, 64)
+TF_GLM_DEC_TILE(tf_glm_bmm_d32s3, 32, 3, 64)
+TF_GLM_DEC_TILE(tf_glm_bmm_d64s2, 64, 2, 64)
+// GB300's wide projections and vocabulary head move more of each weight row per stage. The K16 MMA order is unchanged.
+TF_GLM_DEC_TILE(tf_glm_bmm_d64k128s3, 64, 3, 128)
 #undef TF_GLM_DEC_TILE
 
 // Prompt windows (_bmm_rows): 128 x 64 a block of 4 warps, K 32 at a time, the slices added in order in registers.
