@@ -329,3 +329,302 @@ template __global__ void nvfp4_expert_kernel<1, 1, 4>(const __nv_bfloat16* __res
 TF_NVFP4_PROMPT(tf_nvfp4_prompt_relu2, 1, 1, 8)
 TF_NVFP4_PROMPT(tf_nvfp4_prompt_swiglu, 2, 2, 4)
 TF_NVFP4_PROMPT(tf_nvfp4_prompt_down, 1, 3, 8)
+
+// sm_103 decode rows (TF_SM103_EXPERTS, default on). Swap-AB: the weights are the mma's A (two 8-column tiles of a
+// block a call) and up to 8 rows its B, so a decode row costs half the mma of the form above. Each warp streams its
+// (unit, row tile, k32 group) sequence, unit boundaries included, through its own ring of ST cp.async stages (codes,
+// scales and the rows' inputs), and unpacks e2m1 codes and e4m3 scales with Blackwell's cvt where the image is
+// arch-specific (sm_100a / sm_103a / sm_120a), fp4pair and e4m3f elsewhere. Every output's fp32 chain is the decode
+// form's: the same k16 products from zero in one mma, fmaf by its column's scale, h 0 before h 1, groups in order, the
+// global scale last, then the same epilogue arithmetic; so its bits are too (fma.rn.f32x2 is two fmaf).
+#if defined(__CUDA_ARCH__) && ((defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ >= 1000) || \
+                               (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000))
+#define TF_NVFP4_HW 1
+#else
+#define TF_NVFP4_HW 0
+#endif
+
+namespace tf_nvfp4_sm103 {
+
+using tf_nvfp4_experts::BLOCK4;
+
+// fp4pair(w, 8h) and fp4pair(w, 8h + 4) for both halves h: nibble pairs (2h, 2h + 4) and (2h + 1, 2h + 5).
+__device__ __forceinline__ void fp4quad(uint32_t w, uint32_t (&b)[2][2]) {
+#if TF_NVFP4_HW
+  // bytes 0 and 1 of q hold nibbles (0, 4) and (2, 6), of r (1, 5) and (3, 7), the first in the low nibble
+  constexpr uint32_t LO = 0x0F0F0F0Fu;
+  const uint32_t q = (w & LO) | ((w >> 12) & ~LO), r = ((w >> 4) & LO) | ((w >> 16) & ~LO);
+  asm("{ .reg .b8 a0, a1, a2, a3; mov.b32 {a0, a1, a2, a3}, %4; cvt.rn.bf16x2.e2m1x2 %0, a0; cvt.rn.bf16x2.e2m1x2 %1, a1;"
+      " mov.b32 {a0, a1, a2, a3}, %5; cvt.rn.bf16x2.e2m1x2 %2, a0; cvt.rn.bf16x2.e2m1x2 %3, a1; }"
+      : "=r"(b[0][0]), "=r"(b[1][0]), "=r"(b[0][1]), "=r"(b[1][1])
+      : "r"(q), "r"(r));
+#else
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    b[h][0] = tf_nvfp4_experts::fp4pair(w, 8 * h);
+    b[h][1] = tf_nvfp4_experts::fp4pair(w, 8 * h + 4);
+  }
+#endif
+}
+
+// e4m3f of bytes c and c + 2 of x (c 0 or 1).
+__device__ __forceinline__ float2 e4m3gap(uint32_t x, int c) {
+#if TF_NVFP4_HW
+  const uint32_t two = __byte_perm(x, 0u, c ? 0x31u : 0x20u);
+  uint32_t p;
+  asm("{ .reg .b16 lo, hi; mov.b32 {lo, hi}, %1; cvt.rn.bf16x2.e4m3x2 %0, lo; }" : "=r"(p) : "r"(two));
+  return make_float2(__uint_as_float(p << 16), __uint_as_float(p & 0xFFFF0000u));
+#else
+  return make_float2(tf_nvfp4_experts::e4m3f((x >> (8 * c)) & 0xFFu), tf_nvfp4_experts::e4m3f((x >> (8 * c + 16)) & 0xFFu));
+#endif
+}
+
+// a[i] = fmaf(p[i], s, a[i]) for i 0, 1: one fma.rn.f32x2 from sm_100 on.
+__device__ __forceinline__ void fma2(float& a0, float& a1, float p0, float p1, float s) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  asm("{ .reg .b64 a, p, s; mov.b64 a, {%0, %1}; mov.b64 p, {%2, %3}; mov.b64 s, {%4, %4}; fma.rn.f32x2 a, p, s, a;"
+      " mov.b64 {%0, %1}, a; }"
+      : "+f"(a0), "+f"(a1)
+      : "f"(p0), "f"(p1), "f"(s));
+#else
+  a0 = fmaf(p0, s, a0);
+  a1 = fmaf(p1, s, a1);
+#endif
+}
+
+__device__ __forceinline__ void cp8(void* dst, const void* src) {
+  const uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(d), "l"(src));
+}
+
+// A warp's columns: JN pairs of 8-column tiles (2: a whole 32-column block, 1: half of one, twice the warps).
+// A ring stage (uint4): per m, the block's codes this warp reads (32 uint4, or 16 of uint2 halves) and its 4 scale
+// uint4; then the inputs, [row half][h][lane] uint2 (rows gq and gq + 8).
+template <int M, int JN>
+struct Slot {
+  static constexpr int WM = (JN == 2 ? 32 : 16) + 4, W = M * WM, X = 64, ALL = W + X;
+};
+
+template <int M, int JN, int ST>
+constexpr int smem_bytes(int warps) {
+  return warps * ST * Slot<M, JN>::ALL * 16;
+}
+
+// One k32 group of a row tile: RN halves of 8 rows. acc[m][rn][jp][q]: column (2 (jp0 + jp) + q / 2) * 8 + gq,
+// row rn * 8 + 2t + q % 2.
+template <int M, int JN, int RN>
+__device__ __forceinline__ void stage(float (&acc)[M][2][JN][4], const uint4* st, int lane, int gq, int jp0) {
+  using S = Slot<M, JN>;
+  const uint2* xs = reinterpret_cast<const uint2*>(st + S::W);
+  const int c = gq & 1;
+#pragma unroll
+  for (int m = 0; m < M; ++m) {
+    const uint4* blk = st + m * S::WM;
+    uint32_t words[2 * JN];
+    if constexpr (JN == 2) {
+      const uint4 wv = blk[lane];
+      words[0] = wv.x, words[1] = wv.y, words[2] = wv.z, words[3] = wv.w;
+    } else {
+      const uint2 wv = reinterpret_cast<const uint2*>(blk)[lane];
+      words[0] = wv.x, words[1] = wv.y;
+    }
+    const uint4 sv = blk[S::WM - 4 + (gq >> 1)];
+    uint32_t b[2 * JN][2][2];
+#pragma unroll
+    for (int j = 0; j < 2 * JN; ++j) fp4quad(words[j], b[j]);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      uint2 x[RN];
+#pragma unroll
+      for (int rn = 0; rn < RN; ++rn) x[rn] = xs[(rn * 2 + h) * 32 + lane];
+#pragma unroll
+      for (int jp = 0; jp < JN; ++jp) {
+        float p[RN][4];
+#pragma unroll
+        for (int rn = 0; rn < RN; ++rn) {
+          p[rn][0] = p[rn][1] = p[rn][2] = p[rn][3] = 0.f;
+          mma(p[rn], b[2 * jp][h][0], b[2 * jp + 1][h][0], b[2 * jp][h][1], b[2 * jp + 1][h][1], x[rn].x, x[rn].y);
+        }
+        // column 2 J * 8 + gq's scale of 16-block h is byte (2 (J & 1) + c) of word 2h + J / 2 ... of uint4 gq / 2,
+        // with J = jp0 + jp the tile pair: word 2h + J holds tiles 2J and 2J + 1 as bytes c and c + 2
+        const float2 s = e4m3gap(comp(sv, 2 * h + jp0 + jp), c);
+#pragma unroll
+        for (int rn = 0; rn < RN; ++rn) {
+          float(&a)[4] = acc[m][rn][jp];
+          fma2(a[0], a[1], p[rn][0], p[rn][1], s.x);
+          fma2(a[2], a[3], p[rn][2], p[rn][3], s.y);
+        }
+      }
+    }
+  }
+}
+
+template <int N>
+struct Rows {
+  static constexpr int value = N;
+};
+
+template <int EPI>
+__device__ __forceinline__ float epi_value(float a, float u, float limit) {
+  if constexpr (EPI == 1) return relu2(a);
+  else if constexpr (EPI == 2) return swiglu(a, u, limit);
+  else return a;
+}
+
+template <int M, int EPI, int WARPS, int JN, int ST, int U>
+__device__ __forceinline__ void decode_body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+                                            const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
+                                            int NB, const int* __restrict__ items, const int* __restrict__ counts,
+                                            const int* __restrict__ members, void* __restrict__ out, int N,
+                                            float limit, int skip) {
+  static_assert((ST & (ST - 1)) == 0 && ST >= 2 * U, "a power of two ring, U groups an iteration (KG % U == 0)");
+  using S = Slot<M, JN>;
+  constexpr int SW = M * BLOCK4, SLOT = S::ALL, PARTS = 2 / JN;  // PARTS warps a 32-column block
+  extern __shared__ uint4 ring_all[];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, gq = lane >> 2, t = lane & 3;
+  uint4* ring = ring_all + warp * (ST * SLOT);
+  const int units = __ldg(counts) * NB * PARTS, stride = gridDim.x * WARPS;
+  // The producer runs ST - U stages ahead on the compute's own sequence: units, their 16-row tiles, k32 groups.
+  int pu = blockIdx.x * WARPS + warp, pg = 0, pr0 = 0, pcnt = 0, pfirst = 0, pjh = 0;
+  const uint4* pw = W;
+  const __nv_bfloat16* px[2] = {X, X};
+  bool pv[2] = {false, false};
+  auto ptile = [&]() {  // the row tile at pr0: inputs of rows pr0 + gq and pr0 + gq + 8
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int r = pr0 + gq + 8 * i;
+      pv[i] = r < pcnt;
+      const int p = pv[i] ? __ldg(members + pfirst + r) : 0;
+      px[i] = X + (size_t)(slots ? p / slots : p) * x_stride + 4 * t;
+    }
+  };
+  auto pfind = [&]() {
+    for (; pu < units; pu += stride) {
+      const int bu = pu / PARTS, it = bu / NB, cb = bu - it * NB;
+      const int e = __ldg(items + 3 * it), cnt = __ldg(items + 3 * it + 2);
+      if (e == skip || cnt <= 0) continue;
+      pcnt = cnt;
+      pfirst = __ldg(items + 3 * it + 1);
+      pjh = pu - bu * PARTS;
+      pw = W + ((size_t)e * NB + cb) * (size_t)KG * SW;
+      pr0 = 0;
+      pg = 0;
+      ptile();
+      return;
+    }
+  };
+  auto produce = [&](int s) {
+    if (pu < units) {
+      const uint4* b = pw + (size_t)pg * SW;
+      uint4* d = ring + s * SLOT;
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        if constexpr (JN == 2) cp16(d + m * S::WM + lane, b + m * BLOCK4 + lane);
+        else cp8(reinterpret_cast<uint2*>(d + m * S::WM) + lane, reinterpret_cast<const uint2*>(b + m * BLOCK4 + lane) + pjh);
+        if (lane < 4) cp16(d + m * S::WM + S::WM - 4 + lane, b + m * BLOCK4 + 32 + lane);
+      }
+      uint2* xd = reinterpret_cast<uint2*>(d + S::W);
+#pragma unroll
+      for (int i = 0; i < 2; ++i)
+        if (pv[i]) {
+          cp8(xd + (2 * i) * 32 + lane, px[i] + pg * 32);
+          cp8(xd + (2 * i + 1) * 32 + lane, px[i] + pg * 32 + 16);
+        }
+      if (++pg == KG) {
+        pg = 0;
+        pr0 += 16;
+        if (pr0 < pcnt) ptile();
+        else {
+          pu += stride;
+          pfind();
+        }
+      }
+    }
+    cp_commit();
+  };
+  pfind();
+#pragma unroll
+  for (int s = 0; s < ST - U; ++s) produce(s);
+  int ci = 0;
+  for (int unit = blockIdx.x * WARPS + warp; unit < units; unit += stride) {
+    const int bu = unit / PARTS, it = bu / NB, cb = bu - it * NB, jp0 = (unit - bu * PARTS) * JN;
+    const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+    if (e == skip || cnt <= 0) continue;
+    for (int r0 = 0; r0 < cnt; r0 += 16) {
+      float acc[M][2][JN][4];
+#pragma unroll
+      for (int m = 0; m < M; ++m)
+#pragma unroll
+        for (int rn = 0; rn < 2; ++rn)
+#pragma unroll
+          for (int jp = 0; jp < JN; ++jp) acc[m][rn][jp][0] = acc[m][rn][jp][1] = acc[m][rn][jp][2] = acc[m][rn][jp][3] = 0.f;
+      // a second half of 8 rows (warp-uniform), decided outside the k loop so its groups share one block
+      auto kloop = [&](auto rn) {
+        for (int g = 0; g < KG; g += U) {
+          cp_wait<ST - 2 * U>();
+          __syncwarp();
+#pragma unroll
+          for (int u = 0; u < U; ++u) produce((ci + ST - U + u) & (ST - 1));
+#pragma unroll
+          for (int u = 0; u < U; ++u) stage<M, JN, decltype(rn)::value>(acc, ring + ((ci + u) & (ST - 1)) * SLOT, lane, gq, jp0);
+          ci += U;
+        }
+      };
+      if (cnt - r0 > 8) kloop(Rows<2>{});
+      else kloop(Rows<1>{});
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const float gs = __ldg(scale + e * M + m);
+#pragma unroll
+        for (int rn = 0; rn < 2; ++rn)
+#pragma unroll
+          for (int jp = 0; jp < JN; ++jp)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[m][rn][jp][q] *= gs;
+      }
+#pragma unroll
+      for (int rn = 0; rn < 2; ++rn)
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          const int row = r0 + rn * 8 + 2 * t + r;
+          if (row >= cnt) continue;
+          const size_t base = (size_t)__ldg(members + first + row) * N + cb * COLS + gq;
+#pragma unroll
+          for (int jp = 0; jp < JN; ++jp)
+#pragma unroll
+            for (int hi = 0; hi < 2; ++hi) {
+              const size_t at = base + (2 * (jp0 + jp) + hi) * 8;
+              const float v = acc[0][rn][jp][2 * hi + r];
+              if constexpr (EPI == 0) {
+                reinterpret_cast<float*>(out)[at] = v;
+              } else {
+                const float o = epi_value<EPI>(v, acc[M - 1][rn][jp][2 * hi + r], limit);
+                reinterpret_cast<__nv_bfloat16*>(out)[at] = __float2bfloat16_rn(o);
+              }
+            }
+        }
+    }
+  }
+  cp_wait<0>();
+}
+
+}  // namespace tf_nvfp4_sm103
+
+// The sm_103 decode entries (4 warps, a ring of 4 stages each): SwiGLU gate-up, fp32 and bf16 down, relu^2 up, each
+// with a warp a 32-column block and (_half) a warp a half block, for calls of few blocks (a shared expert's rows).
+#define TF_NVFP4_DECODE(NAME, M, EPI, ST, U)                                                                              \
+  extern "C" __global__ void __launch_bounds__(128) NAME(                                                              \
+      const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,                     \
+      const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items, const int* __restrict__ counts, \
+      const int* __restrict__ members, void* __restrict__ out, int N, float limit, int skip) {                       \
+    tf_nvfp4_sm103::decode_body<M, EPI, 4, 2, ST, U>(X, x_stride, slots, W, scale, KG, NB, items, counts, members,   \
+                                                     out, N, limit, skip);                                            \
+  }
+TF_NVFP4_DECODE(tf_nvfp4_decode_swiglu, 2, 2, 4, 1)
+TF_NVFP4_DECODE(tf_nvfp4_decode_down_f32, 1, 0, 4, 1)
+TF_NVFP4_DECODE(tf_nvfp4_decode_down_bf16, 1, 3, 4, 1)
+TF_NVFP4_DECODE(tf_nvfp4_decode_relu2, 1, 1, 4, 1)
+TF_NVFP4_DECODE(tf_nvfp4_decode_swiglu_deep, 2, 2, 16, 4)
+TF_NVFP4_DECODE(tf_nvfp4_decode_down_f32_deep, 1, 0, 16, 4)
+TF_NVFP4_DECODE(tf_nvfp4_decode_down_bf16_deep, 1, 3, 16, 4)
+TF_NVFP4_DECODE(tf_nvfp4_decode_relu2_deep, 1, 1, 16, 4)

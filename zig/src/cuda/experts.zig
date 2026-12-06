@@ -273,6 +273,7 @@ pub const Nvfp4Experts = struct {
     fns: [4]Function, // by Epi, then relu^2 up
     resident: [4]usize, // blocks the grid may hold: per SM times SMs
     prompt_fns: [3]Function, // relu^2 up, SwiGLU gate-up, bf16 sums down
+    sm103: ?Sm103 = null, // the sm_103 decode entries, when the image has them for this GPU (TF_SM103_EXPERTS)
 
     pub const cols = 32; // output columns a block
     pub const words = 144; // int32 a (32 columns, 32 inputs) block: 128 code words, then 16 of e4m3 scales
@@ -308,7 +309,50 @@ pub const Nvfp4Experts = struct {
             f.* = try mod.function(name);
             try f.allowDynamicShared(promptSmem(parts, wn));
         }
+        if (sm103Enabled()) e.sm103 = Sm103.resolve(mod, sms) catch null;
         return e;
+    }
+
+    /// nvfp4_experts.cu's sm_103 decode rows: Swap-AB mma (the weights' columns its rows, 8 decode rows its columns),
+    /// a ring of cp.async stages a warp across units, the e2m1 and e4m3 cvt of arch-specific images; the decode form's
+    /// bits. Wide: 4 stages, a group an iteration; deep: 16 stages, 4 groups an iteration, for calls of few blocks.
+    pub const Sm103 = struct {
+        fns: [2][4]Function, // wide, deep; by fns' index
+        resident: [2][4]usize,
+        sms: usize,
+
+        pub const entries = [2][4][:0]const u8{
+            .{ "tf_nvfp4_decode_swiglu", "tf_nvfp4_decode_down_f32", "tf_nvfp4_decode_down_bf16", "tf_nvfp4_decode_relu2" },
+            .{ "tf_nvfp4_decode_swiglu_deep", "tf_nvfp4_decode_down_f32_deep", "tf_nvfp4_decode_down_bf16_deep", "tf_nvfp4_decode_relu2_deep" },
+        };
+        pub const stages = [2]usize{ 4, 16 };
+        pub const deep_groups = 4; // k32 groups a deep iteration: K / 32 a multiple of it
+
+        /// Dynamic shared bytes: 4 warps' rings, a stage `parts` blocks of 36 uint4 and 16 rows' inputs (64 uint4).
+        pub fn smem(parts: usize, depth: usize) u32 {
+            return @intCast(4 * stages[depth] * (parts * 36 + 64) * 16);
+        }
+
+        /// The entries when the module has them and its SASS is datacenter Blackwell's (sm_100 / sm_103).
+        fn resolve(mod: Module, sms: usize) !Sm103 {
+            var x: Sm103 = .{ .fns = undefined, .resident = undefined, .sms = sms };
+            for (entries, 0..) |set, v| for (set, 0..) |name, i| {
+                const f = try mod.function(name);
+                const sass = try f.attribute(.binary_version);
+                if (sass < 100 or sass > 109) return error.NotDatacenterBlackwell;
+                const need = smem(if (i == 0) 2 else 1, v);
+                try f.allowDynamicShared(need);
+                x.fns[v][i] = f;
+                x.resident[v][i] = @max(1, try f.occupancy(128, need)) * sms;
+            };
+            return x;
+        }
+    };
+
+    /// TF_SM103_EXPERTS=0 keeps the decode form above on every GPU; unset or anything else lets sm_103 use Sm103.
+    pub fn sm103Enabled() bool {
+        const v = std.c.getenv("TF_SM103_EXPERTS") orelse return true;
+        return !std.mem.eql(u8, std.mem.span(v), "0");
     }
 
     pub fn unload(e: *Nvfp4Experts) void {
@@ -321,7 +365,11 @@ pub const Nvfp4Experts = struct {
         const kg = (if (gate) l.dims else l.width) / 32;
         const nb = (if (gate) l.width else l.dims) / cols;
         const ei: usize = if (gate and l.relu2) 3 else @backingInt(epi);
-        const grid = @min((items * nb + 3) / 4, e.resident[ei]);
+        const units = items * nb;
+        // the sm_103 rows read inputs 8 bytes at a time: rows 16-byte aligned (the Python engine's always are)
+        const fast: ?*const Sm103 = if (e.sm103) |*x| (if (in.x % 16 == 0 and in.stride % 8 == 0) x else null) else null;
+        const depth: usize = if (fast) |x| @intFromBool(units < 4 * x.sms and kg % Sm103.deep_groups == 0) else 0;
+        const grid = @min((units + 3) / 4, if (fast) |x| x.resident[depth][ei] else e.resident[ei]);
         if (grid < 1) return;
         var a: launch_.Args = .{};
         a.add(in.x);
@@ -335,7 +383,13 @@ pub const Nvfp4Experts = struct {
         a.add(@as(i32, @intCast(if (gate) l.width else l.dims)));
         a.add(if (gate) l.limit else @as(f32, 0.0));
         a.add(skip);
-        try launch_.launch(e.fns[ei], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+        const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } };
+        if (fast) |x| {
+            var c = cfg;
+            c.shared = Sm103.smem(if (ei == 0) 2 else 1, depth);
+            return launch_.launch(x.fns[depth][ei], c, s, &a);
+        }
+        try launch_.launch(e.fns[ei], cfg, s, &a);
     }
 
     /// Prompt rows on a plan of at most `items` items of 64 pairs: up (relu^2 or SwiGLU by the layer), bf16 sums down.
@@ -460,6 +514,9 @@ test "nvfp4 rows of either kind are refused when the format is not loaded" {
     try std.testing.expectEqual(@as(u32, 2 * 17408), Nvfp4Experts.promptSmem(1, 8)); // 64 rows x 64 inputs, 8 x 2 blocks
     try std.testing.expectEqual(@as(u32, 2 * 17408), Nvfp4Experts.promptSmem(2, 4));
     try std.testing.expectEqual(@as(u32, 3 * 12800), Nvfp4Experts.promptSmem(1, 4));
+    // nvfp4_experts.cu smem_bytes<M, 2, ST>(4): 4 warps x ST stages x (36 M + 64) uint4
+    try std.testing.expectEqual(@as(u32, 4 * 4 * 100 * 16), Nvfp4Experts.Sm103.smem(1, 0));
+    try std.testing.expectEqual(@as(u32, 4 * 16 * 136 * 16), Nvfp4Experts.Sm103.smem(2, 1));
 }
 
 test "a packed fp8 expert puts each word where fp8/experts.py's pack does" {
