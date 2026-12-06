@@ -24,8 +24,8 @@ const inline_request = 256;
 const inline_limit: u32 = 208;
 const send_inline = 1 << 3; // IBV_SEND_INLINE
 const collect_threads = 256;
-const chunk_early_bytes = 320 * 1024;
-const chunk_default_bytes = 640 * 1024;
+const chunk_min_bytes = 320 * 1024;
+const default_chunks = 2;
 const mtu_4096 = 5;
 const wc_recv_rdma_with_imm = 129;
 const host_register_portable = 0x01;
@@ -41,7 +41,7 @@ pub const Settings = struct {
     collect_blocks: u32 = 0,
     collect_grain: u32 = 4,
     single_rail_max: u32 = 256 * 1024, // TF_RDMA_SINGLE_RAIL_BYTES=0 keeps striping
-    chunk: ?bool = null, // TF_RDMA_CHUNK=0 disables, =1 lowers the crossover to 320 KiB
+    chunk: ?bool = null, // TF_RDMA_CHUNK=0 disables, =1 enables at 320 KiB
     pdl: bool = true,
     own_early: bool = true,
     unroll: bool = true,
@@ -171,14 +171,14 @@ pub const Ring = struct {
     k: Kernels,
     s: Settings,
     gb300: bool,
-    chunk_min: u32,
+    chunks: u32,
     rank: u32,
     world: u32,
     hr: HostReg,
     send: Pinned,
     recv: Pinned,
     meta: Pinned,
-    scalars: cuda.DeviceBuffer, // seq (u64), staged (u32), probe (8 x u64)
+    scalars: cuda.DeviceBuffer, // seq (u64), staged (u32), optional probe (4 counters + timestamp per slot)
     nics: [max_devices]Nic = undefined,
     nd: u32 = 0,
     peers: [max_ranks]Peer = @splat(.{}),
@@ -219,12 +219,13 @@ pub const Ring = struct {
             const mode = std.fmt.parseInt(u1, std.mem.span(value), 10) catch return error.BadInfo;
             s.chunk = mode != 0;
         }
-        const chunk_min: u32 = if (k.chunks == null or world != 2 or devices.len != 2 or s.slots < 4)
+        const requested_chunks = try envInt("TF_RDMA_CHUNKS", default_chunks);
+        if (requested_chunks < 2 or requested_chunks > 4) return error.BadInfo;
+        // Both ranks can stage a full gather before either begins collecting; keep two gathers' slots.
+        const chunks = if (k.chunks == null or world != 2 or devices.len != 2 or s.slots < 2 * requested_chunks)
             0
-        else if (s.chunk) |enabled|
-            if (enabled) chunk_early_bytes else 0
-        else if (gb300)
-            chunk_default_bytes
+        else if (s.chunk orelse gb300)
+            requested_chunks
         else
             0;
         if (s.stage_blocks == 0) s.stage_blocks = if (gb300) 64 else 16;
@@ -242,10 +243,10 @@ pub const Ring = struct {
         errdefer recv.free(&hr);
         var meta = try Pinned.alloc(d, &hr, (s.slots * world + 1 + 2 * s.slots + 1) * 8);
         errdefer meta.free(&hr);
-        var scalars = try cuda.DeviceBuffer.alloc(d, 80);
+        var scalars = try cuda.DeviceBuffer.alloc(d, if (s.probing) 16 + (4 + @as(usize, s.slots)) * 8 else 16);
         errdefer scalars.free();
         try scalars.fill8(0, null);
-        r.* = .{ .d = d, .verbs = verbs, .k = k, .s = s, .gb300 = gb300, .chunk_min = chunk_min, .rank = rank, .world = world, .hr = hr, .send = send, .recv = recv, .meta = meta, .scalars = scalars };
+        r.* = .{ .d = d, .verbs = verbs, .k = k, .s = s, .gb300 = gb300, .chunks = chunks, .rank = rank, .world = world, .hr = hr, .send = send, .recv = recv, .meta = meta, .scalars = scalars };
         r.v = &r.verbs;
         errdefer for (r.nics[0..r.nd]) |*n| r.closeNic(n);
         for (devices) |name| {
@@ -341,7 +342,9 @@ pub const Ring = struct {
     }
 
     fn layout(r: *const Ring) u32 {
-        return (r.chunk_min << 6) | 0x20 | r.s.slots;
+        // Preserve the wire layout for disabled and two-chunk peers with the same crossover.
+        const chunk_min: u32 = if (r.chunks != 0) chunk_min_bytes else 0;
+        return (chunk_min << 6) | ((r.chunks -| default_chunks) << 6) | 0x20 | r.s.slots;
     }
 
     fn qpKinds(r: *const Ring) usize {
@@ -512,17 +515,33 @@ pub const Ring = struct {
         const vector_bytes: u64 = if (bf16) 32 else 16;
         const own_bytes = @as(u64, vectors) * vector_bytes;
         const own: DevicePtr = if (r.s.own_early) recv + r.rank * own_bytes else 0;
-        if (r.chunk_min != 0 and wire_bytes >= r.chunk_min) {
-            // Keep the second chunk's start 32-byte aligned when the input/output is aligned.
-            const first = std.mem.alignForward(u32, vectors / 2, 2);
-            const next = @as(u64, first) * vector_bytes;
-            try r.stage(stream, send, first, own, first, first, bf16, true);
-            try r.stage(stream, send + next, vectors - first, if (own != 0) own + next else 0, vectors - first, vectors - first, bf16, true);
-            try r.collectPacked(stream, send, recv, first, vectors, bf16, true, 1);
-            try r.collectPacked(stream, send + next, recv + next, vectors - first, vectors, bf16, true, 0);
+        if (r.chunks != 0 and wire_bytes >= chunk_min_bytes) {
+            switch (r.chunks) {
+                2 => try r.gatherChunks(2, stream, send, recv, own, vectors, vector_bytes, bf16),
+                3 => try r.gatherChunks(3, stream, send, recv, own, vectors, vector_bytes, bf16),
+                4 => try r.gatherChunks(4, stream, send, recv, own, vectors, vector_bytes, bf16),
+                else => unreachable,
+            }
         } else {
             try r.stage(stream, send, vectors, own, vectors, vectors, bf16, false);
             try r.collectPacked(stream, send, recv, vectors, vectors, bf16, false, 0);
+        }
+    }
+
+    fn gatherChunks(r: *Ring, comptime count: u32, stream: cuda.Stream, send: DevicePtr, recv: DevicePtr, own: DevicePtr, vectors: u32, vector_bytes: u64, bf16: bool) Error!void {
+        const chunks = chunkPlan(count, vectors);
+        var offset: u32 = 0;
+        inline for (0..count) |i| {
+            const n = chunks[i];
+            const at = @as(u64, offset) * vector_bytes;
+            try r.stage(stream, send + at, n, if (own != 0) own + at else 0, n, n, bf16, true);
+            offset += n;
+        }
+        offset = 0;
+        inline for (0..count) |i| {
+            const at = @as(u64, offset) * vector_bytes;
+            try r.collectPacked(stream, send + at, recv + at, chunks[i], vectors, bf16, true, count - 1 - i);
+            offset += chunks[i];
         }
     }
 
@@ -633,13 +652,23 @@ pub const Ring = struct {
 
     /// Mean ns for stage, doorbell to every flag and copy-out, followed by count. Each chunk counts as a sample.
     pub fn probes(r: *Ring) Error![4]f64 {
-        var host: [8]u64 = undefined;
+        if (!r.s.probing) return @splat(0);
+        var host: [4]u64 = undefined;
         try r.scalars.download(16, std.mem.sliceAsBytes(&host));
-        try r.d.check(r.d.api.cuMemsetD8_v2(r.scalar(16), 0, 64), "cuMemsetD8");
+        try r.d.check(r.d.api.cuMemsetD8_v2(r.scalar(16), 0, @sizeOf(@TypeOf(host))), "cuMemsetD8");
         const n: f64 = if (host[3] > 0) @floatFromInt(host[3]) else 1;
         return .{ @as(f64, @floatFromInt(host[0])) / n, @as(f64, @floatFromInt(host[1])) / n, @as(f64, @floatFromInt(host[2])) / n, @floatFromInt(host[3]) };
     }
 };
+
+fn chunkPlan(count: u32, vectors: u32) [4]u32 {
+    // Even vector boundaries keep later FP32 chunks 32-byte aligned. The last owns any remainder.
+    const step = std.mem.alignForward(u32, vectors / count, 2);
+    var sizes: [4]u32 = undefined;
+    @memset(sizes[0 .. count - 1], step);
+    sizes[count - 1] = vectors - step * (count - 1);
+    return sizes;
+}
 
 fn envInt(name: [:0]const u8, fallback: u32) Error!u32 {
     const value = std.c.getenv(name) orelse return fallback;
@@ -669,6 +698,27 @@ test "every declaration compiles (the GPU and verbs paths run only on the nodes)
 test "the info a peer reads is a plain extern struct (it crosses the link as bytes)" {
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(Info));
     try std.testing.expectEqual(@as(usize, 120), @offsetOf(Info, "recv"));
+}
+
+test "chunk plans cover every eligible row and preserve even vector starts" {
+    for (2..5) |count| {
+        for (1..129) |rows| {
+            for ([_]u32{ 4, 8 }) |floats_per_vector| {
+                const vectors: u32 = @intCast(rows * 2560 / floats_per_vector);
+                if (vectors * 16 < chunk_min_bytes) continue;
+                const sizes = chunkPlan(@intCast(count), vectors);
+                var total: u32 = 0;
+                for (sizes[0..count]) |size| {
+                    try std.testing.expect(total % 2 == 0);
+                    try std.testing.expect(size > 0);
+                    total += size;
+                }
+                try std.testing.expectEqual(vectors, total);
+            }
+        }
+    }
+    const odd = chunkPlan(3, chunk_min_bytes / 16 + 1);
+    try std.testing.expectEqualSlices(u32, &.{ 6828, 6828, 6825 }, odd[0..3]);
 }
 
 test "a failed neighbor stage releases both local stages' device waits" {

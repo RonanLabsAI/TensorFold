@@ -8,6 +8,7 @@ const weights = @import("weights.zig");
 const cublas = @import("cublas.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const tri_attn = @import("tri_attn.zig");
+const tri_index = @import("tri_index.zig");
 
 pub const gmax = 8;
 pub const bn = 32; // output columns per CTA (4 warps x 8 cols = 1 FP8 scale block, 128 threads/CTA)
@@ -87,6 +88,7 @@ pub const Kernels = struct {
     sparse_merge_rope: cuda.Function,
     sparse_decode_rope: [2]cuda.Function,
     sparse_decode_rope_hd512_split: cuda.Function,
+    index_score_rows: ?cuda.Function = null,
 
     pub fn load(d: *const cuda.Driver, fatbin: []const u8) !Kernels {
         var mod = try cuda.Module.load(d, fatbin);
@@ -121,6 +123,7 @@ pub const Kernels = struct {
                 try mod.function("tf_dsv41_sparse_attn_decode_rope_hd512"),
             },
             .sparse_decode_rope_hd512_split = try mod.function("tf_dsv41_sparse_attn_decode_rope_hd512_split"),
+            .index_score_rows = if (nativeIndexEnabled()) try indexScoreKernel(mod) else null,
         };
     }
 
@@ -783,6 +786,56 @@ pub fn sparseAttnDecodeRope(k: *const Kernels, stream: cuda.Stream, a: tri_attn.
         .pdl = true,
     }, stream, &args);
     if (!direct) try merge.launch(k, stream);
+}
+
+const IndexScoreRows = extern struct {
+    q: u64,
+    k: u64,
+    scales: u64,
+    weights: u64,
+    vis: u64,
+    out: u64,
+    tmax: u64,
+    n: c_int,
+    keys: c_int,
+};
+
+pub fn nativeIndexEnabled() bool {
+    const v = std.c.getenv("TF_DS_NATIVE_IDX") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(v), "0");
+}
+
+pub fn indexScoreKernel(module: cuda.Module) !?cuda.Function {
+    const f = try module.function("tf_dsv41_index_score_rows");
+    return if (try f.attribute(.binary_version) == 103) f else null;
+}
+
+/// Score contiguous BF16 queries [rows,32,128] against BF16 or packed FP4 keys [n,128].
+/// Output is FP32 [rows,n] or ordered int64 keys, with optional int64 maxima per 64-column tile.
+pub fn indexScoreRows(f: cuda.Function, stream: cuda.Stream, q: u64, k: tri_index.IndexK, w: u64, vis: u64, n: usize, out: u64, keys: bool, tmax: ?u64, rows: usize) !void {
+    comptime std.debug.assert(@sizeOf(IndexScoreRows) == 64);
+    if (rows == 0 or n == 0) return;
+    if (rows > 65535 or n > std.math.maxInt(c_int) or (!keys and tmax != null)) return error.InvalidArgs;
+    var args: cuda.Args = .{};
+    args.add(IndexScoreRows{
+        .q = q,
+        .k = switch (k) {
+            .bf16 => |ptr| ptr,
+            .fp4 => |fp4| fp4.codes,
+        },
+        .scales = if (k == .fp4) k.fp4.scales else 0,
+        .weights = w,
+        .vis = vis,
+        .out = out,
+        .tmax = tmax orelse 0,
+        .n = @intCast(n),
+        .keys = @intFromBool(keys),
+    });
+    try cuda.launch.launch(f, .{
+        .grid = .{ .x = @intCast((n + tri_index.tile - 1) / tri_index.tile), .y = @intCast(rows) },
+        .block = .{ .x = 256 },
+        .pdl = true,
+    }, stream, &args);
 }
 
 /// Native CUDA router gate for arbitrary R (unlocks ROUND_ROWS=48/64 past Triton _rowmm_parts AOT cap).
