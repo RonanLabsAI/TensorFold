@@ -289,9 +289,11 @@ pub const Drafter = struct {
     conf_pinned: ?[*]f32 = null,
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
-    // TF_DS_DRAFT_RDMA (read once in init, default on): the stages' gathers over the RDMA ring like the
-    // target round's; 0 puts every draft gather back on NCCL. Fixed before any pass graph captures.
+    // TF_DS_DRAFT_RDMA (default on): stages' gathers over RDMA ring (0 forces NCCL).
+    // TF_DS_DRAFT_RDMA_BF16 (default off): opt-in BF16-narrowed draft stage gathers (lossless FP32 ring by default
+    // so 3-stage DSpark acceptance does not dip on 2x GB300).
     draft_rdma: bool = true,
+    draft_rdma_bf16: bool = false,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
     streams: usize = 0,
     steps: usize = 0,
@@ -330,6 +332,7 @@ pub const Drafter = struct {
         dr.conf_pinned = null;
         dr.graphs = null;
         dr.draft_rdma = if (std.c.getenv("TF_DS_DRAFT_RDMA")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        dr.draft_rdma_bf16 = if (std.c.getenv("TF_DS_DRAFT_RDMA_BF16")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         if (!dr.draft_rdma) std.log.info("dsv41: DSpark gathers on NCCL (TF_DS_DRAFT_RDMA=0)", .{});
         dr.rows = try a.take(6 * R * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
@@ -485,7 +488,7 @@ pub const Drafter = struct {
     /// the same way, so the gathered rows agree bit for bit across ranks as the fp32 gather's did.
     fn gatherStage(dr: *const Drafter, e: *const Engine, src: u64, dst: u64, R: usize, d: usize) !void {
         const count = R * d;
-        switch (stageGather(e.world, e.two != null, if (e.ring) |r| r.s.max_bytes else null, count, dr.draft_rdma, round.rdma_bf16)) {
+        switch (stageGather(e.world, e.two != null, if (e.ring) |r| r.s.max_bytes else null, count, dr.draft_rdma, dr.draft_rdma_bf16 and round.rdma_bf16)) {
             .pair => try e.two.?.pairGather(e, src, dst, R, d, 4),
             .bf16_ring => try e.ring.?.gatherBf16(e.s, src, count, dst),
             .nccl => try e.comm.allGather(src, dst, count, .f32, e.s),

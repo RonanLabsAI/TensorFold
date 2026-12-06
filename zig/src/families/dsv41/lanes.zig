@@ -586,10 +586,9 @@ pub const Lanes = struct {
             .shared_costs = self.sc[0..self.m.eng.round_rows],
             .draft_probabilities = drafting,
             .draft_streams = drafting,
-            // plain rounds compete with the DSpark pass: at saturation (a shared batch whose drafted rate
-            // cannot beat its plain rate on the measured overheads) every stream's depth is 0, draftFn asks
-            // for nothing and runs no pass, and probePlain probes bring drafting back when it pays again
-            .plain_guard = drafting,
+            // TF_DS_PLAIN_GUARD=1 (opt-in): let plain rounds compete with DSpark at saturation; off by default
+            // so lone-stream and high-throughput 2x GB300 rounds keep full drafting without probe overhead.
+            .plain_guard = drafting and if (std.c.getenv("TF_DS_PLAIN_GUARD")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false,
         };
     }
 
@@ -1631,7 +1630,7 @@ test "passCap: resume_rows below pass_from, then pass_rows" {
     try std.testing.expectEqual(@as(usize, model.chunk_rows), ln.passCap(4 * model.resume_rows));
 }
 
-test "a drafting lane puts plain rounds in competition with the DSpark pass; without a drafter nothing changes" {
+test "a drafting lane defaults plain_guard off while keeping draft_probabilities and draft_streams" {
     var m: Model = undefined;
     var dr = std.mem.zeroes(draft.Drafter);
     dr.n = 5;
@@ -1641,7 +1640,7 @@ test "a drafting lane puts plain rounds in competition with the DSpark pass; wit
     m.streams = 16;
     var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &m, .peer = null };
     const with = ln.facts();
-    try std.testing.expect(with.plain_guard and with.draft_probabilities and with.draft_streams and with.drafts == 5);
+    try std.testing.expect(!with.plain_guard and with.draft_probabilities and with.draft_streams and with.drafts == 5);
     m.dr = null;
     const without = ln.facts();
     try std.testing.expect(!without.plain_guard and !without.draft_probabilities and !without.mtp);

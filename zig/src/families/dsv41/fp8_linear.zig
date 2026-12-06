@@ -94,7 +94,7 @@ pub const Kernels = struct {
                 try mod.function("tf_dsv41_dense_bf16_m8_sk8"),
                 try mod.function("tf_dsv41_dense_bf16_m8_sk16"),
             },
-            .dense_bf16_small = if (std.c.getenv("TF_DS_DENSE_BF16_SMALL")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true,
+            .dense_bf16_small = if (std.c.getenv("TF_DS_DENSE_BF16_SMALL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false,
             .dense_mxfp8 = if (std.c.getenv("TF_DS_DENSE_MXFP8")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false,
             .r1 = try mod.function("tf_dsv41_fp8_glinear_r1"),
             .r2 = try mod.function("tf_dsv41_fp8_glinear_r2"),
