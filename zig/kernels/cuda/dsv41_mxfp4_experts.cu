@@ -2417,19 +2417,20 @@ __device__ __forceinline__ void sc_warp(
 }
 
 // Grace NVLink-C2C host expert gate+up+SwiGLU for one 32-column CTA tile (4 warps x 8 cols): the 512B-coalesced SMEM
-// staging path of routed_gate_up_split_body (identical arithmetic), with caller-provided SMEM.
+// staging path of routed_gate_up_split_body (identical arithmetic), with caller-provided SMEM. Column tile `ytile`
+// (32 columns): blockIdx.y when negative.
 template <bool M16>
 __device__ __forceinline__ void host_gate_up_tile(
     const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
     const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,
     const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,
     int D, int I, float limit, int e_loc, int cnt, int first, const int* __restrict__ members,
-    __nv_bfloat16* __restrict__ xd, uint4 (*sm_w)[8][32], uint8_t (*sm_s)[8 * 160]) {
+    __nv_bfloat16* __restrict__ xd, uint4 (*sm_w)[8][32], uint8_t (*sm_s)[8 * 160], int ytile = -1) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int gq = lane >> 2;
     const int t = lane & 3;
-    const int col_base = blockIdx.y * 32 + warp * 8;
+    const int col_base = (ytile < 0 ? (int)blockIdx.y : ytile) * 32 + warp * 8;
     const int KG = D >> 5;
     const int KG4 = D >> 7;
     const int u4_per_row = D >> 5;
@@ -2522,17 +2523,18 @@ __device__ __forceinline__ void host_gate_up_tile(
 }
 
 // Grace NVLink-C2C host expert down for one 32-column CTA tile (4 warps x 8 cols): routed_down_split_body's
-// load-once SMEM path (identical arithmetic), with caller-provided SMEM.
+// load-once SMEM path (identical arithmetic), with caller-provided SMEM. Column tile `ytile`: blockIdx.y when negative.
 template <bool M16>
 __device__ __forceinline__ void host_down_tile(
     const __nv_bfloat16* __restrict__ xd, const uint8_t* __restrict__ host_w2_codes,
     const uint8_t* __restrict__ host_w2_scales, int I, int D, int e_loc, int cnt, int first,
-    const int* __restrict__ members, float* __restrict__ y, uint4 (*sm_w)[576], uint8_t (*sm_s)[8 * 72]) {
+    const int* __restrict__ members, float* __restrict__ y, uint4 (*sm_w)[576], uint8_t (*sm_s)[8 * 72],
+    int ytile = -1) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int gq = lane >> 2;
     const int t = lane & 3;
-    const int col_base = blockIdx.y * 32 + warp * 8;
+    const int col_base = (ytile < 0 ? (int)blockIdx.y : ytile) * 32 + warp * 8;
     const int KG = I >> 5;
     const int KG4 = I >> 7;
     const int u4_per_row = I >> 5;
@@ -2957,68 +2959,202 @@ tf_dsv41_mxfp4_dn_tk(const __nv_bfloat16* __restrict__ xd,
 // Split HBM3e + Grace NVLink-C2C token-tile kernels. Grid: (min(P, maxu + ceil(P / 8)), N / 32), Block: 128 (same
 // arguments as gu_sc2_split / dn_sc2_split). A host expert is one work item running the M16 C2C staging tile of
 // gu_sc2_split on every 32-column CTA; HBM tiles run tk_cta on the first N / 64 column CTAs (the rest exit).
-extern "C" __global__ void __launch_bounds__(128)
-tf_dsv41_mxfp4_gu_tk_split(const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
-                           const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
-                           const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,
-                           const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,
-                           const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,
-                           int hbm_e, int D, int I, float limit,
-                           const int* __restrict__ active_ids, const int* __restrict__ active_count,
-                           const int* __restrict__ member_off, const int* __restrict__ member_cnt,
-                           const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {
-    constexpr size_t TK_B = sizeof(dsv41_mxfp4::TkSmem<true, dsv41_mxfp4::TK_GU_ST>);
-    constexpr size_t HO_B = 4 * 8 * 32 * sizeof(uint4) + 4 * 8 * 160;
-    __shared__ __align__(16) uint8_t smem[TK_B > HO_B ? TK_B : HO_B];
-    dsv41_mxfp4::pdl_wait();
-    int u, r0;
-    if (!dsv41_mxfp4::tk_tile(active_ids, member_cnt, active_count[0], hbm_e, blockIdx.x, u, r0)) return;
-    const int cnt = member_cnt[u];
-    const int slot = active_ids[u];
-    if (slot >= hbm_e) {
-        dsv41_mxfp4::host_gate_up_tile<true>(
-            X, x_stride, top_k, host_w1_codes, host_w1_scales, host_w3_codes, host_w3_scales, D, I, limit,
-            slot - hbm_e, cnt, member_off[u], members, xd, reinterpret_cast<uint4(*)[8][32]>(smem),
-            reinterpret_cast<uint8_t(*)[8 * 160]>(smem + 4 * 8 * 32 * sizeof(uint4)));
-    } else {
-        if ((int)blockIdx.y >= (I >> 6)) return;
-        dsv41_mxfp4::tk_cta<true, dsv41_mxfp4::TK_GU_ST>(
-            X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, limit, slot, r0,
-            min(cnt, r0 + dsv41_mxfp4::TK_T), member_off[u], members, xd, nullptr, blockIdx.y * 64,
-            *reinterpret_cast<dsv41_mxfp4::TkSmem<true, dsv41_mxfp4::TK_GU_ST>*>(smem));
+// V15 (TF_DS_MXFP4_V15=0 keeps the V14 grid mapping): the CTAs are mapped by their linear launch index, Grace units
+// (host expert, 32 columns) spread uniformly among the HBM units (tile, 64 columns) -- see v15_place.
+namespace dsv41_mxfp4 {
+
+// V15 CTA placement. The Grace C2C tiles are bound by NVLink-C2C bandwidth (~345 of ~375 GB/s alone at R = 128,
+// insensitive to cache hints and deeper prefetch) and run several times longer than an HBM tile, so where they sit
+// in the launch order decides how much of the C2C time hides under the HBM work. The V14 grid (x: work tile, y:
+// column tile) puts the host experts first in every column row, but the HBM tiles leave the upper half of the column
+// rows (64-column CTAs on an N / 32 grid) empty: the last half of the launch is Grace-only, a C2C tail with the HBM
+// work already done. Mapping the linear CTA index L over the NG Grace units and NH HBM units instead, with the Grace
+// units spread uniformly over the first M positions (M = NG + NH: uniform interleave; M = NG: Grace first), keeps
+// the C2C link busy from the first to the last wave. GB300 (I = 2304, 70 Grace experts, Zipf 1.0, cold L2): gate/up
+// + down -13 to -18% at R = 16-128. Uniform beats Grace-first (+19 to +55% slower at R = 16-128: front-loaded Grace
+// CTAs fill the SMs' CTA slots and starve the HBM tiles), 48-304 persistent Grace CTAs (+1 to +5% or worse) and
+// front-weighted spreads; Grace-first wins only for the R <= 8 gate/up with one or two Grace experts (too few Grace
+// CTAs to fill the link when spread). Measured and dropped: L2 evict-first / streaming / no-L1 Grace loads and a
+// register prefetch of the next 512B group (Grace-only time within +-2%), down's Grace weights staged before
+// griddepcontrol.wait with gate/up triggering its dependents early (+0.2%). Units are independent and every
+// output keeps its CTA arithmetic, so outputs are bit-identical to V14 for any mapping. L >= NG + NH exits.
+__device__ __forceinline__ bool v15_place(long L, long NG, long NH, bool grace_first, long& idx) {
+    const long N = NG + NH;
+    if (L >= N) {
+        idx = -1;
+        return false;
     }
-    dsv41_mxfp4::pdl_launch();
+    const long M = grace_first ? NG : N;
+    if (L >= M) {
+        idx = L - NG;
+        return false;
+    }
+    const long g0 = (L * NG) / M, g1 = ((L + 1) * NG) / M;
+    if (g1 != g0) {
+        idx = g0;
+        return true;
+    }
+    idx = L - g0;
+    return false;
 }
 
-extern "C" __global__ void __launch_bounds__(128)
-tf_dsv41_mxfp4_dn_tk_split(const __nv_bfloat16* __restrict__ xd,
-                           const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
-                           const uint8_t* __restrict__ host_w2_codes, const uint8_t* __restrict__ host_w2_scales,
-                           int hbm_e, int I, int D,
-                           const int* __restrict__ active_ids, const int* __restrict__ active_count,
-                           const int* __restrict__ member_off, const int* __restrict__ member_cnt,
-                           const int* __restrict__ members, float* __restrict__ y) {
-    constexpr size_t TK_B = sizeof(dsv41_mxfp4::TkSmem<false, dsv41_mxfp4::TK_DN_ST>);
-    constexpr size_t HO_B = 4 * 576 * sizeof(uint4) + 4 * 8 * 72;
+// V15: host experts (the first n_host active indices) and the token-tile total (one tile per host expert, ceil(cnt /
+// TK_T) per HBM expert). All threads must call it.
+__device__ __forceinline__ void v15_count(const int* __restrict__ active_ids, const int* __restrict__ member_cnt,
+                                          int nact, int hbm_e, int& n_host, int& total) {
+    __shared__ int s_t[TK_W], s_h[TK_W];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int tl = 0, h = 0;
+    for (int u = tid; u < nact; u += 32 * TK_W) {
+        const bool g = active_ids[u] >= hbm_e;
+        tl += g ? 1 : (member_cnt[u] + TK_T - 1) / TK_T;
+        h += g ? 1 : 0;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        tl += __shfl_xor_sync(0xffffffffu, tl, o);
+        h += __shfl_xor_sync(0xffffffffu, h, o);
+    }
+    if (lane == 0) {
+        s_t[warp] = tl;
+        s_h[warp] = h;
+    }
+    __syncthreads();
+    total = 0;
+    n_host = 0;
+#pragma unroll
+    for (int w = 0; w < TK_W; ++w) {
+        total += s_t[w];
+        n_host += s_h[w];
+    }
+}
+
+// Work of token-tile CTA (blockIdx.x, blockIdx.y) of a split kernel whose HBM tiles are NYH column tiles wide out
+// of NYG = N / 32: V14 maps x to a tile (tk_tile) and y to the column tile; V15 maps the linear index (v15_place,
+// uniform interleave). False: no work. All threads must call it.
+template <bool V15>
+__device__ __forceinline__ bool split_tile(const int* __restrict__ active_ids, const int* __restrict__ member_cnt,
+                                           int nact, int hbm_e, int NYG, int NYH, int& u, int& r0, int& ytile) {
+    if constexpr (!V15) {
+        if (!tk_tile(active_ids, member_cnt, nact, hbm_e, blockIdx.x, u, r0)) return false;
+        ytile = blockIdx.y;
+        return active_ids[u] >= hbm_e || (int)blockIdx.y < NYH;
+    } else {
+        int n_host, total;
+        v15_count(active_ids, member_cnt, nact, hbm_e, n_host, total);
+        const long th = total - n_host;
+        const long L = (long)blockIdx.y * gridDim.x + blockIdx.x;
+        long idx;
+        const bool g = v15_place(L, (long)n_host * NYG, th * NYH, false, idx);
+        if (idx < 0) return false;
+        int x;
+        if (g) {
+            x = (int)(idx % n_host);  // host tile x is host expert u = x (host experts first, one tile each)
+            ytile = (int)(idx / n_host);
+        } else {
+            x = n_host + (int)(idx % th);
+            ytile = (int)(idx / th);
+        }
+        return tk_tile(active_ids, member_cnt, nact, hbm_e, x, u, r0);
+    }
+}
+
+template <bool V15>
+__device__ __forceinline__ void gu_tk_split_body(
+    const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
+    const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
+    const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,
+    const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,
+    const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,
+    int hbm_e, int D, int I, float limit,
+    const int* __restrict__ active_ids, const int* __restrict__ active_count,
+    const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+    const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {
+    constexpr size_t TK_B = sizeof(TkSmem<true, TK_GU_ST>);
+    constexpr size_t HO_B = 4 * 8 * 32 * sizeof(uint4) + 4 * 8 * 160;
     __shared__ __align__(16) uint8_t smem[TK_B > HO_B ? TK_B : HO_B];
-    dsv41_mxfp4::pdl_wait();
-    int u, r0;
-    if (!dsv41_mxfp4::tk_tile(active_ids, member_cnt, active_count[0], hbm_e, blockIdx.x, u, r0)) return;
+    pdl_wait();
+    int u, r0, yt;
+    if (!split_tile<V15>(active_ids, member_cnt, active_count[0], hbm_e, I >> 5, I >> 6, u, r0, yt)) return;
     const int cnt = member_cnt[u];
     const int slot = active_ids[u];
     if (slot >= hbm_e) {
-        dsv41_mxfp4::host_down_tile<true>(xd, host_w2_codes, host_w2_scales, I, D, slot - hbm_e, cnt, member_off[u],
-                                          members, y, reinterpret_cast<uint4(*)[576]>(smem),
-                                          reinterpret_cast<uint8_t(*)[8 * 72]>(smem + 4 * 576 * sizeof(uint4)));
+        host_gate_up_tile<true>(X, x_stride, top_k, host_w1_codes, host_w1_scales, host_w3_codes, host_w3_scales, D, I,
+                                limit, slot - hbm_e, cnt, member_off[u], members, xd,
+                                reinterpret_cast<uint4(*)[8][32]>(smem),
+                                reinterpret_cast<uint8_t(*)[8 * 160]>(smem + 4 * 8 * 32 * sizeof(uint4)), yt);
     } else {
-        if ((int)blockIdx.y >= (D >> 6)) return;
-        dsv41_mxfp4::tk_cta<false, dsv41_mxfp4::TK_DN_ST>(
-            xd, 0, 1, w2_codes, w2_scales, w2_codes, w2_scales, I, D, 0.f, slot, r0, min(cnt, r0 + dsv41_mxfp4::TK_T),
-            member_off[u], members, nullptr, y, blockIdx.y * 64,
-            *reinterpret_cast<dsv41_mxfp4::TkSmem<false, dsv41_mxfp4::TK_DN_ST>*>(smem));
+        tk_cta<true, TK_GU_ST>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, limit, slot, r0,
+                               min(cnt, r0 + TK_T), member_off[u], members, xd, nullptr, yt * 64,
+                               *reinterpret_cast<TkSmem<true, TK_GU_ST>*>(smem));
     }
-    dsv41_mxfp4::pdl_launch();
+    pdl_launch();
 }
+
+template <bool V15>
+__device__ __forceinline__ void dn_tk_split_body(
+    const __nv_bfloat16* __restrict__ xd,
+    const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
+    const uint8_t* __restrict__ host_w2_codes, const uint8_t* __restrict__ host_w2_scales,
+    int hbm_e, int I, int D,
+    const int* __restrict__ active_ids, const int* __restrict__ active_count,
+    const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+    const int* __restrict__ members, float* __restrict__ y) {
+    constexpr size_t TK_B = sizeof(TkSmem<false, TK_DN_ST>);
+    constexpr size_t HO_B = 4 * 576 * sizeof(uint4) + 4 * 8 * 72;
+    __shared__ __align__(16) uint8_t smem[TK_B > HO_B ? TK_B : HO_B];
+    pdl_wait();
+    int u, r0, yt;
+    if (!split_tile<V15>(active_ids, member_cnt, active_count[0], hbm_e, D >> 5, D >> 6, u, r0, yt)) return;
+    const int cnt = member_cnt[u];
+    const int slot = active_ids[u];
+    if (slot >= hbm_e) {
+        host_down_tile<true>(xd, host_w2_codes, host_w2_scales, I, D, slot - hbm_e, cnt, member_off[u], members, y,
+                             reinterpret_cast<uint4(*)[576]>(smem),
+                             reinterpret_cast<uint8_t(*)[8 * 72]>(smem + 4 * 576 * sizeof(uint4)), yt);
+    } else {
+        tk_cta<false, TK_DN_ST>(xd, 0, 1, w2_codes, w2_scales, w2_codes, w2_scales, I, D, 0.f, slot, r0,
+                                min(cnt, r0 + TK_T), member_off[u], members, nullptr, y, yt * 64,
+                                *reinterpret_cast<TkSmem<false, TK_DN_ST>*>(smem));
+    }
+    pdl_launch();
+}
+
+}  // namespace dsv41_mxfp4
+
+#define DEF_GU_TK_SPLIT(NAME, V15, LB)                                                                                \
+    extern "C" __global__ void __launch_bounds__ LB NAME(                                                             \
+        const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,                                                 \
+        const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,                                  \
+        const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,                                  \
+        const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,                        \
+        const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,                        \
+        int hbm_e, int D, int I, float limit,                                                                         \
+        const int* __restrict__ active_ids, const int* __restrict__ active_count,                                     \
+        const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                       \
+        const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {                                            \
+        dsv41_mxfp4::gu_tk_split_body<V15>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales,              \
+                                           host_w1_codes, host_w1_scales, host_w3_codes, host_w3_scales, hbm_e, D, I, \
+                                           limit, active_ids, active_count, member_off, member_cnt, members, xd);     \
+    }
+// V15 caps gate/up at 96 registers (5 CTAs an SM; 128 uncapped, 4): -3 to -5% at R = 9-128 (20 B spilled)
+DEF_GU_TK_SPLIT(tf_dsv41_mxfp4_gu_tk_split, false, (128))
+DEF_GU_TK_SPLIT(tf_dsv41_mxfp4_gu_tk_split15, true, (128, 5))
+
+#define DEF_DN_TK_SPLIT(NAME, V15)                                                                                    \
+    extern "C" __global__ void __launch_bounds__(128) NAME(                                                           \
+        const __nv_bfloat16* __restrict__ xd,                                                                         \
+        const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,                                  \
+        const uint8_t* __restrict__ host_w2_codes, const uint8_t* __restrict__ host_w2_scales,                        \
+        int hbm_e, int I, int D,                                                                                      \
+        const int* __restrict__ active_ids, const int* __restrict__ active_count,                                     \
+        const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                       \
+        const int* __restrict__ members, float* __restrict__ y) {                                                     \
+        dsv41_mxfp4::dn_tk_split_body<V15>(xd, w2_codes, w2_scales, host_w2_codes, host_w2_scales, hbm_e, I, D,       \
+                                           active_ids, active_count, member_off, member_cnt, members, y);             \
+    }
+DEF_DN_TK_SPLIT(tf_dsv41_mxfp4_dn_tk_split, false)
+DEF_DN_TK_SPLIT(tf_dsv41_mxfp4_dn_tk_split15, true)
 
 // --------------------------------------------------------------------------------------------------------------------
 // V13 low-R swap-AB decode kernels (R <= 8: every expert has at most 8 tokens, one n8 token tile). TF_DS_MXFP4_V13=0
@@ -3261,65 +3397,153 @@ tf_dsv41_mxfp4_dn_lo(const __nv_bfloat16* __restrict__ xd,
 // Split HBM3e + Grace NVLink-C2C low-R kernels (R <= 8). Grids and arguments as gu_sc1_split / dn_sc1_split: host
 // experts run the C2C staging tiles on every 32-column CTA; HBM experts run gu_lo's two 16-column gate/up tiles on
 // every CTA (dynamic SMEM lo_gu_split_smem) and dn_lo's warps four to a 64-column CTA on the first D / 64 CTAs.
-extern "C" __global__ void __launch_bounds__(128)
-tf_dsv41_mxfp4_gu_lo_split(const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
-                           const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
-                           const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,
-                           const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,
-                           const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,
-                           int hbm_e, int D, int I, float limit,
-                           const int* __restrict__ active_ids, const int* __restrict__ active_count,
-                           const int* __restrict__ member_off, const int* __restrict__ member_cnt,
-                           const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {
-    extern __shared__ __align__(16) uint8_t lo_dsm[];
-    __shared__ float xu[2][4][32];
-    const int u = blockIdx.x;  // < maxu <= E
-    dsv41_mxfp4::pdl_wait();
-    const int nact = active_count[0], cnt = member_cnt[u], slot = active_ids[u], first = member_off[u];
-    if (u >= nact || cnt <= 0) return;
-    if (slot >= hbm_e) {
-        dsv41_mxfp4::host_gate_up_tile<false>(
-            X, x_stride, top_k, host_w1_codes, host_w1_scales, host_w3_codes, host_w3_scales, D, I, limit,
-            slot - hbm_e, cnt, first, members, xd, reinterpret_cast<uint4(*)[8][32]>(lo_dsm),
-            reinterpret_cast<uint8_t(*)[8 * 160]>(lo_dsm + 4 * 8 * 32 * sizeof(uint4)));
+// V15 (TF_DS_MXFP4_V15=0 keeps the V14 grid mapping) maps the linear CTA index (v15_place): gate/up runs its Grace
+// units first while they fit in about one wave (one or two Grace experts' 32-column tiles, too few to fill the C2C
+// link when spread) and spreads them uniformly beyond; down always spreads them (its Grace units would otherwise be
+// the upper half of the column rows, after every HBM CTA).
+namespace dsv41_mxfp4 {
+
+// Grace-first placement only while the Grace units fit in about one CTA an SM (152 SMs on GB300): GB300 R <= 8 gate/up
+// with one or two Grace experts (72-144 CTAs at I = 2304) runs 4-15% faster Grace-first than uniform, with three or
+// more (uniform routing) 5-18% slower.
+constexpr long kV15FrontCtas = 160;
+
+// Work of low-R CTA (blockIdx.x, blockIdx.y): active index u and column tile. HBM units are NYH column tiles of an
+// expert out of NYG = N / 32 for a Grace one. a0 / a1: active_ids[lane] / [lane + 32] (nact <= 64 <= E), loaded
+// with active_count so the mapping costs no extra dependent load.
+template <bool V15>
+__device__ __forceinline__ bool lo_split_unit(int nact, int a0, int a1, int hbm_e, int NYG, int NYH, bool grace_first,
+                                              int& u, int& ytile) {
+    if constexpr (!V15) {
+        u = blockIdx.x;
+        ytile = blockIdx.y;
+        return u < nact;
     } else {
-        dsv41_mxfp4::lo_gu_cta<dsv41_mxfp4::LO_GU_SPLIT_ST, 2>(
-            X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, limit, slot, cnt, first, members, xd,
-            blockIdx.y * 32, reinterpret_cast<dsv41_mxfp4::LoSmem<dsv41_mxfp4::LO_GU_SPLIT_ST>*>(lo_dsm), xu);
+        // nact <= P <= 64 at R <= 8: each warp counts the host experts (no barrier, one coalesced load a lane)
+        const int lane = threadIdx.x & 31;
+        const int n_host = __popc(__ballot_sync(0xffffffffu, lane < nact && a0 >= hbm_e)) +
+                           __popc(__ballot_sync(0xffffffffu, lane + 32 < nact && a1 >= hbm_e));
+        const int n_hbm = nact - n_host;
+        long idx;
+        const long ng = (long)n_host * NYG;
+        const bool g = v15_place((long)blockIdx.y * gridDim.x + blockIdx.x, ng, (long)n_hbm * NYH,
+                                 grace_first && ng <= kV15FrontCtas, idx);
+        if (idx < 0) return false;
+        if (g) {
+            u = (int)(idx % n_host);
+            ytile = (int)(idx / n_host);
+        } else {
+            u = n_host + (int)(idx % n_hbm);
+            ytile = (int)(idx / n_hbm);
+        }
+        return true;
     }
-    dsv41_mxfp4::pdl_launch();
 }
 
-extern "C" __global__ void __launch_bounds__(128)
-tf_dsv41_mxfp4_dn_lo_split(const __nv_bfloat16* __restrict__ xd,
-                           const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
-                           const uint8_t* __restrict__ host_w2_codes, const uint8_t* __restrict__ host_w2_scales,
-                           int hbm_e, int I, int D,
-                           const int* __restrict__ active_ids, const int* __restrict__ active_count,
-                           const int* __restrict__ member_off, const int* __restrict__ member_cnt,
-                           const int* __restrict__ members, float* __restrict__ y) {
-    constexpr size_t LO_B = 4 * sizeof(dsv41_mxfp4::LoSmem<dsv41_mxfp4::LO_DN_ST>);
+template <bool V15>
+__device__ __forceinline__ void gu_lo_split_body(
+    const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
+    const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
+    const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,
+    const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,
+    const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,
+    int hbm_e, int D, int I, float limit,
+    const int* __restrict__ active_ids, const int* __restrict__ active_count,
+    const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+    const int* __restrict__ members, __nv_bfloat16* __restrict__ xd, uint8_t* lo_dsm) {
+    __shared__ float xu[2][4][32];
+    pdl_wait();
+    const int lane = threadIdx.x & 31;
+    const int nact = active_count[0];
+    const int a0 = V15 ? active_ids[lane] : 0, a1 = V15 ? active_ids[lane + 32] : 0;
+    int u, yt;
+    if (!lo_split_unit<V15>(nact, a0, a1, hbm_e, I >> 5, I >> 5, true, u, yt)) return;
+    // u < maxu <= E: the expert-map words are in bounds (unused past nact)
+    const int cnt = member_cnt[u], slot = active_ids[u], first = member_off[u];
+    if (cnt <= 0) return;
+    if (slot >= hbm_e) {
+        host_gate_up_tile<false>(X, x_stride, top_k, host_w1_codes, host_w1_scales, host_w3_codes, host_w3_scales, D, I,
+                                 limit, slot - hbm_e, cnt, first, members, xd, reinterpret_cast<uint4(*)[8][32]>(lo_dsm),
+                                 reinterpret_cast<uint8_t(*)[8 * 160]>(lo_dsm + 4 * 8 * 32 * sizeof(uint4)), yt);
+    } else {
+        lo_gu_cta<LO_GU_SPLIT_ST, 2>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, limit, slot, cnt,
+                                     first, members, xd, yt * 32, reinterpret_cast<LoSmem<LO_GU_SPLIT_ST>*>(lo_dsm), xu);
+    }
+    pdl_launch();
+}
+
+template <bool V15>
+__device__ __forceinline__ void dn_lo_split_body(
+    const __nv_bfloat16* __restrict__ xd,
+    const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,
+    const uint8_t* __restrict__ host_w2_codes, const uint8_t* __restrict__ host_w2_scales,
+    int hbm_e, int I, int D,
+    const int* __restrict__ active_ids, const int* __restrict__ active_count,
+    const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+    const int* __restrict__ members, float* __restrict__ y) {
+    constexpr size_t LO_B = 4 * sizeof(LoSmem<LO_DN_ST>);
     constexpr size_t HO_B = 4 * 576 * sizeof(uint4) + 4 * 8 * 72;
     __shared__ __align__(16) uint8_t smem[LO_B > HO_B ? LO_B : HO_B];
-    const int u = blockIdx.x;  // < maxu <= E
-    const int nact = active_count[0], cnt = member_cnt[u], slot = active_ids[u], first = member_off[u];
-    if (u >= nact || cnt <= 0) return;
+    // the expert map and the weights may be read before the wait (see 5. above); xd only after it
+    const int lane = threadIdx.x & 31;
+    const int nact = active_count[0];
+    const int a0 = V15 ? active_ids[lane] : 0, a1 = V15 ? active_ids[lane + 32] : 0;
+    int u, yt;
+    if (!lo_split_unit<V15>(nact, a0, a1, hbm_e, D >> 5, D >> 6, false, u, yt)) return;
+    const int cnt = member_cnt[u], slot = active_ids[u], first = member_off[u];  // u < maxu <= E
+    if (cnt <= 0) return;
     if (slot >= hbm_e) {
-        dsv41_mxfp4::pdl_wait();
-        dsv41_mxfp4::host_down_tile<false>(xd, host_w2_codes, host_w2_scales, I, D, slot - hbm_e, cnt, first, members,
-                                           y, reinterpret_cast<uint4(*)[576]>(smem),
-                                           reinterpret_cast<uint8_t(*)[8 * 72]>(smem + 4 * 576 * sizeof(uint4)));
+        pdl_wait();
+        host_down_tile<false>(xd, host_w2_codes, host_w2_scales, I, D, slot - hbm_e, cnt, first, members, y,
+                              reinterpret_cast<uint4(*)[576]>(smem),
+                              reinterpret_cast<uint8_t(*)[8 * 72]>(smem + 4 * 576 * sizeof(uint4)), yt);
     } else {
-        if ((int)blockIdx.y >= (D >> 6)) return;
-        const int warp = threadIdx.x >> 5, col0 = blockIdx.y * 64 + warp * 16;
-        auto& sm = reinterpret_cast<dsv41_mxfp4::LoSmem<dsv41_mxfp4::LO_DN_ST>*>(smem)[warp];
-        dsv41_mxfp4::lo_start<dsv41_mxfp4::LO_DN_ST>(w2_codes, w2_scales, I, D, slot, col0, sm);
-        dsv41_mxfp4::pdl_wait();
-        dsv41_mxfp4::lo_dn_finish<dsv41_mxfp4::LO_DN_ST>(xd, w2_codes, w2_scales, I, D, slot, cnt, first,
-                                                                members, y, col0, sm);
+        if (yt >= (D >> 6)) return;
+        const int warp = threadIdx.x >> 5, col0 = yt * 64 + warp * 16;
+        auto& sm = reinterpret_cast<LoSmem<LO_DN_ST>*>(smem)[warp];
+        lo_start<LO_DN_ST>(w2_codes, w2_scales, I, D, slot, col0, sm);
+        pdl_wait();
+        lo_dn_finish<LO_DN_ST>(xd, w2_codes, w2_scales, I, D, slot, cnt, first, members, y, col0, sm);
     }
-    dsv41_mxfp4::pdl_launch();
+    pdl_launch();
 }
+
+}  // namespace dsv41_mxfp4
+
+#define DEF_GU_LO_SPLIT(NAME, V15)                                                                                    \
+    extern "C" __global__ void __launch_bounds__(128) NAME(                                                           \
+        const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,                                                 \
+        const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,                                  \
+        const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,                                  \
+        const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,                        \
+        const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,                        \
+        int hbm_e, int D, int I, float limit,                                                                         \
+        const int* __restrict__ active_ids, const int* __restrict__ active_count,                                     \
+        const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                       \
+        const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {                                            \
+        extern __shared__ __align__(16) uint8_t lo_dsm[];                                                             \
+        dsv41_mxfp4::gu_lo_split_body<V15>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales,              \
+                                           host_w1_codes, host_w1_scales, host_w3_codes, host_w3_scales, hbm_e, D, I, \
+                                           limit, active_ids, active_count, member_off, member_cnt, members, xd,      \
+                                           lo_dsm);                                                                   \
+    }
+DEF_GU_LO_SPLIT(tf_dsv41_mxfp4_gu_lo_split, false)
+DEF_GU_LO_SPLIT(tf_dsv41_mxfp4_gu_lo_split15, true)
+
+#define DEF_DN_LO_SPLIT(NAME, V15)                                                                                    \
+    extern "C" __global__ void __launch_bounds__(128) NAME(                                                           \
+        const __nv_bfloat16* __restrict__ xd,                                                                         \
+        const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,                                  \
+        const uint8_t* __restrict__ host_w2_codes, const uint8_t* __restrict__ host_w2_scales,                        \
+        int hbm_e, int I, int D,                                                                                      \
+        const int* __restrict__ active_ids, const int* __restrict__ active_count,                                     \
+        const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                       \
+        const int* __restrict__ members, float* __restrict__ y) {                                                     \
+        dsv41_mxfp4::dn_lo_split_body<V15>(xd, w2_codes, w2_scales, host_w2_codes, host_w2_scales, hbm_e, I, D,       \
+                                           active_ids, active_count, member_off, member_cnt, members, y);             \
+    }
+DEF_DN_LO_SPLIT(tf_dsv41_mxfp4_dn_lo_split, false)
+DEF_DN_LO_SPLIT(tf_dsv41_mxfp4_dn_lo_split15, true)
 
 // --------------------------------------------------------------------------------------------------------------------
 // V14 Grace-split gate/up for R > 64 (TF_DS_MXFP4_V14=0 keeps gu_tk_split). Same grid and arguments as gu_tk_split:

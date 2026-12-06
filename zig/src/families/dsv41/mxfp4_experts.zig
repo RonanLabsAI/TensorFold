@@ -61,6 +61,12 @@ pub const Kernels = struct {
     dn_lo_split: cuda.Function,
     // V14 Grace-split gate/up at R > 64 (bit-identical outputs; TF_DS_MXFP4_V14=0 keeps gu_tk_split)
     gu_tl_split: cuda.Function,
+    // V15 split token-tile / low-R kernels with the Grace/HBM CTA interleave (bit-identical outputs;
+    // TF_DS_MXFP4_V15=0 keeps the V14 grid mapping and gu_tl_split)
+    gu_tk_split15: cuda.Function,
+    dn_tk_split15: cuda.Function,
+    gu_lo_split15: cuda.Function,
+    dn_lo_split15: cuda.Function,
     count: cuda.Function,
     // TF_DS_HOT_SWAP variants of the split grouping and the combine (weights.HotSwap)
     group_decode_split_hot: cuda.Function,
@@ -74,6 +80,7 @@ pub const Kernels = struct {
     v12: bool,
     v13: bool,
     v14: bool,
+    v15: bool,
     mxfp8_sh: bool,
     tc: bool,
 
@@ -127,6 +134,10 @@ pub const Kernels = struct {
             .gu_lo_split = try mod.function("tf_dsv41_mxfp4_gu_lo_split"),
             .dn_lo_split = try mod.function("tf_dsv41_mxfp4_dn_lo_split"),
             .gu_tl_split = try mod.function("tf_dsv41_mxfp4_gu_tl_split"),
+            .gu_tk_split15 = try mod.function("tf_dsv41_mxfp4_gu_tk_split15"),
+            .dn_tk_split15 = try mod.function("tf_dsv41_mxfp4_dn_tk_split15"),
+            .gu_lo_split15 = try mod.function("tf_dsv41_mxfp4_gu_lo_split15"),
+            .dn_lo_split15 = try mod.function("tf_dsv41_mxfp4_dn_lo_split15"),
             .count = try mod.function("tf_dsv41_mxfp4_count"),
             .group_decode_split_hot = try mod.function("tf_dsv41_mxfp4_group_decode_split_hot"),
             .group_prefix_split_hot = try mod.function("tf_dsv41_mxfp4_group_prefix_split_hot"),
@@ -138,11 +149,13 @@ pub const Kernels = struct {
             .v12 = v12Enabled(),
             .v13 = false,
             .v14 = false,
+            .v15 = false,
             .mxfp8_sh = mxfp8ShEnabled(),
             .tc = false,
         };
         k.enableLo();
         k.enableTl();
+        k.enableV15();
         k.enableTc(d);
         return k;
     }
@@ -161,6 +174,13 @@ pub const Kernels = struct {
         if (!v14Enabled()) return;
         k.gu_tl_split.allowDynamicShared(loSmem(lo_gu_split_st)) catch return;
         k.v14 = true;
+    }
+
+    /// TF_DS_MXFP4_V15 (default on): opts the V15 low-R split gate/up kernel into its dynamic SMEM and turns V15 on.
+    fn enableV15(k: *Kernels) void {
+        if (!v15Enabled()) return;
+        k.gu_lo_split15.allowDynamicShared(loSmem(lo_gu_split_st)) catch return;
+        k.v15 = true;
     }
 
     /// TF_DS_MXFP4_TC=1 on a tcgen05 image (sm_100a / sm_103a): opts the TC kernels into their SMEM and turns them on.
@@ -259,8 +279,16 @@ fn v14Enabled() bool {
 }
 
 /// V14: on Grace-split TP=1, R > 64 HBM work tiles run gu_lo_split's 32-column CTA (V12 tiles and lo's scale block).
+/// V15 keeps gu_tk_split's 64-column HBM tiles: with the Grace/HBM interleave they beat gu_tl_split at every R.
 fn tlFits(k: *const Kernels, r: usize, d: usize, i: usize) bool {
-    return k.v14 and r > 64 and tkFits(k, d, i) and d <= 32 * lo_kg;
+    return k.v14 and !k.v15 and r > 64 and tkFits(k, d, i) and d <= 32 * lo_kg;
+}
+
+/// TF_DS_MXFP4_V15=0 keeps the V14 Grace-split CTA mapping (default on): the split token-tile and low-R kernels map
+/// their CTAs by linear launch index with the Grace C2C units interleaved among the HBM units (bit-identical outputs).
+fn v15Enabled() bool {
+    const v = std.c.getenv("TF_DS_MXFP4_V15") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(v), "0");
 }
 
 const lo_kg: usize = 160; // dsv41_mxfp4::LO_KG
@@ -547,7 +575,12 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         const use_tk = !use_lo and tkFits(k, d, i) and tkUse(r, true);
         // V14 (tlFits): R > 64 gate/up on gu_tl_split, same grid and arguments as gu_tk_split
         const use_tl = use_tk and tlFits(k, r, d, i);
-        const gu_fn = if (use_lo) k.gu_lo_split else if (use_tl) k.gu_tl_split else if (use_tk) k.gu_tk_split else if (use_sc) (if (r <= 8) k.gu_sc1_split else k.gu_sc2_split) else if (r <= 8) k.gu_m8_split else k.gu_m16_split;
+        // V15: the same grids and arguments, CTAs mapped with the Grace/HBM interleave
+        // (the low-R V15 kernels read active_ids[0..64): P <= 64 active experts, E >= 64)
+        const lo15 = k.v15 and p <= 64 and e >= 64;
+        const gu_lo_fn = if (lo15) k.gu_lo_split15 else k.gu_lo_split;
+        const gu_tk_fn = if (k.v15) k.gu_tk_split15 else k.gu_tk_split;
+        const gu_fn = if (use_lo) gu_lo_fn else if (use_tl) k.gu_tl_split else if (use_tk) gu_tk_fn else if (use_sc) (if (r <= 8) k.gu_sc1_split else k.gu_sc2_split) else if (r <= 8) k.gu_m8_split else k.gu_m16_split;
         const gu_x: usize = if (use_tk) tkTiles(p, maxu) else maxu;
         try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(gu_x), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .shared = if (use_lo or use_tl) loSmem(lo_gu_split_st) else 0, .pdl = true }, s, &a);
 
@@ -557,7 +590,9 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         for ([_]u64{ mx.w2_codes, mx.w2_scales, mx.host_w2_codes, mx.host_w2_scales }) |v| a.add(v);
         for ([_]usize{ mx.hbm_e, i, d }) |v| i32a(&a, v);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.y_routed }) |v| a.add(v);
-        const dn_fn = if (use_lo) k.dn_lo_split else if (use_tk) k.dn_tk_split else if (use_sc) (if (r <= 8) k.dn_sc1_split else k.dn_sc2_split) else if (r <= 8) k.dn_m8_split else k.dn_m16_split;
+        const dn_lo_fn = if (lo15) k.dn_lo_split15 else k.dn_lo_split;
+        const dn_tk_fn = if (k.v15) k.dn_tk_split15 else k.dn_tk_split;
+        const dn_fn = if (use_lo) dn_lo_fn else if (use_tk) dn_tk_fn else if (use_sc) (if (r <= 8) k.dn_sc1_split else k.dn_sc2_split) else if (r <= 8) k.dn_m8_split else k.dn_m16_split;
         const dn_x: usize = if (use_tk) tkTiles(p, maxu) else maxu;
         try cuda.launch.launch(dn_fn, .{ .grid = .{ .x = @intCast(dn_x), .y = @intCast(d / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
     } else {
