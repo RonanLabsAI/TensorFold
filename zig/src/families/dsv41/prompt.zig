@@ -723,10 +723,40 @@ test "stridedRun: an even stride holds, a gap or a step back breaks it" {
     try std.testing.expect(!stridedRun(&.{}, 256));
 }
 
+fn fuseAttentionPair(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType, out_f32: bool) !bool {
+    const k = ls[0].k;
+    const width = @as(usize, ls[0].n) + ls[1].n;
+    if (k != 5120 or ls[1].k != k or ls[1].n != 512 or ls[0].n != @as(usize, if (out_f32) 512 else 1280)) return false;
+    const dt: exl3_linear.DType = if (out_f32) .f32 else .bf16;
+    const elems_per_vec: usize = if (out_f32) 4 else 8;
+    const base = fp8_linear.bf16Ptr(ls[0]);
+    if (base == 0 or fp8_linear.bf16Ptr(ls[1]) != base + @as(u64, ls[0].n) * k * 2 or
+        xs[0] != xs[1] or ldxs[0] != ldxs[1] or types[0] != dt or types[1] != dt or
+        ch.gxh == 0 or ch.gxh % 16 != 0 or ch.gxh_bytes < m * width * (16 / elems_per_vec)) return false;
+    var slices: [2]fp8_linear.Bf16RowSlice = undefined;
+    for (&slices, 0..) |*slice, i| {
+        if (outs[i] % 16 != 0 or ldos[i] % elems_per_vec != 0 or ldos[i] < ls[i].n) return false;
+        slice.* = .{ .out = outs[i], .width = @intCast(ls[i].n), .stride = @intCast(ldos[i]) };
+    }
+    try e.blas.linearBf16Strided(xs[0], ldxs[0], base, ch.gxh, width, out_f32, m, k, width);
+    try fp8_linear.splitRowPair(e.fp8.?, e.s, ch.gxh, m, slices, out_f32);
+    return true;
+}
+
 fn fuseAttentionInput(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType) !bool {
+    if (!ain_fuse or ls.len < 2 or ls.len > 4 or m < 12 or m > 128) return false;
+    if (try fuseAttentionPair(e, ch, m, ls, xs, ldxs, outs, ldos, types, false)) {
+        // Keep the compressor's FP32 outputs in a GEMM of their own.
+        if (ls.len == 4 and try fuseAttentionPair(e, ch, m, ls[2..], xs[2..], ldxs[2..], outs[2..], ldos[2..], types[2..], true)) return true;
+        for (2..ls.len) |i| {
+            const l = ls[i];
+            try e.blas.linearBf16Strided(xs[i], ldxs[i], fp8_linear.bf16Ptr(l), outs[i], ldos[i], types[i] == .f32, m, l.k, l.n);
+        }
+        return true;
+    }
     // The GB300 benchmark qualified 1920 output columns, with a BF16 store for every projection.
     const k = ls[0].k;
-    if (!ain_fuse or k != 5120 or ls.len < 2 or ls.len > 4 or m < 12 or m > 96) return false;
+    if (k != 5120 or m > 96) return false;
     const base = fp8_linear.bf16Ptr(ls[0]);
     var width: usize = 0;
     var slices: [4]fp8_linear.Bf16RowSlice = @splat(.{});
