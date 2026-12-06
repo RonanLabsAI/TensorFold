@@ -389,6 +389,39 @@ pub fn buildExpertSlots(gpa: std.mem.Allocator, n: usize, host_e: usize, gate_b:
 /// words = [N, K] E4M3 or BF16 row-major, suh = [N/32, K/32] UE8M0 scale or 0 for BF16, optional cached bf16 [N, K]).
 pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, is_fp8: bool = false, bf16: u64 = 0 };
 
+/// A layer's wo_a BF16 caches in one contiguous run, group after group with no padding (each group's step
+/// n * k * 2 bytes, uniform k and n): the layout prompt.grouped's single-launch strided-batched GEMM needs
+/// (fp8_linear.buildDenseBf16 packs them so). False when any group has no BF16 cache.
+pub fn woaBf16Contiguous(lay: Layer) bool {
+    const gs = lay.wo_a[0..lay.groups];
+    if (gs.len == 0) return false;
+    const k0 = gs[0].k;
+    const n0 = gs[0].n;
+    if (gs[0].bf16 == 0) return false;
+    const step: u64 = @as(u64, k0) * n0 * 2;
+    for (gs, 0..) |wo, i| {
+        if (wo.k != k0 or wo.n != n0 or wo.bf16 != gs[0].bf16 + i * step) return false;
+    }
+    return true;
+}
+
+test "woaBf16Contiguous: one unpadded run, uniform groups, every group cached" {
+    var lay: Layer = undefined; // woaBf16Contiguous reads groups and wo_a alone
+    lay.groups = 4;
+    const base: u64 = 0x1_0000_0000;
+    const step: u64 = 1024 * 4096 * 2;
+    for (0..4) |g| lay.wo_a[g] = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 1024, .k2 = 0, .bf16 = base + g * step };
+    try std.testing.expect(woaBf16Contiguous(lay));
+    lay.wo_a[2].bf16 += 256; // padded: no longer one run
+    try std.testing.expect(!woaBf16Contiguous(lay));
+    lay.wo_a[2].bf16 -= 256;
+    lay.wo_a[1].bf16 = 0; // a group without a cache
+    try std.testing.expect(!woaBf16Contiguous(lay));
+    lay.wo_a[1].bf16 = base + step;
+    lay.wo_a[3].n = 512; // a group of another shape
+    try std.testing.expect(!woaBf16Contiguous(lay));
+}
+
 /// Official DeepSeek-V4.1 MXFP4 routed experts + FP8 shared expert, packed into HBM3e and optional Grace NVLink-C2C buffers.
 pub const Mxfp4Experts = struct {
     w1_codes: u64, // [hbm_e, I, D/2] u8 (0 when hbm_e == 0)
@@ -492,6 +525,7 @@ pub const Layer = struct {
     idx_k_norm: u64 = 0,
     gate_w: u64 = 0, // [E, d] f16
     gate_w_bf16: u64 = 0, // optional load-time [E, d] bf16 cache for tcgen05 router gate (R > 32)
+    gate_f: u64 = 0, // optional load-time [E, d] fp32 cache of gate_w (prompt moe: no per-chunk f16->f32 pass)
     gate_b: u64 = 0, // [E] f32
     gate_b_vl: u64 = 0, // [E] f32: the routing bias of image-span tokens (the checkpoint's extra gate_bias_vl)
     experts: Experts = undefined,

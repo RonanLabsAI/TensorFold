@@ -143,6 +143,15 @@ pub const Model = struct {
     logits_pinned: bool = false,
     amax: u64, // u32 [round.max_rows]: a round's greedy tokens on the device (roundArgmax)
     amax_host: [round.max_rows]u32 = undefined,
+    amax_pinned: ?[]u32 = null, // roundArgmax's async D2H landing (cuMemHostAlloc; null: pageable amax_host)
+    gate_f_buf: ?cuda.DeviceBuffer = null, // every layer's fp32 router gate, cached at load (weights.Layer.gate_f)
+    // TF_DS_ABSORB_SIDE=1: verify's absorbMany on a stream of its own (its own cuBLAS handle, as rd.par),
+    // forked after the forward and joined before the drafter's pass and the next forward (joinAbsorb)
+    absorb_s: ?cuda.Stream = null,
+    absorb_blas: ?cublas.Blas = null,
+    absorb_fork: ?cuda.Event = null,
+    absorb_done: ?cuda.Event = null,
+    absorb_out: bool = false,
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
     fill_slot: usize = 0,
     // the prompt a fill's chunks come from (the caller's, set for the fill) and the thread reading the next chunk's
@@ -184,6 +193,8 @@ pub const Model = struct {
         m.gpa = gpa;
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
         try prompt.splitEnv(); // TF_DS_IDX_SPLIT: every rank alike too
+        try round.decSplitEnv(); // TF_DS_DEC_IDX_SPLIT: every rank alike (its all-gather is collective)
+        prompt.v12Env(); // TF_DS_WOA_BATCH / TF_DS_PROMPT_CAND_SCORE / TF_DS_PREFILL_BF16
         prompt.aliasEnv(); // TF_DS_PROMPT_ALIAS: this rank's memory only
         m.spans = .empty;
         m.img_buf = null;
@@ -341,6 +352,13 @@ pub const Model = struct {
                     @as(f64, @floatFromInt(cached_bytes)) / (1 << 30),
                     fp8_linear.bf16_min_m,
                 });
+                // buildDenseBf16 packs each layer's wo_a groups in one unpadded run: grouped's single
+                // strided-batched launch a layer (TF_DS_WOA_BATCH=0 A/Bs it). Counted, not assumed.
+                var woa_runs: usize = 0;
+                for (m.w.layers) |lay| if (weights.woaBf16Contiguous(lay)) {
+                    woa_runs += 1;
+                };
+                std.log.info("dsv41: wo_a BF16 in one contiguous run on {d}/{d} layers (batched: {})", .{ woa_runs, m.w.layers.len, prompt.woa_batch });
             }
         }
         m.ops = try ops_mod.Ops.load(d, cuda.kernels.torch_pointwise, cuda.kernels.torch_movement, cuda.kernels.dsv41_ops);
@@ -410,6 +428,15 @@ pub const Model = struct {
         }
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.ctx_cap); // a round's deepest bucket: a stream's context
         m.amax = try m.arena.take(round.max_rows * 4);
+        m.amax_pinned = null;
+        m.gate_f_buf = null;
+        m.absorb_s = null;
+        m.absorb_blas = null;
+        m.absorb_fork = null;
+        m.absorb_done = null;
+        m.absorb_out = false;
+        try m.buildGateF(c.*);
+        if (prompt.envOn(std.c.getenv("TF_DS_ABSORB_SIDE"), false)) m.openAbsorbSide() catch |err| std.log.warn("dsv41: absorb side stream unavailable ({s}); absorb stays on the main stream", .{@errorName(err)});
         if (o.graphs) m.graphs = round.Graphs.init(gpa);
         if (o.side) try m.rd.useSide(&m.eng);
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
@@ -471,6 +498,14 @@ pub const Model = struct {
             }
         }
         if (!m.logits_pinned) m.logits = try a.alloc(f32, logit_elems);
+        // roundArgmax's pinned landing: max_rows u32, best effort (null: the pageable path as served)
+        var amax_ptr: ?*anyopaque = null;
+        if (d.api.cuMemHostAlloc(&amax_ptr, round.max_rows * 4, cuda.abi.host_alloc_portable) == cuda.abi.success) {
+            if (amax_ptr) |p| {
+                const u32p: [*]u32 = @ptrCast(@alignCast(p));
+                m.amax_pinned = u32p[0..round.max_rows];
+            }
+        }
         return m;
     }
 
@@ -497,6 +532,15 @@ pub const Model = struct {
             _ = m.ctx.d.api.cuMemFreeHost(@ptrCast(m.logits.ptr));
             m.logits_pinned = false;
         }
+        if (m.amax_pinned) |p| {
+            _ = m.ctx.d.api.cuMemFreeHost(@ptrCast(p.ptr));
+            m.amax_pinned = null;
+        }
+        if (m.absorb_blas) |*b| b.close();
+        if (m.absorb_fork) |*x| x.deinit();
+        if (m.absorb_done) |*x| x.deinit();
+        if (m.absorb_s) |*s| s.deinit();
+        if (m.gate_f_buf) |*b| b.free();
         if (m.aio) |x| x.deinit();
         if (m.paio) |x| x.deinit();
         if (m.epool) |p| p.deinit(m.gpa);
@@ -867,6 +911,7 @@ pub const Model = struct {
     pub fn verifyGreedy(m: *Model, rows: round.Rows, absorb: []const bool, greedy: bool) !void {
         const e = &m.eng;
         m.rd.greedy_head = greedy and e.world == 2 and e.two == null;
+        try m.joinAbsorb(); // the last round's forked absorb read rd.taps: done before this forward overwrites them
         if (m.prof) try m.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.pool_cap, null, if (m.graphs) |*g| g else null);
@@ -898,7 +943,26 @@ pub const Model = struct {
                 items[n] = .{ .slot = @intCast(rows.slots.?[win.row]), .taps = m.rd.taps + win.row * dr.taps_w * 2, .n = win.n, .start = @intCast(rows.pos[win.row]) };
                 n += 1;
             }
-            if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
+            if (n > 0) {
+                if (m.absorb_s) |ss| {
+                    // TF_DS_ABSORB_SIDE: forked behind the forward (it reads rd.taps), on its own stream and
+                    // cuBLAS handle, so it runs beside the caller's argmax / D2H and host sampling; joined
+                    // before pass() and the next forward (joinAbsorb). Its chunk scratch use (grouped's
+                    // gz / counters) is ordered by the fork event after the forward's, and the next main-stream
+                    // user of that scratch is behind the join.
+                    try m.absorb_fork.?.record(m.stream);
+                    try ss.wait(m.absorb_fork.?);
+                    var se = m.eng;
+                    se.s = ss;
+                    se.t.stream = ss;
+                    se.blas = &m.absorb_blas.?;
+                    try dr.absorbMany(&se, &m.ch, &m.dpool.?, items[0..n]);
+                    try m.absorb_done.?.record(ss);
+                    m.absorb_out = true;
+                } else {
+                    try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
+                }
+            }
         }
         // On rank 0 (non-profiled), skip synchronizing here because lanes.verifyFn immediately queues
         // roundArgmax or roundLogits on m.stream and synchronizes once after both complete.
@@ -937,12 +1001,74 @@ pub const Model = struct {
 
     /// The round's logits, R rows of the vocabulary, on the host (after verify).
     /// The round's greedy tokens, R rows (the device's argmax of the round's logits, as sampling.argmax), on the host.
+    /// Every layer's fp32 router gate cached once at load (lay.gate_f into one buffer): prompt.moe then skips
+    /// its per-layer, per-chunk f16->f32 conversion of [E, D] — the same elementwise values, converted once.
+    /// TF_DS_GATE_F_CACHE=0 (or an allocation failure) leaves gate_f 0: moe converts as served.
+    fn buildGateF(m: *Model, c: Config) !void {
+        if (!prompt.envOn(std.c.getenv("TF_DS_GATE_F_CACHE"), true)) return;
+        const elems = c.experts * c.hidden;
+        var n: usize = 0;
+        for (m.w.layers) |lay| if (lay.gate_w != 0) {
+            n += 1;
+        };
+        if (n == 0 or elems == 0) return;
+        var buf = cuda.DeviceBuffer.alloc(m.ctx.d, n * elems * 4) catch |err| {
+            std.log.warn("dsv41: fp32 gate cache unavailable ({s}); prompt moe converts per chunk", .{@errorName(err)});
+            return;
+        };
+        errdefer buf.free();
+        var off: u64 = 0;
+        for (m.w.layers) |*lay| {
+            if (lay.gate_w == 0) continue;
+            lay.gate_f = buf.ptr + off;
+            try m.ops.f16ToF32(m.stream, lay.gate_w, lay.gate_f, elems);
+            off += elems * 4;
+        }
+        m.gate_f_buf = buf;
+        std.log.info("dsv41: cached {d} layers' fp32 router gates ({d:.1} MiB)", .{ n, @as(f64, @floatFromInt(n * elems * 4)) / (1 << 20) });
+    }
+
+    /// TF_DS_ABSORB_SIDE=1's stream, events and cuBLAS handle (its own, bound to the side stream, as rd.par's).
+    fn openAbsorbSide(m: *Model) !void {
+        const d = m.ctx.d;
+        var s = try cuda.Stream.init(d, true);
+        errdefer s.deinit();
+        m.absorb_fork = try cuda.Event.init(d, false);
+        errdefer {
+            m.absorb_fork.?.deinit();
+            m.absorb_fork = null;
+        }
+        m.absorb_done = try cuda.Event.init(d, false);
+        errdefer {
+            m.absorb_done.?.deinit();
+            m.absorb_done = null;
+        }
+        const ws = try m.arena.take(cublas.Blas.side_workspace_bytes);
+        m.absorb_blas = try cublas.Blas.openSized(s, ws, cublas.Blas.side_workspace_bytes);
+        m.absorb_s = s;
+        std.log.info("dsv41: absorbMany on a side stream (TF_DS_ABSORB_SIDE=1)", .{});
+    }
+
+    /// The main stream waits for a forked absorbMany (before the drafter's pass reads the rings it wrote, and
+    /// before the next forward overwrites rd.taps it reads).
+    fn joinAbsorb(m: *Model) !void {
+        if (!m.absorb_out) return;
+        try m.stream.wait(m.absorb_done.?);
+        m.absorb_out = false;
+    }
+
     pub fn roundArgmax(m: *Model, R: usize) ![]const u32 {
         const d = m.ctx.d;
         const src = if (m.rd.greedy_head and m.eng.world == 2 and m.eng.two == null) m.rd.amax_out else blk: {
             try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax);
             break :blk m.amax;
         };
+        if (m.amax_pinned) |p| {
+            // pinned: the copy rides the stream behind the argmax, one sync for both (no sync-then-pageable)
+            try d.check(d.api.cuMemcpyDtoHAsync_v2(p.ptr, src, R * 4, m.stream.handle), "cuMemcpyDtoHAsync");
+            try m.synchronize();
+            return p[0..R];
+        }
         try m.synchronize();
         try d.check(d.api.cuMemcpyDtoH_v2(&m.amax_host, src, R * 4), "cuMemcpyDtoH");
         return m.amax_host[0..R];
@@ -977,6 +1103,7 @@ pub const Model = struct {
     /// its positions below q0), `steps` drafts each (the drafter's drafts and confidences on the host).
     pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize) !void {
         if (m.dr == null) return error.NoDrafter;
+        try m.joinAbsorb(); // the pass reads the rings a forked absorb wrote
         const dr = &m.dr.?;
         const pool = &m.dpool.?;
         for (q0, slots) |q, s| pool.absorbed[@intCast(s)] = @intCast(q);

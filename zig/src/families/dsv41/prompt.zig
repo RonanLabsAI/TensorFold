@@ -299,6 +299,8 @@ pub const Chunk = struct {
     split_top: u64 = 0,
     split_vis: u64 = 0,
     key_cap: usize = 0,
+    cblk: u64 = 0, // int32 [cap, candidate_blocks]: the pool as block ids (TF_DS_PROMPT_CAND_SCORE only)
+    gbf: u64 = 0, // bf16 [(world + 1), cap, D]: TF_DS_PREFILL_BF16's gather staging (send, then the ranks')
     // MoE
     xf: u64, // fp32 [cap, D]
     gate_f: u64, // fp32 [experts, D]
@@ -417,6 +419,7 @@ pub const Chunk = struct {
         ch.wts_vl = try a.take(cap * sl * 4);
         try rg.take(a, 2, &ch.pm, cap * d * 4);
         try rg.take(a, 0, &ch.gm, e.world * cap * d * 4);
+        if (prefill_bf16 and e.world > 1 and e.two == null) ch.gbf = try a.take((e.world + 1) * cap * d * 2);
         // compressed layers: the smallest ratio sets the most compressed entries a row can see
         var min_ratio: usize = 0;
         for (e.w.layers) |lay| {
@@ -455,6 +458,7 @@ pub const Chunk = struct {
                 try rg.take(a, 1, &ch.pool, cap * ch.pool_ms);
                 ch.bmax = try a.take(@max(16 * ch.pool_ms, key_elems / cb + cap) * 4);
                 try rg.take(a, 2, &ch.pidx, cap * c.candidate_blocks * 8);
+                if (cand_score) ch.cblk = try a.take(cap * c.candidate_blocks * 4);
             }
             ch.every = try a.take(cap * 8);
             {
@@ -704,6 +708,21 @@ fn denseMxfp8(e: *const Engine, ch: *const Chunk, m: usize, calls: []const exl3_
     return fp8_linear.mxfp8Group(e.fp8.?, e.blas, e.s, m, calls, ch.gxh, ch.gxh_bytes, batched);
 }
 
+/// Pointers in one even run: ptrs[i] == ptrs[0] + i * step (step 0: all the same pointer).
+pub fn stridedRun(ptrs: []const u64, step: u64) bool {
+    if (ptrs.len == 0) return false;
+    for (ptrs, 0..) |p, i| if (p != ptrs[0] + i * step) return false;
+    return true;
+}
+
+test "stridedRun: an even stride holds, a gap or a step back breaks it" {
+    try std.testing.expect(stridedRun(&.{ 100, 356, 612 }, 256));
+    try std.testing.expect(stridedRun(&.{ 64, 64, 64 }, 0));
+    try std.testing.expect(!stridedRun(&.{ 100, 356, 613 }, 256));
+    try std.testing.expect(!stridedRun(&.{ 612, 356 }, 256));
+    try std.testing.expect(!stridedRun(&.{}, 256));
+}
+
 /// Exl3Group(ls) on m (1..128) rows (linear.py): one rot_many launch rotating every layer's input rows xs[i] (bf16,
 /// row stride ldxs[i]) into the group's buffer, then a glinear launch for each (bits, warps) set, outputs into outs[i]
 /// (row stride ldos[i], dtype types[i]); programmatic dependent launches, split-K partials dropped from L2 (the served
@@ -732,13 +751,16 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
                     const out_eb: u64 = if (t0 == .f32) 4 else 2;
                     const x_step: u64 = if (xs[1] >= xs[0]) xs[1] - xs[0] else 0;
                     const o_step: u64 = if (outs[1] >= outs[0]) outs[1] - outs[0] else 0;
-                    var batched = (xs[1] >= xs[0]) and (outs[1] >= outs[0]) and (x_step % 2 == 0) and (o_step % out_eb == 0);
+                    // one strided-batched launch for the whole group needs every operand in an even stride
+                    // (wo_a's BF16 caches are packed so at load, weights.woaBf16Contiguous; TF_DS_WOA_BATCH=0
+                    // keeps the per-group launches for a bit-exact A/B)
+                    var ws: [8]u64 = undefined;
+                    for (ls, 0..) |l, i| ws[i] = fp8_linear.bf16Ptr(l);
+                    var batched = woa_batch and (x_step % 2 == 0) and (o_step % out_eb == 0) and
+                        stridedRun(ws[0..ls.len], w_step) and stridedRun(xs, x_step) and stridedRun(outs, o_step);
                     if (batched) {
                         for (1..ls.len) |i| {
-                            if (ls[i].k != k0 or ls[i].n != n0 or ldxs[i] != ldx0 or ldos[i] != ldo0 or types[i] != t0 or
-                                fp8_linear.bf16Ptr(ls[i]) != w0 + i * w_step or
-                                xs[i] != xs[0] + i * x_step or outs[i] != outs[0] + i * o_step)
-                            {
+                            if (ls[i].k != k0 or ls[i].n != n0 or ldxs[i] != ldx0 or ldos[i] != ldo0 or types[i] != t0) {
                                 batched = false;
                                 break;
                             }
@@ -1012,6 +1034,44 @@ pub fn splitEnv() !void {
     const x = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadIdxSplit;
     split_from = if (x == 1) idx_split.default_min else x;
     if (split_from != 0) std.log.info("the keyed indexer layers' rows of {d} columns or more split over the nodes (TF_DS_IDX_SPLIT)", .{split_from});
+}
+
+/// "0" is off, any other value on; unset keeps `def` (TF_DS_* switches of one rank's own launches).
+pub fn envOn(v: ?[*:0]const u8, def: bool) bool {
+    const s = v orelse return def;
+    return !std.mem.eql(u8, std.mem.span(s), "0");
+}
+
+test "envOn: unset keeps the default, 0 is off, anything else on" {
+    try std.testing.expect(envOn(null, true));
+    try std.testing.expect(!envOn(null, false));
+    try std.testing.expect(!envOn("0", true));
+    try std.testing.expect(envOn("1", false));
+}
+
+/// TF_DS_WOA_BATCH=0: grouped's wo_a BF16 groups take one strided GEMM a group instead of the single
+/// strided-batched launch (weights.woaBf16Contiguous' layout) — the bit-exact A/B of the batched path.
+pub var woa_batch: bool = true;
+
+/// TF_DS_PROMPT_CAND_SCORE=1 (opt-in, default off): a pooled chunk's post-candidate-source indexer scores the
+/// pool's blocks alone (indexKeysCand + keyed selection on decode-sized row blocks) instead of every column's
+/// fp32 scores + applyPool + topkIndices. The keys are a score's ordered bits over its inverted column (score
+/// desc, column asc); topkIndices' tie order of equal fp32 scores is not proven the same, so this stays opt-in
+/// until a GPU A/B proves the selections identical.
+pub var cand_score: bool = false;
+
+/// TF_DS_PREFILL_BF16=1 (opt-in, default off): gather's [world, n, D] fp32 all-gather at half the bytes
+/// (f32 -> bf16 -> allGather -> f32). Each partial is rounded once, so replies can move: an A/B switch.
+/// Collective: set it on every rank or none (the all-gather's dtype must agree).
+pub var prefill_bf16: bool = false;
+
+pub fn v12Env() void {
+    woa_batch = envOn(std.c.getenv("TF_DS_WOA_BATCH"), true);
+    cand_score = envOn(std.c.getenv("TF_DS_PROMPT_CAND_SCORE"), false);
+    prefill_bf16 = envOn(std.c.getenv("TF_DS_PREFILL_BF16"), false);
+    if (!woa_batch) std.log.info("wo_a BF16 groups unbatched (TF_DS_WOA_BATCH=0)", .{});
+    if (cand_score) std.log.info("prompt post-source indexer scores the candidate pool alone (TF_DS_PROMPT_CAND_SCORE=1)", .{});
+    if (prefill_bf16) std.log.info("prefill gathers in BF16 at half the bytes (TF_DS_PREFILL_BF16=1)", .{});
 }
 
 /// TF_DS_PROMPT_ALIAS=1 (model.zig and the layer gate read it; unset or 0: as served): the prompt pass's large
@@ -1339,7 +1399,17 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
         const wb = ch.iw + r0 * ih * 2;
         const vr = try visBlock(e, ch, r0, m);
         const out = ch.cidx + r0 * kk * 8;
-        if (keyed) {
+        // TF_DS_PROMPT_CAND_SCORE: past the candidate source, a decode-sized block scores the pool's blocks
+        // alone (their keys, then the keyed selection) — candidate_blocks * cb columns a row instead of
+        // n_comp_end fp32 scores + applyPool. Opt-in: key order on equal scores is column-ascending, which
+        // topkIndices over the fp32 scores is not proven to match.
+        const cand_only = ch.cblk != 0 and pooled and c.candidate_source < li and m <= tri.decode_rows and kk & (kk - 1) == 0;
+        if (cand_only) {
+            if (!sh.pool) return error.NoCandidatePool;
+            const nblk = c.candidate_blocks;
+            try tri_index.indexKeysCand(e.t, q, k, wb, vr, n_comp_end, ch.cblk + r0 * nblk * 4, nblk, nblk, cb, null, ch.keys, m, ih, id);
+            try tri_index.topkSelect(e.t, ch.keys, nblk * cb, kk, vr, out, torch_topk, m, nblk * cb);
+        } else if (keyed) {
             try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.keys, null, true, ch.tmax, false, m, ih, id);
             try tri_index.topkSelectPruned(e.t, ch.keys, n_comp_end, ch.tmax, kk, vr, out, ch.pbufs, torch_topk, m, n_comp_end);
         } else {
@@ -1349,6 +1419,9 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
                 try e.ops.blockMax(e.s, ch.score, n_comp_end, n_comp_end, cb, vr, ch.bmax, nbk, m);
                 try e.ops.topkIndices(e.s, ch.bmax, nbk, m, nbk, pk, ch.every, ch.pidx);
                 try e.ops.poolPick(e.s, ch.bmax, nbk, nbk, ch.pidx, pk, mrows, ch.pool_ms, 0, m);
+                // the same picks as block ids for TF_DS_PROMPT_CAND_SCORE's later layers (a second poolPick
+                // of the same inputs: its cblk form, as the rounds take it)
+                if (ch.cblk != 0) try e.ops.poolPick(e.s, ch.bmax, nbk, nbk, ch.pidx, pk, 0, 0, ch.cblk + r0 * c.candidate_blocks * 4, m);
             } else if (pooled and c.candidate_source < li) {
                 if (!sh.pool) return error.NoCandidatePool;
                 try e.ops.applyPool(e.s, ch.score, n_comp_end, n_comp_end, cb, mrows, ch.pool_ms, m);
@@ -1392,6 +1465,16 @@ pub fn scale(hd: usize) f32 {
 pub fn gather(e: *const Engine, ch: *const Chunk, src: u64, dst: u64) !void {
     if (e.two) |t| return t.quarters(e, src, dst, ch.n, t.ow, 4); // 2D: the same [2, n, D] from the four quarters
     if (e.world == 1) return e.gatherF32(src, dst, ch.n * e.c.hidden);
+    if (ch.gbf != 0) {
+        // TF_DS_PREFILL_BF16: the same gather at half the wire bytes (each rank's partial rounded to bf16,
+        // widened back on landing); gbf: this rank's bf16 partial, then every rank's
+        const cnt = ch.n * e.c.hidden;
+        const recv = ch.gbf + ch.cap * e.c.hidden * 2;
+        try e.ops.toBf16(e.s, src, ch.gbf, cnt);
+        try e.comm.allGather(ch.gbf, recv, cnt, .bf16, e.s);
+        try e.ops.toF32(e.s, recv, dst, e.world * cnt);
+        return;
+    }
     try e.comm.allGather(src, dst, ch.n * e.c.hidden, .f32, e.s);
 }
 
@@ -1426,8 +1509,13 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
         try tri_norm.route(e.t, ch.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
     } else {
         try e.ops.toF32(e.s, ch.x, ch.xf, n * d);
-        try e.ops.f16ToF32(e.s, lay.gate_w, ch.gate_f, c.experts * d);
-        try e.blas.xwTRows(ch.xf, ch.gate_f, ch.logits, n, d, c.experts, gemm_rows);
+        // the layer's gate in fp32: cached once at load (lay.gate_f, model.open) when it has one — the same
+        // f16->f32 values elementwise, without reconverting [E, D] on every layer of every chunk
+        const gf = if (lay.gate_f != 0) lay.gate_f else blk: {
+            try e.ops.f16ToF32(e.s, lay.gate_w, ch.gate_f, c.experts * d);
+            break :blk ch.gate_f;
+        };
+        try e.blas.xwTRows(ch.xf, gf, ch.logits, n, d, c.experts, gemm_rows);
         try tri_norm.route(e.t, ch.logits, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
     }
     try routeSpans(e, ch, lay, shared_id, sl, kc);

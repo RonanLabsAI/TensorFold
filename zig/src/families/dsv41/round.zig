@@ -28,6 +28,7 @@ const round2d = @import("round2d.zig");
 const exl3_experts2d = @import("exl3_experts2d.zig");
 const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
+const idx_split = @import("idx_split.zig");
 const cublas = @import("cublas.zig");
 
 const Engine = prompt.Engine;
@@ -94,7 +95,36 @@ pub const Rows = struct {
 pub const Window = struct { row: usize, n: usize, seq: []const i32 };
 
 /// The index tensors rounds.py's _ix makes from a round's inputs, by row (int64 [R] each, gi [R, 2]).
-const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, gi };
+const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, svis1, svis2, gi };
+
+/// TF_DS_DEC_IDX_SPLIT: decode rounds' pre-candidate-source indexer rows of at least this many columns split by
+/// columns over the two ranks (idx_split.zig's argument, as prompt.splitKeyed runs it for chunks: each rank's k
+/// largest keys of its columns, all-gathered, merged — the same k keys, so the same columns out). Unset: on from
+/// prompt.split_from (TF_DS_IDX_SPLIT's floor); 1: that floor or idx_split.default_min; a larger number: from
+/// that many; 0: off. The branch depends only on the round's bucket and the config, and every launch is a plain
+/// stream launch, so CUDA graph capture takes it as it takes the served path.
+pub var dec_split_from: usize = 0;
+
+pub fn decSplitFrom(v: ?[*:0]const u8, split_from: usize) !usize {
+    const s = v orelse return split_from;
+    const x = std.fmt.parseInt(usize, std.mem.span(s), 10) catch return error.BadDecIdxSplit;
+    return if (x == 1) @max(split_from, idx_split.default_min) else x;
+}
+
+test "decSplitFrom: unset follows TF_DS_IDX_SPLIT, 1 takes its floor, 0 is off" {
+    try std.testing.expectEqual(@as(usize, 0), try decSplitFrom(null, 0));
+    try std.testing.expectEqual(@as(usize, 4096), try decSplitFrom(null, 4096));
+    try std.testing.expectEqual(idx_split.default_min, try decSplitFrom("1", 0));
+    try std.testing.expectEqual(@as(usize, 65536), try decSplitFrom("1", 65536));
+    try std.testing.expectEqual(@as(usize, 0), try decSplitFrom("0", 4096));
+    try std.testing.expectEqual(@as(usize, 8192), try decSplitFrom("8192", 4096));
+    try std.testing.expectError(error.BadDecIdxSplit, decSplitFrom("x", 0));
+}
+
+pub fn decSplitEnv() !void {
+    dec_split_from = try decSplitFrom(std.c.getenv("TF_DS_DEC_IDX_SPLIT"), prompt.split_from);
+    if (dec_split_from != 0) std.log.info("decode indexer rows of {d} columns or more split over the ranks (TF_DS_DEC_IDX_SPLIT)", .{dec_split_from});
+}
 const glue_n = @as(usize, @backingInt(Glue.gi)) + 2; // gi (the last) takes two
 
 /// A round's buffers for up to max_rows rows (Python allocates them a round; their contents never carry over).
@@ -143,6 +173,8 @@ pub const Round = struct {
     cidx: u64, // int64 [R, index_topk]
     kk: usize = 0,
     ktop: u64, // int64 [R, index_topk]: torch's top-k values
+    split_top: u64 = 0, // int64 [R, index_topk]: TF_DS_DEC_IDX_SPLIT's this-rank keys (0: split off)
+    key_cap: usize = 0, // keys' int64 elements (the split's all-gather and merge share keys)
     tmax: u64, // int64 [R, nb / 64]: each 64-key tile's largest key (past TOPK_FUSED_MAX keys)
     pbufs: tri_index.PrunedBufs, // topk_select_pruned's tpos [R, k], cand [R, k * 64] and every [R]
     kvg: u64, // fp32 [R, 2, head_dim]: the group's positional-store rows
@@ -262,6 +294,8 @@ pub const Round = struct {
         rd.iq4 = try a.take(R * c.index_heads * c.index_head_dim * 2);
         rd.iw = try a.take(R * c.index_heads * 2);
         rd.keys = try a.take(R * nb_max * 8);
+        rd.key_cap = R * nb_max;
+        rd.split_top = if (dec_split_from != 0 and e.comm.world == 2) try a.take(R * c.index_topk * 8) else 0;
         rd.score = try a.take(R * nb_max * 4);
         rd.cand = try a.take(R * (nb_max / c.candidate_block + 1));
         rd.bmax = try a.take(R * (nb_max / c.candidate_block + 1) * 4);
@@ -531,6 +565,11 @@ fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
         at(&hg, .ctarget2, i).* = cb2 + (if (@mod(p + 1, 2) == 0) groups else scratch);
         at(&hg, .gpos2, i).* = groups * 2;
         at(&hg, .vis2, i).* = @divFloor(p + 1, 2);
+        // TF_DS_DEC_IDX_SPLIT: this rank's visible columns of the bucket's rows (its span of each ratio's nb;
+        // rd.bucket is set before setGlue). Off (or world 1): the row's own vis, never read.
+        const w2: usize = e.comm.world;
+        at(&hg, .svis1, i).* = if (rd.split_top != 0) idx_split.nodeVis(@intCast(p + 1), idx_split.span(rd.bucket, w2, e.comm.rank)) else p + 1;
+        at(&hg, .svis2, i).* = if (rd.split_top != 0) idx_split.nodeVis(@intCast(@divFloor(p + 1, 2)), idx_split.span(rd.bucket / 2, w2, e.comm.rank)) else @divFloor(p + 1, 2);
         // rslot = slot * RAW + pos % RAW; gi = rbase + (groups * 2 + [0, 1]) % RAW, rbase = slot * RAW
         at(&hg, .rslot, i).* = slot * raw + @mod(p, raw);
         const gi0 = @as(usize, @backingInt(Glue.gi)) * max_rows;
@@ -732,6 +771,26 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
                 const nblk = c.candidate_blocks;
                 try tri_index.indexKeysCand(t, rd.iq4, k, rd.iw, vis, nb, rd.cblk, nblk, nblk, c.candidate_block, cbase, rd.keys, R, ih, id);
                 try tri_index.topkSelect(t, rd.keys, nblk * c.candidate_block, kk, vis, rd.cidx, top, R, nblk * c.candidate_block);
+            } else if (pow2 and li != c.candidate_source and !after_src and rd.split_top != 0 and R <= tri.decode_rows and
+                nb >= @max(dec_split_from, 2 * @as(usize, e.comm.world) * kk) and 2 * @as(usize, e.comm.world) * R * kk <= rd.key_cap and
+                idx_split.span(nb, e.comm.world, e.comm.rank).n >= kk)
+            {
+                // TF_DS_DEC_IDX_SPLIT (idx_split.zig, as prompt.splitKeyed for chunks): this rank scores its
+                // span's columns (the same index_score keys there, its rows' pool base kept), keeps their k
+                // largest, rebases them to the row's columns; the ranks' keys all-gather into keys and merge
+                // takes the k largest — the same k keys the fused path below selects over the whole row.
+                const world: usize = e.comm.world;
+                const sp = idx_split.span(nb, world, e.comm.rank);
+                const svis = rd.g(if (ratio == 1) .svis1 else .svis2);
+                const vr = if (svis % 16 == 0) svis else blk: {
+                    try e.ops.copyRows(e.s, svis, R * 8, rd.score, R * 8, R * 8, 1);
+                    break :blk rd.score;
+                };
+                try tri_index.indexScore(t, rd.iq4, idx_split.nodeKeys(k, sp.c0, id), rd.iw, vr, sp.n, rd.keys, cbase, true, rd.tmax, false, R, ih, id);
+                try tri_index.topKeysPruned(t, rd.keys, sp.n, rd.tmax, kk, rd.split_top, rd.pbufs, top, R, sp.n);
+                try e.ops.keysRebase(e.s, rd.split_top, kk, kk, sp.n, sp.c0, R);
+                try e.comm.allGather(rd.split_top, rd.keys, R * kk, .i64, e.s);
+                try idx_split.merge(t, e.ops, e.s, rd.keys, rd.keys + world * R * kk * 8, world, R, kk, vis, rd.cidx, top);
             } else if (pow2 and li != c.candidate_source) {
                 // scores -> (the pool's mask) -> top-k keys in one launch, then the selection
                 if (after_src and nb > c.candidate_blocks * c.candidate_block) return error.NoCandidatePool;
@@ -1194,6 +1253,8 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
                 try Probe.check(probe, .engram_gather, l, rd.ek);
                 try e.ops.toBf16(e.s, rd.ek, rd.ekv, R * en);
             } else {
+                // the ek -> ekg gather stays FP32: two Engram layers a round, R * ew.n values — a BF16 wire
+                // would round every rank's projection for no measurable time (the lossless choice)
                 if (e.two) |tw| try tw.quarters(e, rd.ek, rd.ekg, R, tw.ew, 4) else try e.gatherF32(rd.ek, rd.ekg, R * ew.n);
                 try Probe.check(probe, .engram_gather, l, rd.ekg);
                 if (e.world != 2) return notPorted(@src());
