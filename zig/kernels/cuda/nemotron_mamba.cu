@@ -169,7 +169,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_nemo_scan(const __nv_bfloat
 }
 
 // Shared-window copies of tf_nemo_conv and tf_nemo_scan (a shared body slowed a lone stream): stream k's buffers.
-constexpr int MAXSEG = 8;
+constexpr int MAXSEG = 16;
 struct ConvSegs {
     const __nv_bfloat16* P[MAXSEG];
     __nv_bfloat16* BASE[MAXSEG];

@@ -182,7 +182,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_nemo_attn_merge(const float
 }
 
 // Shared-window copies of the kernels above (a shared body slowed a lone stream): stream k's rows from ROW0[k] on.
-constexpr int MAXSEG = 8;
+constexpr int MAXSEG = 16;
 struct AttnSegs {
     __nv_bfloat16* KC[MAXSEG];
     __nv_bfloat16* VC[MAXSEG];

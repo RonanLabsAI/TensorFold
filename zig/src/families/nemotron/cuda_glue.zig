@@ -77,8 +77,8 @@ fn cdiv(a: usize, b: usize) usize {
 /// A stream's Mamba buffers in a shared window, at one layer: its projection rows and its own state.
 pub const MambaSeg = struct { proj: u64, base: u64, raw: u64, xc: u64, dt: u64, state: u64, meta: u64, y: u64, rows: usize };
 
-/// Streams one conv or scan launch takes (nemotron_mamba.cu's MAXSEG).
-pub const max_segs = 8;
+/// Streams one conv, scan or attention launch takes (nemotron_mamba.cu and nemotron_attention.cu's MAXSEG).
+pub const max_segs = 16;
 
 const ConvSegs = extern struct { p: [max_segs]u64, base: [max_segs]u64, raw: [max_segs]u64, xc: [max_segs]u64, meta: [max_segs]u64, r: [max_segs]c_int };
 const ScanSegs = extern struct { p: [max_segs]u64, xc: [max_segs]u64, dt: [max_segs]u64, s: [max_segs]u64, meta: [max_segs]u64, y: [max_segs]u64, r: [max_segs]c_int };
@@ -309,29 +309,39 @@ pub const Glue = struct {
         }
         const grp = at.heads / at.kv_heads;
         if (at.dim != 128 or grp > 16) return error.AttentionShape;
+        // Chunked callers (more than max_segs streams) pass a slice whose first segment starts at
+        // base > 0; the kernels index rows 0..rows-1 from the slice's base pointers with ROW0 relative to it.
+        const base: u64 = segs[0].row0;
+        const qd: u64 = at.heads * at.dim;
+        const qkv_b = qkv + base * at.nqkv * 2;
+        const po_b = po + base * at.nch * qd * 4;
+        const pm_b = pm + base * at.nch * at.heads * 4;
+        const pl_b = pl + base * at.nch * at.heads * 4;
+        const out_b = out + base * qd * 2;
+        const xs_b = xs + base * (qd / 64) * 4;
         var t = std.mem.zeroes(AttnSegs);
         for (segs, 0..) |s, k| {
             t.kc[k] = s.kc;
             t.vc[k] = s.vc;
             t.meta[k] = s.meta;
-            t.row0[k] = int(s.row0);
+            t.row0[k] = int(s.row0 - segs[0].row0);
         }
         t.n = int(segs.len);
         var w: cuda.Args = .{};
         w.add(t);
-        w.add(qkv);
+        w.add(qkv_b);
         ints(&w, &.{ at.nqkv, at.heads * at.dim, at.kv_heads * at.dim });
         try g.go(g.f.kv_write_segs, .{ rows, 1, 1 }, 256, 0, &w);
         const scale: f32 = @floatCast(std.math.pow(f64, @floatFromInt(at.dim), -0.5));
         var a: cuda.Args = .{};
         a.add(t);
-        ptrs(&a, &.{ qkv, po, pm, pl });
+        ptrs(&a, &.{ qkv_b, po_b, pm_b, pl_b });
         ints(&a, &.{ at.nqkv, at.heads, at.kv_heads, grp, chunk_keys, at.nch });
         a.add(scale);
         try g.go(g.f.attn_chunk_segs, .{ rows, at.kv_heads, @min(at.nch, chunk_blocks) }, 256, 0, &a);
         var b: cuda.Args = .{};
         b.add(t);
-        ptrs(&b, &.{ po, pm, pl, out, xs });
+        ptrs(&b, &.{ po_b, pm_b, pl_b, out_b, xs_b });
         ints(&b, &.{ at.heads, at.kv_heads, grp, chunk_keys, at.nch });
         try g.go(g.f.attn_merge_segs, .{ rows, at.kv_heads, 1 }, 256, 0, &b);
     }

@@ -280,11 +280,25 @@ pub const Affine4Kernels = struct {
     }
 
     /// qmm.matmul: x (rows, k) bf16 with group sums xs -> out (rows, n) bf16, qmm_group's tile-2 bits on every path.
+    /// Wide decode rounds (>16 rows) run in 16-row strips so every row keeps its exact 1..16-row bits.
     pub fn decode(a: *const Affine4Kernels, s: Stream, x: u64, xs: u64, q: Affine4, out: u64, rows: usize) !void {
-        if (rows > 16) return error.WindowTooWide;
         const sk = splitK(q.n, q.k);
-        if (sk > 1) if (a.split) |sp| return a.gemvSplit(s, x, xs, q, out, rows, sk, sp);
-        return if (sk > 1) a.gemv(s, x, xs, q, out, rows, sk) else a.cluster(s, x, xs, q, out, rows, sk);
+        var r0: usize = 0;
+        while (r0 < rows) : (r0 += 16) {
+            const chunk = @min(16, rows - r0);
+            const xr = x + @as(u64, r0) * q.k * 2;
+            const xsr = xs + @as(u64, r0) * (q.k / 64) * 4;
+            const outr = out + @as(u64, r0) * q.n * 2;
+            if (sk > 1) {
+                if (a.split) |sp| {
+                    try a.gemvSplit(s, xr, xsr, q, outr, chunk, sk, sp);
+                    continue;
+                }
+                try a.gemv(s, xr, xsr, q, outr, chunk, sk);
+            } else {
+                try a.cluster(s, xr, xsr, q, outr, chunk, sk);
+            }
+        }
     }
 
     /// Each CTA writes one K slice's partial from zero; the tile's last CTA sums them in slice order.

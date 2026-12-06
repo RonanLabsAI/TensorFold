@@ -317,8 +317,9 @@ pub const Forward = struct {
         try sd.fork.record(o.s);
         try sd.s.wait(sd.fork);
         const sp = b.sharedPlan(rows);
-        try g.decode(sd.s, .up, in[0], ex, sp, b.act, 2, -1);
-        try g.decode(sd.s, .down_f32, in[1], ex, sp, b.ymoe, 2, -1);
+        const sh_items = 2 * ((rows + state.shared_tile - 1) / state.shared_tile);
+        try g.decode(sd.s, .up, in[0], ex, sp, b.act, sh_items, -1);
+        try g.decode(sd.s, .down_f32, in[1], ex, sp, b.ymoe, sh_items, -1);
         try f.sharedRest(so, m, rows, true);
         try sd.join.record(sd.s);
         try f.glue.route(b.y, m.router, m.bias, b.part, b.pick, b.wts, rows, c.hidden, c.experts, c.top_k, c.routed_scaling, c.norm_topk);

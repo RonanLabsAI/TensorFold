@@ -87,6 +87,10 @@ const pin_shared = pin_prompt + @max(segs.MAX * state.prefill_rows, state.pass_r
 /// Graph ids of masked verify windows (launchGraph's ids: windows from 1, head levels from 1000).
 const masked_ids = 4000;
 
+/// Shared-round graph cache entry: keyed by shape signature, LRU-evicted.
+const SharedGraph = struct { sig: u64 = 0, used: u64 = 0, exec: ?cuda.graph.Exec = null };
+const shared_cache_len = 8;
+
 /// One stream's part of a shared window: its sequence, the ids its first rows take from the host, and its rows.
 pub const Shared = struct { seq: *state.Seq, ids: []const u32, rows: usize, mask: Mask = .{} };
 
@@ -108,8 +112,9 @@ pub const Engine = struct {
     serial: ?cuda.graph.Exec = null,
     windows: [2][state.max_rows + 1]?cuda.graph.Exec = @splat(@splat(null)), // [greedy, sampled]: argmax or sample.cu
     graphs_on: bool = false, // Options.graphs: window and shared graphs may be captured at all
-    shared_graph: ?cuda.graph.Exec = null, // the last shared round's capture, replayed while its shape holds
-    shared_sig: u64 = 0, // that capture's shape: part buffers, rows, draw modes and the graph epoch
+    shared_cache: [shared_cache_len]SharedGraph = @splat(.{}), // LRU cache of repeating shared round shapes
+    shared_clock: u64 = 0, // monotonic hit/insert stamp for LRU eviction
+    shared_prev_sig: u64 = 0, // repeat gate: only capture a shape once seen twice in a row (avoids D1 recapture thrashing)
     shared_graph_off: bool = false, // TF_NEMO_SHARED_GRAPH=0, or a capture that failed once: shared rounds stay eager
     stats: seq_graphs.Stats = .{},
     epoch: u32 = 0, // cuda_slide's recapture moves it on: other sequences capture their graphs again
@@ -317,7 +322,7 @@ pub const Engine = struct {
         e.stream.synchronize() catch {};
         e.spares.deinit();
         if (e.serial) |*g| g.deinit();
-        if (e.shared_graph) |*g| g.deinit();
+        for (&e.shared_cache) |*slot| if (slot.exec) |*g| g.deinit();
         seq_graphs.free(e.gpa, &e.own.graphs); // masked windows'
         for (&e.windows) |*set| for (set) |*g| if (g.*) |*x| x.deinit();
         if (e.seg) |*s| s.deinit();
@@ -537,28 +542,48 @@ pub const Engine = struct {
         }
     }
 
-    /// Runs a shared round as a graph when its shape allows (seq_graphs.sharedEligible): the shape's
-    /// first round captures, later rounds of the same shape replay; a shape change recaptures. A
-    /// capture the driver refuses turns shared graphs off and the round runs eagerly instead.
+    /// Runs a shared round as a graph when its shape allows (seq_graphs.sharedEligible): hits replay
+    /// from an LRU cache; a new shape runs eagerly on its first round and captures on its repeat so
+    /// transient mixed-depth D1 rounds never pay capture latency while steady D0/D1 shapes replay.
     fn sharedWindow(e: *Engine, parts: []const Shared, parts_f: []const Seg, views: []const state.Buffers, total: usize) !bool {
         if (e.shared_graph_off) return false;
         var masks_zero = true;
         for (parts) |p| masks_zero = masks_zero and p.mask.bits == 0;
         if (!seq_graphs.sharedEligible(e.graphs_on, e.tp != null, masks_zero, parts.len, total, state.decode_max_rows)) return false;
         const sig = e.sharedSignature(parts, parts_f);
-        if (e.shared_graph == null or sig != e.shared_sig) {
-            if (e.shared_graph) |*g| {
-                g.deinit();
-                e.shared_graph = null;
+        e.shared_clock += 1;
+        for (&e.shared_cache) |*slot| {
+            if (slot.exec != null and slot.sig == sig) {
+                slot.used = e.shared_clock;
+                e.shared_prev_sig = sig;
+                e.stats.replays += 1;
+                try slot.exec.?.launchOn(e.stream);
+                return true;
             }
-            e.shared_graph = e.record(.{ .shared = .{ .segs = parts_f, .views = views } }) catch {
-                e.shared_graph_off = true;
-                return false;
-            };
-            e.shared_sig = sig;
         }
+        if (sig != e.shared_prev_sig) {
+            e.shared_prev_sig = sig;
+            return false;
+        }
+        var victim: usize = 0;
+        for (e.shared_cache, 0..) |slot, i| {
+            if (slot.exec == null) {
+                victim = i;
+                break;
+            }
+            if (slot.used < e.shared_cache[victim].used) victim = i;
+        }
+        if (e.shared_cache[victim].exec) |*g| {
+            g.deinit();
+            e.shared_cache[victim].exec = null;
+        }
+        const exec = e.record(.{ .shared = .{ .segs = parts_f, .views = views } }) catch {
+            e.shared_graph_off = true;
+            return false;
+        };
+        e.shared_cache[victim] = .{ .sig = sig, .used = e.shared_clock, .exec = exec };
         e.stats.replays += 1;
-        try e.shared_graph.?.launchOn(e.stream);
+        try e.shared_cache[victim].exec.?.launchOn(e.stream);
         return true;
     }
 
