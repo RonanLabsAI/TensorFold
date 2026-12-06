@@ -916,16 +916,11 @@ pub var rdma_bf16: bool = false;
 /// When rdma_bf16 is active on TP=2, converts f32->bf16, gathers half the bytes over RDMA/NCCL, and widens back to f32.
 fn gatherDecode(e: *const Engine, rd: *const Round, src: u64, dst: u64, count: usize) !void {
     if (rdma_bf16 and e.world == 2 and e.two == null and count % 8 == 0) {
-        try e.ops.f32ToBf16Vec8(e.s, src, rd.pa16, count);
         if (e.ring) |r| {
-            if (count * 2 <= r.s.max_bytes) {
-                try r.gather(e.s, rd.pa16, @intCast(count / 8), rd.ga16);
-            } else {
-                try e.comm.allGather(rd.pa16, rd.ga16, count * 2, .u8, e.s);
-            }
-        } else {
-            try e.comm.allGather(rd.pa16, rd.ga16, count * 2, .u8, e.s);
+            if (count <= r.s.max_bytes / 2) return r.gatherBf16(e.s, src, count, dst);
         }
+        try e.ops.f32ToBf16Vec8(e.s, src, rd.pa16, count);
+        try e.comm.allGather(rd.pa16, rd.ga16, count * 2, .u8, e.s);
         try e.ops.bf16ToF32Vec8(e.s, rd.ga16, dst, e.world * count);
         return;
     }

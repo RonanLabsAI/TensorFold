@@ -58,9 +58,17 @@ pub const Kernels = struct {
     stage: cuda.Function,
     collect: cuda.Function,
     collect_into: cuda.Function,
+    stage_bf16: cuda.Function,
+    collect_into_bf16: cuda.Function,
 
     pub fn load(m: cuda.Module) cuda.Error!Kernels {
-        return .{ .stage = try m.function("dsv41_rdma_stage"), .collect = try m.function("dsv41_rdma_collect"), .collect_into = try m.function("dsv41_rdma_collect_into") };
+        return .{
+            .stage = try m.function("dsv41_rdma_stage"),
+            .collect = try m.function("dsv41_rdma_collect"),
+            .collect_into = try m.function("dsv41_rdma_collect_into"),
+            .stage_bf16 = try m.function("dsv41_rdma_stage_bf16"),
+            .collect_into_bf16 = try m.function("dsv41_rdma_collect_into_bf16"),
+        };
     }
 };
 
@@ -399,14 +407,25 @@ pub const Ring = struct {
 
     /// recv [world x n4 float4] <- every rank's send [n4 float4] (fp32, 16-byte aligned), on `stream`.
     pub fn gather(r: *Ring, stream: cuda.Stream, send: DevicePtr, n4: u32, recv: DevicePtr) Error!void {
+        return r.gatherPacked(stream, send, n4, recv, false);
+    }
+
+    /// Gather 16-byte-aligned fp32 slices through the ring in BF16, widening directly into [world, count].
+    pub fn gatherBf16(r: *Ring, stream: cuda.Stream, send: DevicePtr, count: usize, recv: DevicePtr) Error!void {
+        if (count % 8 != 0) return error.BadInfo;
+        return r.gatherPacked(stream, send, std.math.cast(u32, count / 8) orelse return error.TooLarge, recv, true);
+    }
+
+    fn gatherPacked(r: *Ring, stream: cuda.Stream, send: DevicePtr, vectors: u32, recv: DevicePtr, bf16: bool) Error!void {
         if (r.failure() != null) return error.Failed;
-        if (@as(usize, n4) * 16 > r.s.max_bytes) return error.TooLarge;
-        const own: DevicePtr = if (r.s.own_early) recv + @as(u64, r.rank) * n4 * 16 else 0;
-        try r.stage(stream, send, n4, own, n4, n4);
+        if (@as(usize, vectors) * 16 > r.s.max_bytes) return error.TooLarge;
+        const own_bytes = @as(u64, vectors) * (if (bf16) @as(u64, 32) else 16);
+        const own: DevicePtr = if (r.s.own_early) recv + r.rank * own_bytes else 0;
+        try r.stage(stream, send, vectors, own, vectors, vectors, bf16);
         var a: cuda.Args = .{};
         a.add(send);
         a.add(recv);
-        a.add(@as(c_int, @intCast(n4)));
+        a.add(@as(c_int, @intCast(vectors)));
         a.add(r.recv.dev);
         a.add(r.metaDev(r.flags()));
         a.add(r.scalar(0));
@@ -420,8 +439,9 @@ pub const Ring = struct {
         a.add(@as(c_int, @intFromBool(r.s.unroll)));
         a.add(@as(c_int, @intFromBool(r.s.pdl)));
         const per = collect_threads * r.s.collect_grain;
-        const blocks = std.math.clamp((@as(u64, n4) * r.world + per - 1) / per, 1, r.s.collect_blocks);
-        try cuda.launch.launch(r.k.collect, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = collect_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
+        const blocks = std.math.clamp((@as(u64, vectors) * r.world + per - 1) / per, 1, r.s.collect_blocks);
+        const kernel = if (bf16) r.k.collect_into_bf16 else r.k.collect;
+        try cuda.launch.launch(kernel, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = collect_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
     }
 
     /// A rank's slice in `dsts` (its rows `row4` float4 wide, `stride4` apart; ptr 0: not copied out).
@@ -446,7 +466,7 @@ pub const Ring = struct {
             if (p != r.rank) copy4 += @as(u64, rows) * t.row4;
         }
         const mine = dsts[r.rank];
-        try r.stage(stream, send, n4, mine.ptr, if (mine.ptr != 0) mine.row4 else n4, if (mine.ptr != 0) mine.stride4 else n4);
+        try r.stage(stream, send, n4, mine.ptr, if (mine.ptr != 0) mine.row4 else n4, if (mine.ptr != 0) mine.stride4 else n4, false);
         var a: cuda.Args = .{};
         a.add(dd);
         a.add(@as(c_int, @intCast(rows)));
@@ -469,7 +489,7 @@ pub const Ring = struct {
         return if (r.s.probing) r.scalar(16) else 0;
     }
 
-    fn stage(r: *Ring, stream: cuda.Stream, send: DevicePtr, n4: u32, own: DevicePtr, own_row4: u32, own_stride4: u64) Error!void {
+    fn stage(r: *Ring, stream: cuda.Stream, send: DevicePtr, n4: u32, own: DevicePtr, own_row4: u32, own_stride4: u64, bf16: bool) Error!void {
         var a: cuda.Args = .{};
         a.add(send);
         a.add(@as(c_int, @intCast(n4)));
@@ -485,11 +505,14 @@ pub const Ring = struct {
         a.add(r.scalar(8));
         a.add(@as(c_int, @intFromBool(r.s.fence)));
         a.add(own);
-        a.add(@as(c_int, @intCast(own_row4)));
-        a.add(@as(c_longlong, @intCast(own_stride4)));
+        if (!bf16) {
+            a.add(@as(c_int, @intCast(own_row4)));
+            a.add(@as(c_longlong, @intCast(own_stride4)));
+        }
         a.add(@as(c_int, @intFromBool(r.s.pdl)));
         const blocks = std.math.clamp((@as(u64, n4) + 1023) / 1024, 1, r.s.stage_blocks);
-        try cuda.launch.launch(r.k.stage, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = stage_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
+        const kernel = if (bf16) r.k.stage_bf16 else r.k.stage;
+        try cuda.launch.launch(kernel, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = stage_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
     }
 
     /// (stage, doorbell to every flag, copy-out) mean ns over the probed gathers and their count; resets the sums.

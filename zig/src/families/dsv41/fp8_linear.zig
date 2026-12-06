@@ -66,10 +66,13 @@ comptime {
 pub const Kernels = struct {
     module: cuda.Module,
     m8: cuda.Function,
+    m8_stream: cuda.Function,
+    m8_fixed: cuda.Function,
     r1: cuda.Function,
     r2: cuda.Function,
     r4: cuda.Function,
     dequant: cuda.Function,
+    prepare_mxfp8: cuda.Function,
     f16_to_bf16: cuda.Function,
     kv_norm_rope: cuda.Function,
     rope_heads: cuda.Function,
@@ -81,10 +84,13 @@ pub const Kernels = struct {
         return .{
             .module = mod,
             .m8 = try mod.function("tf_dsv41_fp8_glinear_m8"),
+            .m8_stream = try mod.function("tf_dsv41_fp8_glinear_m8_stream"),
+            .m8_fixed = try mod.function("tf_dsv41_fp8_glinear_m8_fixed"),
             .r1 = try mod.function("tf_dsv41_fp8_glinear_r1"),
             .r2 = try mod.function("tf_dsv41_fp8_glinear_r2"),
             .r4 = try mod.function("tf_dsv41_fp8_glinear_r4"),
             .dequant = try mod.function("tf_dsv41_fp8_dequant_bf16"),
+            .prepare_mxfp8 = try mod.function("tf_dsv41_prepare_mxfp8"),
             .f16_to_bf16 = try mod.function("tf_dsv41_f16_to_bf16"),
             .kv_norm_rope = try mod.function("tf_dsv41_kv_norm_rope"),
             .rope_heads = try mod.function("tf_dsv41_rope_heads"),
@@ -114,8 +120,18 @@ pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const exl3_linea
     var a: Fp8GArgs = .{ .n = @intCast(calls.len), .M = @intCast(m) };
     var blocks: usize = 0;
     var zoff: u64 = 0;
+    const first_k = calls[0].layer.k;
+    const first_sk = planSk(first_k, calls[0].layer.n);
+    var fixed_fp8 = (first_k == 5120 and first_sk == 8) or (first_k == 1280 and first_sk == 2) or
+        (first_k == 4096 and (first_sk == 8 or first_sk == 6));
+    var wide_aligned = true;
+    var wide_fp8 = false;
     for (calls, 0..) |c, i| {
-        const sk = planSk(c.layer.k, c.layer.n);
+        const sk = if (i == 0) first_sk else planSk(c.layer.k, c.layer.n);
+        fixed_fp8 = fixed_fp8 and c.layer.suh != 0 and c.layer.k == first_k and sk == first_sk;
+        wide_aligned = wide_aligned and c.x % 32 == 0 and @mod(c.ldx, 16) == 0 and
+            (c.layer.suh != 0 or c.layer.words % 32 == 0);
+        wide_fp8 = wide_fp8 or (c.layer.suh != 0 and c.layer.n >= 1024);
         a.l[i] = .{
             .x = c.x,
             .W = c.layer.words,
@@ -141,13 +157,67 @@ pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const exl3_linea
         if (sk > 1) zoff += @as(u64, sk) * m * c.layer.n;
         blocks += (c.layer.n / bn) * sk;
     }
-    // Zero-SMEM BN=32 MMA (128 threads/CTA), weight scaled once per K-block:
-    // m8 (M<=8, HALF_M), r1 (M<=16), r2 (M<=32), r4 (M<=64 single weight pass!)
-    const f = if (m <= 8) k.m8 else if (m <= 16) k.r1 else if (m <= 32) k.r2 else k.r4;
+    // The M <= 8 variants keep the MMA operands and ordered K reduction. The wide loads need 32-byte alignment.
+    // The r1, r2 and r4 kernels reuse each weight tile across up to 16, 32 and 64 rows per pass.
+    const wide_head = calls.len == 1 and calls[0].layer.suh == 0 and a.l[0].SK == 1;
+    const f = if (m <= 8) blk: {
+        if (wide_aligned and fixed_fp8) break :blk k.m8_fixed;
+        if (wide_aligned and (wide_head or (wide_fp8 and m >= 4))) break :blk k.m8_stream;
+        break :blk k.m8;
+    } else if (m <= 16) k.r1 else if (m <= 32) k.r2 else k.r4;
     var args: cuda.Args = .{};
     args.add(a);
     try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = 128 }, .pdl = pdl }, stream, &args);
 }
+
+pub const Mxfp8Call = struct {
+    plan: cublas.Blas.Mxfp8,
+    call: exl3_linear.Call,
+    q: u64,
+    xs: u64,
+    ws: u64,
+
+    /// Reuse the group's rotation scratch. Only the activation codes and two tiled scale tensors are stored there.
+    pub fn init(blas: *const cublas.Blas, call: exl3_linear.Call, rows: usize, scratch: u64, bytes: usize) ?Mxfp8Call {
+        const l = call.layer;
+        if (rows < 12 or rows > 128 or !l.is_fp8 or l.suh == 0 or l.bf16 != 0 or l.k % 128 != 0 or l.n % 32 != 0) return null;
+        if (call.x_dtype != .bf16 or call.ldx < l.k or call.ldy < l.n or @mod(call.ldy, 8) != 0) return null;
+        if (l.words % 16 != 0 or l.suh % 4 != 0 or call.y % 16 != 0 or (call.rope != null and call.y_dtype != .bf16)) return null;
+        const kg = l.k / 32;
+        // Keeping the scale offsets independent of rows lets plans reuse the same aligned scratch addresses.
+        const xs_offset = @as(usize, 128) * l.k;
+        const ws_offset = xs_offset + @as(usize, 128) * kg;
+        if (ws_offset + std.mem.alignForward(usize, l.n, 128) * kg > bytes) return null;
+        const xs = scratch + xs_offset;
+        const ws = scratch + ws_offset;
+        const plan = blas.planMxfp8(ws, xs, @intCast(call.ldy), call.y_dtype == .f32, rows, l.k, l.n) orelse return null;
+        return .{ .plan = plan, .call = call, .q = scratch, .xs = xs, .ws = ws };
+    }
+
+    pub fn run(p: *const Mxfp8Call, k: *const Kernels, blas: *const cublas.Blas, stream: cuda.Stream, rows: usize) !void {
+        const c = p.call;
+        const kg = c.layer.k / 32;
+        const activation_blocks = (rows * kg + 7) / 8;
+        const weight_vectors = std.mem.alignForward(usize, c.layer.n, 128) * kg / 16;
+        const weight_blocks = (@max(weight_vectors, (128 - rows) * kg) + 255) / 256;
+        var a: cuda.Args = .{};
+        a.add(c.x);
+        a.add(c.layer.suh);
+        a.add(p.q);
+        a.add(p.xs);
+        a.add(p.ws);
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(c.layer.n)));
+        a.add(@as(c_int, @intCast(c.layer.k)));
+        a.add(@as(c_int, @intCast(c.ldx)));
+        try cuda.launch.launch(k.prepare_mxfp8, .{ .grid = .{ .x = @intCast(activation_blocks + weight_blocks) }, .block = .{ .x = 256 }, .pdl = true }, stream, &a);
+        try p.plan.run(blas, c.layer.words, p.q, c.y);
+        if (c.rope) |rp| {
+            const hd: usize = @intCast(rp.hd);
+            try ropeHeads(k, stream, c.y, rp.cos, rp.sin, rp.pos, @intCast(rp.rd), false, rows, c.layer.n / hd, hd);
+        }
+    }
+};
 
 /// Fast FP8 -> BF16 dequant into `out_bf16 [N, K]`.
 pub fn dequantBf16(k: *const Kernels, stream: cuda.Stream, l: weights.Linear, out_bf16: u64) !void {

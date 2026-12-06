@@ -46,6 +46,11 @@ pub const LtHeuristicResult = extern struct {
 
 const lt_desc_transa: c_int = 3;
 const lt_desc_transb: c_int = 4;
+const lt_desc_a_scale_pointer: c_int = 17;
+const lt_desc_b_scale_pointer: c_int = 18;
+const lt_desc_a_scale_mode: c_int = 31;
+const lt_desc_b_scale_mode: c_int = 32;
+const lt_scale_vec32_ue8m0: c_int = 2;
 const lt_layout_batch_count: c_int = 5;
 const lt_layout_strided_batch_offset: c_int = 6;
 const lt_pref_max_workspace_bytes: c_int = 1;
@@ -57,6 +62,7 @@ const lt_red_compute_type: u32 = 2;
 const compute_32f: c_int = 68;
 const cuda_r_32f: c_int = 0;
 const cuda_r_16bf: c_int = 14;
+const cuda_r_8f_e4m3: c_int = 28;
 
 pub const LtApi = struct {
     cublasLtCreate: *const fn (*LtHandle) callconv(.c) S,
@@ -88,6 +94,8 @@ const LtKey = struct {
     sw: i64,
     so: i64,
     out_f32: bool,
+    w_scale: D = 0,
+    x_scale: D = 0,
 };
 
 const LtPlan = struct {
@@ -99,7 +107,7 @@ const LtPlan = struct {
     ws_needed: usize,
 };
 
-/// Heap-owned cublasLt handle + deterministic tcgen05 BF16 plan cache (zero stream-K, zero atomics).
+/// Heap-owned cublasLt handle + deterministic tcgen05 plan cache (zero stream-K, zero atomics).
 const LtState = struct {
     lib: std.DynLib,
     api: LtApi,
@@ -166,22 +174,38 @@ const LtState = struct {
         const api = st.api;
         var op_desc: LtMatmulDesc = null;
         if (api.cublasLtMatmulDescCreate(&op_desc, compute_32f, cuda_r_32f) != 0) return null;
-        errdefer _ = api.cublasLtMatmulDescDestroy(op_desc);
+        var cached = false;
+        defer if (!cached) {
+            _ = api.cublasLtMatmulDescDestroy(op_desc);
+        };
         const ta: c_int = @intFromEnum(Op.t);
         const tb: c_int = @intFromEnum(Op.n);
         if (api.cublasLtMatmulDescSetAttribute(op_desc, lt_desc_transa, &ta, @sizeOf(c_int)) != 0) return null;
         if (api.cublasLtMatmulDescSetAttribute(op_desc, lt_desc_transb, &tb, @sizeOf(c_int)) != 0) return null;
 
+        const in_type: c_int = if (key.w_scale != 0) cuda_r_8f_e4m3 else cuda_r_16bf;
+        if (key.w_scale != 0) {
+            if (api.cublasLtMatmulDescSetAttribute(op_desc, lt_desc_a_scale_mode, &lt_scale_vec32_ue8m0, @sizeOf(c_int)) != 0) return null;
+            if (api.cublasLtMatmulDescSetAttribute(op_desc, lt_desc_b_scale_mode, &lt_scale_vec32_ue8m0, @sizeOf(c_int)) != 0) return null;
+            if (api.cublasLtMatmulDescSetAttribute(op_desc, lt_desc_a_scale_pointer, &key.w_scale, @sizeOf(D)) != 0) return null;
+            if (api.cublasLtMatmulDescSetAttribute(op_desc, lt_desc_b_scale_pointer, &key.x_scale, @sizeOf(D)) != 0) return null;
+        }
         const c_type: c_int = if (key.out_f32) cuda_r_32f else cuda_r_16bf;
         var a_desc: LtMatrixLayout = null;
         var b_desc: LtMatrixLayout = null;
         var c_desc: LtMatrixLayout = null;
-        if (api.cublasLtMatrixLayoutCreate(&a_desc, cuda_r_16bf, key.k, key.n, key.k) != 0) return null;
-        errdefer _ = api.cublasLtMatrixLayoutDestroy(a_desc);
-        if (api.cublasLtMatrixLayoutCreate(&b_desc, cuda_r_16bf, key.k, key.m, key.ldx) != 0) return null;
-        errdefer _ = api.cublasLtMatrixLayoutDestroy(b_desc);
+        if (api.cublasLtMatrixLayoutCreate(&a_desc, in_type, key.k, key.n, key.k) != 0) return null;
+        defer if (!cached) {
+            _ = api.cublasLtMatrixLayoutDestroy(a_desc);
+        };
+        if (api.cublasLtMatrixLayoutCreate(&b_desc, in_type, key.k, key.m, key.ldx) != 0) return null;
+        defer if (!cached) {
+            _ = api.cublasLtMatrixLayoutDestroy(b_desc);
+        };
         if (api.cublasLtMatrixLayoutCreate(&c_desc, c_type, key.n, key.m, key.ldo) != 0) return null;
-        errdefer _ = api.cublasLtMatrixLayoutDestroy(c_desc);
+        defer if (!cached) {
+            _ = api.cublasLtMatrixLayoutDestroy(c_desc);
+        };
 
         if (key.batch > 1) {
             const bc: i32 = @intCast(key.batch);
@@ -219,8 +243,8 @@ const LtState = struct {
             for (results[0..n_ret]) |r| {
                 if (r.state != 0) continue;
                 var algo = r.algo;
-                _ = api.cublasLtMatmulAlgoConfigSetAttribute(&algo, lt_algo_splitk_num, &force_sk, @sizeOf(i32));
-                _ = api.cublasLtMatmulAlgoConfigSetAttribute(&algo, lt_algo_reduction_scheme, &force_red, @sizeOf(u32));
+                if (api.cublasLtMatmulAlgoConfigSetAttribute(&algo, lt_algo_splitk_num, &force_sk, @sizeOf(i32)) != 0) continue;
+                if (api.cublasLtMatmulAlgoConfigSetAttribute(&algo, lt_algo_reduction_scheme, &force_red, @sizeOf(u32)) != 0) continue;
                 var chk: LtHeuristicResult = .{};
                 if (api.cublasLtMatmulAlgoCheck(st.handle, op_desc, a_desc, b_desc, c_desc, c_desc, &algo, &chk) == 0 and chk.workspace_size <= st.ws_bytes) {
                     chosen = algo;
@@ -262,11 +286,16 @@ const LtState = struct {
             .algo = algo,
             .ws_needed = ws_needed,
         };
+        cached = true;
         return gop.value_ptr;
     }
 
     fn run(st: *LtState, key: LtKey, w: D, x: D, out: D) ?Status {
         const plan = st.getOrBuildPlan(key) orelse return null;
+        return st.runPlan(plan, w, x, out);
+    }
+
+    fn runPlan(st: *const LtState, plan: *const LtPlan, w: D, x: D, out: D) Status {
         const one: f32 = 1;
         const zero: f32 = 0;
         const ws_ptr: D = if (plan.ws_needed > 0) st.workspace else 0;
@@ -374,6 +403,36 @@ pub const Blas = struct {
         const zero: f32 = 0;
         const c_type: c_int = if (out_f32) cuda_r_32f else cuda_r_16bf;
         try b.check(b.api.cublasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, cuda_r_16bf, @intCast(k), x, cuda_r_16bf, @intCast(ldx), &zero, out, c_type, @intCast(ldo), compute_32f, 99));
+    }
+
+    pub const Mxfp8 = struct {
+        lt: *const LtState,
+        plan: LtPlan,
+
+        pub fn run(p: *const Mxfp8, b: *const Blas, w: D, x: D, out: D) Error!void {
+            try b.check(p.lt.runPlan(&p.plan, w, x, out));
+        }
+    };
+
+    /// Plan a TN matmul on packed FP8 values with the two tiled UE8M0 scale tensors.
+    pub fn planMxfp8(b: *const Blas, w_scale: D, x_scale: D, ldo: usize, out_f32: bool, rows: usize, k: usize, n: usize) ?Mxfp8 {
+        const lt = b.lt orelse return null;
+        const key: LtKey = .{
+            .m = @intCast(rows),
+            .n = @intCast(n),
+            .k = @intCast(k),
+            .ldx = @intCast(k),
+            .ldo = @intCast(ldo),
+            .batch = 1,
+            .sx = 0,
+            .sw = 0,
+            .so = 0,
+            .out_f32 = out_f32,
+            .w_scale = w_scale,
+            .x_scale = x_scale,
+        };
+        const plan = lt.getOrBuildPlan(key) orelse return null;
+        return .{ .lt = lt, .plan = plan.* };
     }
 
     /// Strided-batched BF16 x BF16^T -> BF16 or FP32 (e.g., wo_a's 4 groups in one deterministic tcgen05 launch).

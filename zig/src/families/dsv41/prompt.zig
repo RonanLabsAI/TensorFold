@@ -163,6 +163,7 @@ pub const Engine = struct {
     lin: *const exl3_linear.Kernels,
     ex: *const exl3_experts.Kernels,
     fp8: ?*const fp8_linear.Kernels = null,
+    dense_mxfp8: bool = false,
     mx: ?*const mxfp4_experts.Kernels = null,
     ops: *const ops.Ops,
     exact: *const exact.Exact,
@@ -322,6 +323,7 @@ pub const Chunk = struct {
     blas_ws: u64, // cuBLAS workspace
     // the grouped EXL3 linears of decode-sized rows (1..128): rotated rows, split-K partials, each layer's counters
     gxh: u64 = 0, // fp16 [128, the largest group's sum of K]
+    gxh_bytes: usize = 0,
     gz: u64 = 0, // fp32 [the largest group's split-K partials at 128 rows]
     counters: [1024]Counter = undefined,
     n_counters: usize = 0,
@@ -554,7 +556,8 @@ pub const Chunk = struct {
             try addLinear(e, &ch, a, ds.main_proj, &max_gk, &max_gz);
         }
         try rg.take(a, 1, &ch.taps, @max(c.dspark_taps.slice().len, 1) * cap * d * 2);
-        ch.gxh = try a.take(128 * max_gk * 2);
+        ch.gxh_bytes = 128 * max_gk * 2;
+        ch.gxh = try a.take(ch.gxh_bytes);
         ch.gz = try a.take(@max(max_gz, 1) * 4);
         try rg.place(a);
         // the scratch as experts.py makes it: zeros, the member lists -1
@@ -684,6 +687,18 @@ pub fn counterOf(ch: *const Chunk, l: weights.Linear) !u64 {
     return error.NoCounters;
 }
 
+fn denseMxfp8(e: *const Engine, ch: *const Chunk, m: usize, calls: []const exl3_linear.Call) !bool {
+    if (!e.dense_mxfp8 or m < 12) return false;
+    // Small groups still benefit from sharing one native kernel launch. cuBLASLt needs a matmul per projection.
+    if (calls.len > 1 and m < 64) return false;
+    var plans: [fp8_linear.gmax]fp8_linear.Mxfp8Call = undefined;
+    for (calls, plans[0..calls.len]) |call, *p| {
+        p.* = fp8_linear.Mxfp8Call.init(e.blas, call, m, ch.gxh, ch.gxh_bytes) orelse return false;
+    }
+    for (plans[0..calls.len]) |*p| try p.run(e.fp8.?, e.blas, e.s, m);
+    return true;
+}
+
 /// Exl3Group(ls) on m (1..128) rows (linear.py): one rot_many launch rotating every layer's input rows xs[i] (bf16,
 /// row stride ldxs[i]) into the group's buffer, then a glinear launch for each (bits, warps) set, outputs into outs[i]
 /// (row stride ldos[i], dtype types[i]); programmatic dependent launches, split-K partials dropped from L2 (the served
@@ -761,6 +776,7 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
         for (ls, 0..) |l, i| {
             calls[i] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = 0, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
         }
+        if (try denseMxfp8(e, ch, m, calls[0..ls.len])) return;
         return fp8_linear.glinear(e.fp8.?, e.s, calls[0..ls.len], m, ch.gz, true);
     }
     var calls: [8]exl3_linear.Call = undefined;
@@ -798,6 +814,7 @@ pub fn groupedRotated(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl
                 return;
             }
         }
+        if (try denseMxfp8(e, ch, m, calls)) return;
         for (calls) |*c| c.counters = try counterOf(ch, c.layer);
         return fp8_linear.glinear(e.fp8.?, e.s, calls, m, ch.gz, true);
     }

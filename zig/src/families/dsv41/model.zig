@@ -312,12 +312,19 @@ pub const Model = struct {
         if (round.rdma_bf16) {
             std.log.info("dsv41: BF16 RDMA decode all-gather enabled (TF_RDMA_BF16=1, half wire payload)", .{});
         }
+        const dense_mxfp8 = m.fp8k != null and if (std.c.getenv("TF_DS_DENSE_MXFP8")) |v|
+            std.mem.eql(u8, std.mem.span(v), "1")
+        else
+            false;
+        if (dense_mxfp8) std.log.info("dsv41: cuBLASLt MXFP8 dense projections enabled (TF_DS_DENSE_MXFP8=1)", .{});
         // Load-time FP8 -> BF16 dense/shared/Engram/DSpark + router gate weight cache for deterministic
         // cublasLt tcgen05 Tensor Cores (zero stream-K, zero atomics; verified 0 bit diffs across M=1..128).
-        // Auto-enabled when GPU free VRAM >= 32 GiB (e.g. 2x GB300 TP=2), or explicitly via TF_DS_DENSE_BF16=0|1.
+        // Auto-enabled with at least 32 GiB of free VRAM when MXFP8 is off. TF_DS_DENSE_BF16 overrides this.
         if (m.fp8k) |*fk| {
             const want_bf16 = if (std.c.getenv("TF_DS_DENSE_BF16")) |v|
                 !std.mem.eql(u8, std.mem.span(v), "0")
+            else if (dense_mxfp8)
+                false
             else blk: {
                 var free_bytes: usize = 0;
                 var total_bytes: usize = 0;
@@ -385,7 +392,7 @@ pub const Model = struct {
                 m.two.?.rings = &m.rdma_rings.?;
             }
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .fp8 = if (m.fp8k) |*x| x else null, .mx = if (m.mxk) |*x| x else null, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .fp8 = if (m.fp8k) |*x| x else null, .dense_mxfp8 = dense_mxfp8, .mx = if (m.mxk) |*x| x else null, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
         m.eng.round_rows = o.round_rows;
         if (m.par) |*x| m.eng.par = x;
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, m.ctx_cap); // a stream's keys at most

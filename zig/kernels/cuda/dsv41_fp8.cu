@@ -64,6 +64,29 @@ __device__ __forceinline__ uint4 ld_stream_u4(const uint4* p) {
     return v;
 }
 
+// Blackwell streams two aligned uint4 vectors per lane in a single weight load.
+__device__ __forceinline__ void ld_bf16_weight_pair(const uint4* p, uint4& a, uint4& b) {
+#if __CUDA_ARCH__ >= 1000
+    asm volatile("ld.global.cg.L2::128B.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                 : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w), "=r"(b.x), "=r"(b.y), "=r"(b.z), "=r"(b.w)
+                 : "l"(p));
+#else
+    a = ld_stream_u4(p);
+    b = ld_stream_u4(p + 1);
+#endif
+}
+
+__device__ __forceinline__ void ld_x_pair(const uint4* p, uint4& a, uint4& b) {
+#if __CUDA_ARCH__ >= 1000
+    asm volatile("ld.global.nc.L1::evict_last.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                 : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w), "=r"(b.x), "=r"(b.y), "=r"(b.z), "=r"(b.w)
+                 : "l"(p));
+#else
+    a = __ldg(p);
+    b = __ldg(p + 1);
+#endif
+}
+
 __device__ __forceinline__ uint32_t ld_stream_u8(const uint8_t* p) {
     uint32_t v;
     asm volatile("ld.global.cs.u8 %0, [%1];" : "=r"(v) : "l"(p));
@@ -166,7 +189,7 @@ __device__ __forceinline__ void store_pair(const Fp8GLayer& L, int row, int col,
         __floats2bfloat162_rn(v0, v1);
 }
 
-template <int RT, bool HALF_M>
+template <int RT, bool HALF_M, bool WIDE_LOADS = false, int FIXED_K = 0, int FIXED_SK = 0, bool CTA_SPLIT = false>
 __device__ __forceinline__ void glinear_body(const Fp8GArgs& A) {
     const int bid = blockIdx.x;
     int li = A.n - 1;
@@ -179,23 +202,23 @@ __device__ __forceinline__ void glinear_body(const Fp8GArgs& A) {
     }
     const Fp8GLayer& L = A.l[li];
     const int local_bid = bid - L.first;
-    const int SK = L.SK;
-    const int nb = local_bid / SK;
-    const int sk = local_bid - nb * SK;
+    const int SK = FIXED_SK ? FIXED_SK : L.SK;
+    const int nb = CTA_SPLIT ? local_bid : local_bid / SK;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
+    const int sk = CTA_SPLIT ? warp / 2 : local_bid - nb * SK;
     const int lane = tid & 31;
     const int gq = lane >> 2;
     const int t = lane & 3;
 
-    const int cta_col = nb * BN;
-    const int col_base = cta_col + warp * 8; // 8 cols per warp (4 warps = 32 cols = 1 FP8 scale block)
+    const int cta_col = nb * (CTA_SPLIT ? BN / 2 : BN);
+    const int col_base = cta_col + (CTA_SPLIT ? warp % 2 : warp) * 8;
     const int M = A.M;
     const int K = L.K;
     const int N = L.N;
-    const int KG = K >> 5;
-    const int KG4 = K >> 7;
+    const int KG = FIXED_K ? FIXED_K / 32 : K >> 5;
+    const int KG4 = FIXED_K ? FIXED_K / 128 : K >> 7;
     const int c0 = (KG4 * sk) / SK;
     const int c1 = (KG4 * (sk + 1)) / SK;
 
@@ -204,7 +227,7 @@ __device__ __forceinline__ void glinear_body(const Fp8GArgs& A) {
     const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
     pdl_wait();
 
-    if (is_fp8) {
+    if (FIXED_K || is_fp8) {
         const uint8_t* sr = reinterpret_cast<const uint8_t*>(L.S) + (size_t)(cta_col >> 5) * KG + t;
         const uint4* wf = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(L.W) + (size_t)(col_base + gq) * K) + 2 * t;
         const int m_step = HALF_M ? 8 : (16 * RT);
@@ -248,8 +271,14 @@ __device__ __forceinline__ void glinear_body(const Fp8GArgs& A) {
                     const uint32_t b06 = mul2(e4m3x2_to_bf16x2(w0.w), sc), b07 = mul2(e4m3x2_to_bf16x2(w0.w >> 16), sc);
 #pragma unroll
                     for (int r = 0; r < RT; ++r) {
-                        const uint4 xa0 = va[r] ? __ldg(xra[r] + 16 * c)     : zero4;
-                        const uint4 xa1 = va[r] ? __ldg(xra[r] + 16 * c + 1) : zero4;
+                        uint4 xa0 = zero4, xa1 = zero4;
+                        if (va[r]) {
+                            if constexpr (WIDE_LOADS) ld_x_pair(xra[r] + 16 * c, xa0, xa1);
+                            else {
+                                xa0 = __ldg(xra[r] + 16 * c);
+                                xa1 = __ldg(xra[r] + 16 * c + 1);
+                            }
+                        }
                         if constexpr (HALF_M) {
                             mma_m16n8k16(acc[r], xa0.x, 0u, xa0.y, 0u, b00, b01);
                             mma_m16n8k16(acc[r], xa0.z, 0u, xa0.w, 0u, b02, b03);
@@ -270,8 +299,14 @@ __device__ __forceinline__ void glinear_body(const Fp8GArgs& A) {
                     const uint32_t b16 = mul2(e4m3x2_to_bf16x2(w1.w), sc), b17 = mul2(e4m3x2_to_bf16x2(w1.w >> 16), sc);
 #pragma unroll
                     for (int r = 0; r < RT; ++r) {
-                        const uint4 xa2 = va[r] ? __ldg(xra[r] + 16 * c + 2) : zero4;
-                        const uint4 xa3 = va[r] ? __ldg(xra[r] + 16 * c + 3) : zero4;
+                        uint4 xa2 = zero4, xa3 = zero4;
+                        if (va[r]) {
+                            if constexpr (WIDE_LOADS) ld_x_pair(xra[r] + 16 * c + 2, xa2, xa3);
+                            else {
+                                xa2 = __ldg(xra[r] + 16 * c + 2);
+                                xa3 = __ldg(xra[r] + 16 * c + 3);
+                            }
+                        }
                         if constexpr (HALF_M) {
                             mma_m16n8k16(acc[r], xa2.x, 0u, xa2.y, 0u, b10, b11);
                             mma_m16n8k16(acc[r], xa2.z, 0u, xa2.w, 0u, b12, b13);
@@ -291,6 +326,20 @@ __device__ __forceinline__ void glinear_body(const Fp8GArgs& A) {
             }
 
             const int out_col = col_base + 2 * t;
+            if constexpr (CTA_SPLIT) {
+                // Warp pairs cover the same columns and the original two ordered K partitions.
+                static_assert(RT == 1 && HALF_M && FIXED_SK == 2);
+                __shared__ float2 first_half[64];
+                const int i = tid % 64;
+                if (!sk && va[0]) first_half[i] = make_float2(acc[0][0], acc[0][1]);
+                __syncthreads();
+                if (sk && va[0]) {
+                    const float2 first = first_half[i];
+                    store_pair(L, gq, out_col, (0.f + first.x) + acc[0][0], (0.f + first.y) + acc[0][1]);
+                }
+                pdl_launch();
+                return;
+            }
             if (SK == 1) {
 #pragma unroll
                 for (int r = 0; r < RT; ++r) {
@@ -336,12 +385,27 @@ __device__ __forceinline__ void glinear_body(const Fp8GArgs& A) {
 #pragma unroll
             for (int r = 0; r < RT; ++r) acc[r][0] = acc[r][1] = acc[r][2] = acc[r][3] = 0.f;
             for (int c = c0; c < c1; ++c) {
+                uint4 wide[4];
+                if constexpr (WIDE_LOADS) {
+                    ld_bf16_weight_pair(w_bf16 + 16 * c + 0, wide[0], wide[1]);
+                    ld_bf16_weight_pair(w_bf16 + 16 * c + 2, wide[2], wide[3]);
+                }
+                uint4 xp[RT][2];
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    const uint4 wq = ld_stream_u4(w_bf16 + 16 * c + q);
+                    const uint4 wq = WIDE_LOADS ? wide[q] : ld_stream_u4(w_bf16 + 16 * c + q);
 #pragma unroll
                     for (int r = 0; r < RT; ++r) {
-                        const uint4 xa = va[r] ? __ldg(xra[r] + 16 * c + q) : zero4;
+                        uint4 xa;
+                        if constexpr (WIDE_LOADS) {
+                            if ((q & 1) == 0) {
+                                xp[r][0] = xp[r][1] = zero4;
+                                if (va[r]) ld_x_pair(xra[r] + 16 * c + q, xp[r][0], xp[r][1]);
+                            }
+                            xa = xp[r][q & 1];
+                        } else {
+                            xa = va[r] ? __ldg(xra[r] + 16 * c + q) : zero4;
+                        }
                         if constexpr (HALF_M) {
                             mma_m16n8k16(acc[r], xa.x, 0u, xa.y, 0u, wq.x, wq.y);
                             mma_m16n8k16(acc[r], xa.z, 0u, xa.w, 0u, wq.z, wq.w);
@@ -415,6 +479,28 @@ extern "C" __global__ void __launch_bounds__(128) tf_dsv41_fp8_glinear_m8(dsv41_
     dsv41_fp8::glinear_body<1, true>(args);
 }
 
+extern "C" __global__ void __launch_bounds__(128, 8) tf_dsv41_fp8_glinear_m8_stream(dsv41_fp8::Fp8GArgs args) {
+#if __CUDA_ARCH__ >= 1000
+    dsv41_fp8::glinear_body<1, true, true>(args);
+#else
+    dsv41_fp8::glinear_body<1, true>(args);
+#endif
+}
+
+// Specialize K and split count for a group of FP8 projections with identical K tiling.
+extern "C" __global__ void __launch_bounds__(128, 8) tf_dsv41_fp8_glinear_m8_fixed(dsv41_fp8::Fp8GArgs args) {
+#if __CUDA_ARCH__ >= 1000
+    const auto& first = args.l[0];
+    if (first.K == 5120 && first.SK == 8) dsv41_fp8::glinear_body<1, true, true, 5120, 8>(args);
+    else if (first.K == 1280 && first.SK == 2) dsv41_fp8::glinear_body<1, true, true, 1280, 2, true>(args);
+    else if (first.K == 4096 && first.SK == 8) dsv41_fp8::glinear_body<1, true, true, 4096, 8>(args);
+    else if (first.K == 4096 && first.SK == 6) dsv41_fp8::glinear_body<1, true, true, 4096, 6>(args);
+    else dsv41_fp8::glinear_body<1, true, true>(args);
+#else
+    dsv41_fp8::glinear_body<1, true>(args);
+#endif
+}
+
 extern "C" __global__ void __launch_bounds__(128) tf_dsv41_fp8_glinear_r1(dsv41_fp8::Fp8GArgs args) {
     dsv41_fp8::glinear_body<1, false>(args);
 }
@@ -474,6 +560,56 @@ tf_dsv41_router_gate(const __nv_bfloat16* __restrict__ X, int ldx, const __half*
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
         if (lane == 0) OUT[(size_t)row * N + n0 + j] = v;
+    }
+    dsv41_fp8::pdl_launch();
+}
+
+// cuBLASLt VEC32_UE8M0 scales are 128x4 tiles. The four K-scales for each group of 32 outer
+// rows are adjacent, so one 16-byte store repeats the four checkpoint scale words across those rows.
+__device__ __forceinline__ size_t mxfp8_scale_offset(int row, int kg, int g) {
+    return (size_t)(row / 128 * kg + (g & ~3)) * 128 + (row % 32) * 16 + (row % 128 / 32) * 4 + (g & 3);
+}
+
+// Quantize activations and tile the checkpoint scales for the same matmul. Both scale tensors are temporary.
+extern "C" __global__ void __launch_bounds__(256)
+tf_dsv41_prepare_mxfp8(const __nv_bfloat16* x, const uint8_t* scales, uint8_t* q, uint8_t* xs, uint8_t* ws,
+                      int m, int n, int k, int ldx) {
+    const int kg = k / 32;
+    const int x_blocks = (m * kg + 7) / 8;
+    dsv41_fp8::pdl_wait();
+    if (blockIdx.x < x_blocks) {
+        const int lane = threadIdx.x % 32;
+        const int v = blockIdx.x * 8 + threadIdx.x / 32;
+        const int row = v / kg, g = v % kg;
+        if (row < m) {
+            const float a = __bfloat162float(x[(size_t)row * ldx + g * 32 + lane]);
+            float max_abs = fabsf(a);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                max_abs = fmaxf(max_abs, __shfl_xor_sync(0xffffffffu, max_abs, off));
+            const float scale = fmaxf(max_abs, 0x1p-100f) * (1.f / 448.f);
+            const unsigned exponent = (__float_as_uint(scale) + 0x7fffffu) >> 23;
+            if (lane == 0) xs[mxfp8_scale_offset(row, kg, g)] = exponent;
+            q[v * 32 + lane] = __nv_fp8_e4m3(a * __uint_as_float((254 - exponent) << 23)).__x;
+        }
+    } else {
+        const int i = (blockIdx.x - x_blocks) * blockDim.x + threadIdx.x;
+        const int kg4 = kg / 4;
+        const int tiles = (n + 127) / 128 * kg4;
+        if (i < tiles * 32) {
+            const int tile = i / 32, ng = tile / kg4 * 4, g = tile % kg4;
+            const uint32_t* s = reinterpret_cast<const uint32_t*>(scales);
+            uint4 word;
+            word.x = (ng + 0) * 32 < n ? __ldg(s + (ng + 0) * kg4 + g) : 0;
+            word.y = (ng + 1) * 32 < n ? __ldg(s + (ng + 1) * kg4 + g) : 0;
+            word.z = (ng + 2) * 32 < n ? __ldg(s + (ng + 2) * kg4 + g) : 0;
+            word.w = (ng + 3) * 32 < n ? __ldg(s + (ng + 3) * kg4 + g) : 0;
+            reinterpret_cast<uint4*>(ws)[i] = word;
+        }
+        const int padded = (128 - m) * kg;
+        // The first weight CTAs also clear the activation-scale padding without touching live rows.
+        if (i < padded)
+            xs[mxfp8_scale_offset(m + i / kg, kg, i % kg)] = 0;
     }
     dsv41_fp8::pdl_launch();
 }
