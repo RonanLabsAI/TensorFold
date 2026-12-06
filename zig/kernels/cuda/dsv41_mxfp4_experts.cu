@@ -3322,6 +3322,50 @@ tf_dsv41_mxfp4_dn_lo_split(const __nv_bfloat16* __restrict__ xd,
 }
 
 // --------------------------------------------------------------------------------------------------------------------
+// V14 Grace-split gate/up for R > 64 (TF_DS_MXFP4_V14=0 keeps gu_tk_split). Same grid and arguments as gu_tk_split:
+// a host expert is one work item running the M16 C2C staging tile on every 32-column CTA; an HBM work tile (expert,
+// 8 tokens) runs gu_lo_split's 32-column gate/up CTA (lo_gu_cta: gate and up in separate warps, per-warp cp.async
+// rings, dynamic SMEM lo_gu_smem(LO_GU_SPLIT_ST)) on every CTA, where gu_tk_split's 64-column HBM tiles leave half
+// of its I / 32 CTAs idle. Outputs keep the single sequential FP32 MMA chain over K of tk_cta / sc_warp, so they are
+// bit-identical to V10-V13 for any R. GB300 (I = 2304, 70 Grace experts, Zipf 1.0, cold L2): gate/up -2.0 to -2.8% at
+// R = 96 and 128, even at R = 48 and 64, slower at R = 16 and 32. Measured and dropped (bit-identical, all slower):
+// the same CTA on HBM-only tiles (gu_tk -> +4 to +28% at R = 16-128, I = 1152), dn_lo's warps on the down tiles
+// with the weight prefetch before griddepcontrol.wait (+6 to +30%, HBM and split), and an 8-warp gu_tk (gate and up
+// warps sharing the CTA's X ring, 52 instead of 72 registers: +7 to +14%). gu_tk / dn_tk are not register or
+// occupancy bound at R >= 16.
+// --------------------------------------------------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(128)
+tf_dsv41_mxfp4_gu_tl_split(const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
+                           const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
+                           const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,
+                           const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,
+                           const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,
+                           int hbm_e, int D, int I, float limit,
+                           const int* __restrict__ active_ids, const int* __restrict__ active_count,
+                           const int* __restrict__ member_off, const int* __restrict__ member_cnt,
+                           const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {
+    extern __shared__ __align__(16) uint8_t lo_dsm[];
+    __shared__ float xu[2][4][32];
+    dsv41_mxfp4::pdl_wait();
+    int u, r0;
+    if (!dsv41_mxfp4::tk_tile(active_ids, member_cnt, active_count[0], hbm_e, blockIdx.x, u, r0)) return;
+    const int cnt = member_cnt[u];
+    const int slot = active_ids[u];
+    if (slot >= hbm_e) {
+        dsv41_mxfp4::host_gate_up_tile<true>(
+            X, x_stride, top_k, host_w1_codes, host_w1_scales, host_w3_codes, host_w3_scales, D, I, limit,
+            slot - hbm_e, cnt, member_off[u], members, xd, reinterpret_cast<uint4(*)[8][32]>(lo_dsm),
+            reinterpret_cast<uint8_t(*)[8 * 160]>(lo_dsm + 4 * 8 * 32 * sizeof(uint4)));
+    } else {
+        dsv41_mxfp4::lo_gu_cta<dsv41_mxfp4::LO_GU_SPLIT_ST, 2>(
+            X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, limit, slot,
+            min(cnt - r0, dsv41_mxfp4::TK_T), member_off[u] + r0, members, xd, blockIdx.y * 32,
+            reinterpret_cast<dsv41_mxfp4::LoSmem<dsv41_mxfp4::LO_GU_SPLIT_ST>*>(lo_dsm), xu);
+    }
+    dsv41_mxfp4::pdl_launch();
+}
+
+// --------------------------------------------------------------------------------------------------------------------
 // TF_DS_MXFP4_TC: Blackwell tcgen05 block-scaled tensor-core decode MoE (sm_100a / sm_103a only).
 // sm_103a has no warp-level block-scaled or FP4 mma.sync (ptxas rejects them; FP8 mma.sync lowers to F2FP + HMMA.F16),
 // so this path issues `tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X` (UTCQMMA): A = 128 weight

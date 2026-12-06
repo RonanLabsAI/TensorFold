@@ -59,6 +59,8 @@ pub const Kernels = struct {
     dn_lo: cuda.Function,
     gu_lo_split: cuda.Function,
     dn_lo_split: cuda.Function,
+    // V14 Grace-split gate/up at R > 64 (bit-identical outputs; TF_DS_MXFP4_V14=0 keeps gu_tk_split)
+    gu_tl_split: cuda.Function,
     count: cuda.Function,
     // TF_DS_HOT_SWAP variants of the split grouping and the combine (weights.HotSwap)
     group_decode_split_hot: cuda.Function,
@@ -71,6 +73,7 @@ pub const Kernels = struct {
     sc: bool,
     v12: bool,
     v13: bool,
+    v14: bool,
     mxfp8_sh: bool,
     tc: bool,
 
@@ -123,6 +126,7 @@ pub const Kernels = struct {
             .dn_lo = try mod.function("tf_dsv41_mxfp4_dn_lo"),
             .gu_lo_split = try mod.function("tf_dsv41_mxfp4_gu_lo_split"),
             .dn_lo_split = try mod.function("tf_dsv41_mxfp4_dn_lo_split"),
+            .gu_tl_split = try mod.function("tf_dsv41_mxfp4_gu_tl_split"),
             .count = try mod.function("tf_dsv41_mxfp4_count"),
             .group_decode_split_hot = try mod.function("tf_dsv41_mxfp4_group_decode_split_hot"),
             .group_prefix_split_hot = try mod.function("tf_dsv41_mxfp4_group_prefix_split_hot"),
@@ -133,10 +137,12 @@ pub const Kernels = struct {
             .sc = scEnabled(),
             .v12 = v12Enabled(),
             .v13 = false,
+            .v14 = false,
             .mxfp8_sh = mxfp8ShEnabled(),
             .tc = false,
         };
         k.enableLo();
+        k.enableTl();
         k.enableTc(d);
         return k;
     }
@@ -148,6 +154,13 @@ pub const Kernels = struct {
         k.gu_lo3.allowDynamicShared(loSmem(3)) catch return;
         k.gu_lo_split.allowDynamicShared(loSmem(lo_gu_split_st)) catch return;
         k.v13 = true;
+    }
+
+    /// TF_DS_MXFP4_V14 (default on): opts the V14 split gate/up kernel into its dynamic SMEM and turns it on.
+    fn enableTl(k: *Kernels) void {
+        if (!v14Enabled()) return;
+        k.gu_tl_split.allowDynamicShared(loSmem(lo_gu_split_st)) catch return;
+        k.v14 = true;
     }
 
     /// TF_DS_MXFP4_TC=1 on a tcgen05 image (sm_100a / sm_103a): opts the TC kernels into their SMEM and turns them on.
@@ -237,6 +250,17 @@ fn v13Enabled() bool {
 /// LO_KG uint4 (D, I <= 5120), on top of the swap-AB tiling.
 fn loFits(k: *const Kernels, r: usize, d: usize, i: usize) bool {
     return k.v13 and r <= 8 and scFits(k, d, i) and d <= 32 * lo_kg and i <= 32 * lo_kg;
+}
+
+/// TF_DS_MXFP4_V14=0 turns the V14 split gate/up kernel off (default on; needs the V12 token-tile kernels).
+fn v14Enabled() bool {
+    const v = std.c.getenv("TF_DS_MXFP4_V14") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(v), "0");
+}
+
+/// V14: on Grace-split TP=1, R > 64 HBM work tiles run gu_lo_split's 32-column CTA (V12 tiles and lo's scale block).
+fn tlFits(k: *const Kernels, r: usize, d: usize, i: usize) bool {
+    return k.v14 and r > 64 and tkFits(k, d, i) and d <= 32 * lo_kg;
 }
 
 const lo_kg: usize = 160; // dsv41_mxfp4::LO_KG
@@ -521,9 +545,11 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         const use_lo = loFits(k, r, d, i);
         const use_sc = scFits(k, d, i);
         const use_tk = !use_lo and tkFits(k, d, i) and tkUse(r, true);
-        const gu_fn = if (use_lo) k.gu_lo_split else if (use_tk) k.gu_tk_split else if (use_sc) (if (r <= 8) k.gu_sc1_split else k.gu_sc2_split) else if (r <= 8) k.gu_m8_split else k.gu_m16_split;
+        // V14 (tlFits): R > 64 gate/up on gu_tl_split, same grid and arguments as gu_tk_split
+        const use_tl = use_tk and tlFits(k, r, d, i);
+        const gu_fn = if (use_lo) k.gu_lo_split else if (use_tl) k.gu_tl_split else if (use_tk) k.gu_tk_split else if (use_sc) (if (r <= 8) k.gu_sc1_split else k.gu_sc2_split) else if (r <= 8) k.gu_m8_split else k.gu_m16_split;
         const gu_x: usize = if (use_tk) tkTiles(p, maxu) else maxu;
-        try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(gu_x), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .shared = if (use_lo) loSmem(lo_gu_split_st) else 0, .pdl = true }, s, &a);
+        try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(gu_x), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .shared = if (use_lo or use_tl) loSmem(lo_gu_split_st) else 0, .pdl = true }, s, &a);
 
         // 3. Unified split HBM3e + Grace NVLink-C2C 512B-coalesced SMEM down
         a = .{};
