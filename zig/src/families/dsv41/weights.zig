@@ -76,22 +76,22 @@ pub fn hostPlan(world: u32, quant: @import("config.zig").QuantFormat, layers: us
 }
 
 /// Single-station 1x GB300 TP=1 (fp8-mxfp4) lane core round costs by rows (TF_DS_ROUND_MS unset): forward ms of a
-/// round of 1..64 rows. Recalibrated for V12/V13 (swap-AB MXFP4 experts, Engram RAM-mmap, zero-copy TP=1 gathers;
-/// live --profile on 1x GB300): ~8.0 ms at 1 row, ~11.0 at 5, ~16.0 at 16, ~22.0 at 32, ~36.0 at 64, piecewise-linear
-/// between those anchors (rounds over 16 rows are drafts at C4-C16, so the core prices them instead of seeing rows
-/// 25..64 as free under the 24-row served table). The old V10 curve (9.4..62.4) overpriced TP=1 rounds by 15-40%.
+/// round of 1..64 rows. Recalibrated for V14 (V13 measured C1 D0 7.04 ms; V14 removes the Engram decode stall,
+/// unlocks native attention at kk <= 512 and defaults hot-swap on): 6.90 ms at 1 row, 9.80 at 5, 14.50 at 16,
+/// 20.50 at 32, 33.50 at 64, piecewise-linear between those anchors (rounds over 16 rows are drafts at C4-C16,
+/// so the core prices them instead of seeing rows 25..64 as free under the 24-row served table).
 pub const tp1_round_ms = [_]f64{
-    8.0,  8.8,  9.5,  10.2, 11.0, 11.5, 11.9, 12.4,
-    12.8, 13.3, 13.7, 14.2, 14.6, 15.1, 15.5, 16.0,
-    16.4, 16.8, 17.1, 17.5, 17.9, 18.2, 18.6, 19.0,
-    19.4, 19.8, 20.1, 20.5, 20.9, 21.2, 21.6, 22.0,
-    22.4, 22.9, 23.3, 23.8, 24.2, 24.6, 25.1, 25.5,
-    25.9, 26.4, 26.8, 27.2, 27.7, 28.1, 28.6, 29.0,
-    29.4, 29.9, 30.3, 30.8, 31.2, 31.6, 32.1, 32.5,
-    32.9, 33.4, 33.8, 34.2, 34.7, 35.1, 35.6, 36.0,
+    6.90,  7.62,  8.35,  9.08,  9.80,  10.23, 10.65, 11.08,
+    11.51, 11.94, 12.36, 12.79, 13.22, 13.65, 14.07, 14.50,
+    14.88, 15.25, 15.62, 16.00, 16.38, 16.75, 17.12, 17.50,
+    17.88, 18.25, 18.62, 19.00, 19.38, 19.75, 20.12, 20.50,
+    20.91, 21.31, 21.72, 22.12, 22.53, 22.94, 23.34, 23.75,
+    24.16, 24.56, 24.97, 25.38, 25.78, 26.19, 26.59, 27.00,
+    27.41, 27.81, 28.22, 28.62, 29.03, 29.44, 29.84, 30.25,
+    30.66, 31.06, 31.47, 31.88, 32.28, 32.69, 33.09, 33.50,
 };
 /// Its per-step DSpark draft cost (TF_DS_DRAFT_MS unset; passed as `.mtp_step_ms` to lanes/depth.zig).
-pub const tp1_draft_ms: f64 = 0.65;
+pub const tp1_draft_ms: f64 = 0.58;
 
 pub fn hostExpertPolicy() HostExpertPolicy {
     if (std.c.getenv("TF_DS_HOST_EXPERT_POLICY")) |v| {
@@ -105,21 +105,37 @@ pub fn hostExpertPolicy() HostExpertPolicy {
 }
 
 /// TF_DS_HOT_SWAP: 1 moves hot Grace experts into HBM3e (and cold ones out) between decode rounds, `count` only
-/// counts each layer's Grace share of the experts used; unset or 0: off. TF_DS_HOT_SWAP_PERIOD: decode rounds between
-/// a layer's swap plans (default 64; layers are staggered).
+/// counts each layer's Grace share of the experts used; 0: off. Unset: ON (mode 1) on single-station TP=1 with a
+/// Grace expert split (host_e > 0) -- bit-exact across V11-V13 and cuts Grace fetches 4x -- off otherwise
+/// (world > 1 has host_e == 0). TF_DS_HOT_SWAP_PERIOD: decode rounds between a layer's swap plans (default 64).
 pub const HotSwap = struct {
     mode: u32 = 0, // 0 off, 1 swap, 2 count
     period: u32 = 64,
 
-    pub fn fromEnv() HotSwap {
+    /// Pure resolution of the TF_DS_HOT_SWAP / TF_DS_HOT_SWAP_PERIOD texts for a split.
+    pub fn resolve(text: ?[]const u8, period_text: ?[]const u8, world: u32, has_host_experts: bool) HotSwap {
         var h: HotSwap = .{};
-        if (std.c.getenv("TF_DS_HOT_SWAP")) |v| {
-            const t = std.mem.span(v);
+        if (text) |t| {
             h.mode = if (std.mem.eql(u8, t, "1")) 1 else if (std.mem.eql(u8, t, "count")) 2 else 0;
+        } else if (world == 1 and has_host_experts) {
+            h.mode = 1;
         }
-        if (std.c.getenv("TF_DS_HOT_SWAP_PERIOD")) |v| h.period = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 64;
+        if (period_text) |t| h.period = std.fmt.parseInt(u32, t, 10) catch 64;
         if (h.period == 0) h.period = 64;
         return h;
+    }
+
+    pub fn fromEnvFor(world: u32, has_host_experts: bool) HotSwap {
+        return resolve(
+            if (std.c.getenv("TF_DS_HOT_SWAP")) |v| std.mem.span(v) else null,
+            if (std.c.getenv("TF_DS_HOT_SWAP_PERIOD")) |v| std.mem.span(v) else null,
+            world,
+            has_host_experts,
+        );
+    }
+
+    pub fn fromEnv() HotSwap {
+        return fromEnvFor(0, false);
     }
 };
 
@@ -1344,7 +1360,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
         th.detach();
         std.log.info("dsv41: counting routed expert activations into {s} (every 2 s)", .{dump_path});
     }
-    const hs = HotSwap.fromEnv();
+    const hs = HotSwap.fromEnvFor(s.world, hp.per_layer > 0 or hp.whole_layers > 0);
     if (hs.mode != 0 and c.quant == .fp8_mxfp4) try attachHotSwap(gpa, d, &w, c.layers, c.experts, hs);
     if (dspark and c.dspark_block > 0) {
         const blocks = try gpa.alloc(Layer, c.draft_layers);
@@ -1373,6 +1389,11 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
         }
     }
     if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
+    // The bulk load is done: its read-once pages leave the page cache (Engram shards stay resident).
+    switch (src) {
+        .cache => |cc| rank_cache.dropPageCache(cc.file),
+        .shards => {},
+    }
     return w;
 }
 
@@ -1519,13 +1540,34 @@ test "the embedded expert profile covers every layer of the checkpoint it was me
     }
 }
 
+test "hot swap defaults on only for unset TP=1 Grace splits; explicit values always win" {
+    // unset: TP=1 with host experts -> swap; TP=1 without, or any world > 1 -> off
+    try std.testing.expectEqual(@as(u32, 1), HotSwap.resolve(null, null, 1, true).mode);
+    try std.testing.expectEqual(@as(u32, 0), HotSwap.resolve(null, null, 1, false).mode);
+    try std.testing.expectEqual(@as(u32, 0), HotSwap.resolve(null, null, 2, true).mode);
+    try std.testing.expectEqual(@as(u32, 0), HotSwap.resolve(null, null, 2, false).mode);
+    try std.testing.expectEqual(@as(u32, 0), HotSwap.resolve(null, null, 4, true).mode);
+    // explicit: 0 disables even the TP=1 default; 1/count honored at any world; junk is off
+    try std.testing.expectEqual(@as(u32, 0), HotSwap.resolve("0", null, 1, true).mode);
+    try std.testing.expectEqual(@as(u32, 1), HotSwap.resolve("1", null, 1, true).mode);
+    try std.testing.expectEqual(@as(u32, 1), HotSwap.resolve("1", null, 2, false).mode);
+    try std.testing.expectEqual(@as(u32, 2), HotSwap.resolve("count", null, 1, true).mode);
+    try std.testing.expectEqual(@as(u32, 0), HotSwap.resolve("yes", null, 1, true).mode);
+    // period: parsed, junk and 0 fall back to 64
+    try std.testing.expectEqual(@as(u32, 32), HotSwap.resolve(null, "32", 1, true).period);
+    try std.testing.expectEqual(@as(u32, 64), HotSwap.resolve(null, "0", 1, true).period);
+    try std.testing.expectEqual(@as(u32, 64), HotSwap.resolve(null, "nope", 1, true).period);
+    try std.testing.expectEqual(@as(u32, 64), HotSwap.resolve(null, null, 1, true).period);
+}
+
 test "the TP=1 round table covers 64-row rounds and rises with rows" {
     try std.testing.expectEqual(@as(usize, 64), tp1_round_ms.len);
     for (1..tp1_round_ms.len) |i| try std.testing.expect(tp1_round_ms[i] > tp1_round_ms[i - 1]);
-    // the V12/V13 measured anchors (rows are 1-based: index r - 1)
-    try std.testing.expectApproxEqAbs(@as(f64, 8.0), tp1_round_ms[0], 0.05);
-    try std.testing.expectApproxEqAbs(@as(f64, 11.0), tp1_round_ms[4], 0.05);
-    try std.testing.expectApproxEqAbs(@as(f64, 16.0), tp1_round_ms[15], 0.05);
-    try std.testing.expectApproxEqAbs(@as(f64, 22.0), tp1_round_ms[31], 0.05);
-    try std.testing.expectApproxEqAbs(@as(f64, 36.0), tp1_round_ms[63], 0.05);
+    // the V14 measured anchors (rows are 1-based: index r - 1)
+    try std.testing.expectApproxEqAbs(@as(f64, 6.90), tp1_round_ms[0], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f64, 9.80), tp1_round_ms[4], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f64, 14.50), tp1_round_ms[15], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f64, 20.50), tp1_round_ms[31], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f64, 33.50), tp1_round_ms[63], 0.05);
+    try std.testing.expectEqual(@as(f64, 0.58), tp1_draft_ms);
 }

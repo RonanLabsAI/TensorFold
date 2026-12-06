@@ -270,6 +270,8 @@ pub const Model = struct {
         sp.parity = sp.pair != null and parityGU(); // TF_DS_2D_GU=parity: the balanced experts split
         m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts);
         errdefer m.w.deinit();
+        // The read-once rank-cache pages leave the page cache so the Engram shards stay resident.
+        rank_cache.dropPageCache(m.cache_file);
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
 
         const neighbor_rdma = try neighbor.configured();

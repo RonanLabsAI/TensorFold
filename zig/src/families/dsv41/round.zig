@@ -30,6 +30,7 @@ const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
 const idx_split = @import("idx_split.zig");
 const cublas = @import("cublas.zig");
+const engram_io = @import("engram_io.zig");
 
 const Engine = prompt.Engine;
 const Chunk = prompt.Chunk;
@@ -871,7 +872,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         .rot = if (c.quant == .fp8_mxfp4) null else .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
         .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
     };
-    const use_native_attn = c.quant == .fp8_mxfp4 and e.fp8 != null and nativeAttnOn() and (hd == 128 or hd == 512) and hl % 16 == 0 and (!split_h or hl % 32 == 0) and (rd_dim == 64) and (ratio == 0 or rd.kk <= 128);
+    const use_native_attn = c.quant == .fp8_mxfp4 and e.fp8 != null and nativeAttnOn() and (hd == 128 or hd == 512) and hl % 16 == 0 and (!split_h or hl % 32 == 0) and (rd_dim == 64) and (ratio == 0 or rd.kk <= nativeAttnMaxKk());
     if (use_native_attn) {
         var attn_native = attn_base;
         attn_native.h = hl;
@@ -1363,8 +1364,48 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 
+/// TF_DS_NATIVE_ATTN_MAX_KK (default 512): the largest indexer pick count the native attention takes.
+/// `rd.kk` depends only on layer/context (the 512 min-bucket included), never on R, so D0==D1 parity
+/// never depends on the round's rows. Unparseable values keep the default.
+pub fn parseNativeAttnMaxKk(text: ?[]const u8) usize {
+    const t = text orelse return 512;
+    return std.fmt.parseInt(usize, t, 10) catch 512;
+}
+
+pub fn nativeAttnMaxKk() usize {
+    const S = struct {
+        var init: bool = false;
+        var val: usize = 512;
+    };
+    if (!S.init) {
+        S.val = parseNativeAttnMaxKk(if (std.c.getenv("TF_DS_NATIVE_ATTN_MAX_KK")) |v| std.mem.span(v) else null);
+        S.init = true;
+    }
+    return S.val;
+}
+
+/// TF_DS_HC_W1_FUSE=2 (default off): at world == 1 a mix posts through the fused
+/// hcPostCollapseNormW1 + hcPre2SideW1(collapsed=true) instead of hcPostW1 + collapsed=false,
+/// for a clean live A/B. Any other value (including "1") keeps the default path.
+pub fn parseHcW1FuseCollapse(text: ?[]const u8) bool {
+    const t = text orelse return false;
+    return std.mem.eql(u8, t, "2");
+}
+
+pub fn hcW1FuseCollapse() bool {
+    const S = struct {
+        var init: bool = false;
+        var val: bool = false;
+    };
+    if (!S.init) {
+        S.val = parseHcW1FuseCollapse(if (std.c.getenv("TF_DS_HC_W1_FUSE")) |v| std.mem.span(v) else null);
+        S.init = true;
+    }
+    return S.val;
+}
+
 /// TF_DS_NATIVE_ATTN (default on): native sm_103a sparse attention decode + fused inverse RoPE on fp8_mxfp4
-/// (row-invariant across R=1..96; gated only on layer/context `rd.kk <= 128` so D0==D1 parity never depends on R).
+/// (row-invariant across R=1..96; gated only on layer/context `rd.kk <= nativeAttnMaxKk()` so D0==D1 parity never depends on R).
 pub fn nativeAttnOn() bool {
     const S = struct {
         var init: bool = false;
@@ -1387,6 +1428,14 @@ fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params
     } else |_| {};
     if (pending.*) |gp| {
         if (e.world == 1) {
+            if (hcW1FuseCollapse()) {
+                // TF_DS_HC_W1_FUSE=2 (opt-in A/B): post+collapse+RMSNorm fused, finish already done.
+                try e.ops.hcPostCollapseNormW1(e.s, gp, h, rd.post, rd.comb, pre_in, norm, spare.*, rd.x, c.eps, R, c.hidden);
+                const out = try tri_hc.hcPre2SideW1(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, rd.sink, true, R, c.hidden);
+                pending.* = null;
+                spare.* = h;
+                return out;
+            }
             if (!ops_mod.hc_w1_fuse) {
                 try e.ops.hcPostW1(e.s, gp, h, rd.post, rd.comb, spare.*, R, c.hidden);
                 const out = try tri_hc.hcPre2(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, null, rd.sink, R, c.hidden);
@@ -1506,22 +1555,36 @@ fn engramPrepAllMapped(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, seq
     const t1 = stamp(eh);
     const dst_rows = eh.pinned_rows orelse eh.rows;
     const m = R * k;
+    // Flatten every layer first, then decode both layers in ONE pool wakeup (decodeMmapPair).
+    var tbls: [2]engram_io.Table = undefined;
+    var f0s: [2]usize = undefined;
+    var w0s: [2]usize = undefined;
     for (elayers, 0..) |li, j| {
-        const td = if (j == 0) t1 else stamp(eh);
         const tbl = eh.tables.layers.get(li) orelse return error.MissingEngramTable;
+        tbls[j] = tbl;
         const f0 = aheadRow(j) * k;
-        const w0 = f0 * tbl.row_w;
+        f0s[j] = f0;
+        w0s[j] = f0 * tbl.row_w;
         for (0..R) |r| {
             const hbase = (r * eh.hasher.layers + j) * cols + eh.lo;
             for (0..k) |q| eh.flat[f0 + r * k + q] = eh.hashes[hbase + q];
         }
-        try eh.pool.decodeMmap(tbl, eh.flat[f0..][0..m], dst_rows[w0..][0 .. m * tbl.row_w]);
-        const t2 = stamp(eh);
-        try prompt.upload(e, rd.e_in[j], dst_rows[w0..].ptr, m * tbl.row_w * 2);
+    }
+    if (elayers.len == 2) {
+        try eh.pool.decodeMmapPair(tbls[0], eh.flat[f0s[0]..][0..m], dst_rows[w0s[0]..][0 .. m * tbls[0].row_w], tbls[1], eh.flat[f0s[1]..][0..m], dst_rows[w0s[1]..][0 .. m * tbls[1].row_w]);
+    } else if (elayers.len == 1) {
+        try eh.pool.decodeMmap(tbls[0], eh.flat[f0s[0]..][0..m], dst_rows[w0s[0]..][0 .. m * tbls[0].row_w]);
+    }
+    const t2 = stamp(eh);
+    for (elayers, 0..) |_, j| {
+        const tu = stamp(eh);
+        try prompt.upload(e, rd.e_in[j], dst_rows[w0s[j]..].ptr, m * tbls[j].row_w * 2);
         if (eh.io != null) {
-            if (j == 0) eh.t_hash += t1 - t0;
-            eh.t_decode += t2 - td;
-            eh.t_upload += stamp(eh) - t2;
+            if (j == 0) {
+                eh.t_hash += t1 - t0;
+                eh.t_decode += t2 - t1;
+            }
+            eh.t_upload += stamp(eh) - tu;
             eh.calls += 1;
         }
     }
@@ -1531,6 +1594,21 @@ fn engramPrepAllMapped(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, seq
 fn stamp(eh: *const prompt.EngramHost) u64 {
     const io = eh.io orelse return 0;
     return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+}
+
+test "native-attn kk cap and HC W1 fuse=2 env parsing" {
+    try std.testing.expectEqual(@as(usize, 512), parseNativeAttnMaxKk(null));
+    try std.testing.expectEqual(@as(usize, 512), parseNativeAttnMaxKk("512"));
+    try std.testing.expectEqual(@as(usize, 128), parseNativeAttnMaxKk("128"));
+    try std.testing.expectEqual(@as(usize, 0), parseNativeAttnMaxKk("0"));
+    try std.testing.expectEqual(@as(usize, 512), parseNativeAttnMaxKk("nope"));
+    try std.testing.expectEqual(@as(usize, 512), parseNativeAttnMaxKk(""));
+    try std.testing.expectEqual(@as(usize, 512), parseNativeAttnMaxKk("-1"));
+    try std.testing.expect(parseHcW1FuseCollapse("2"));
+    try std.testing.expect(!parseHcW1FuseCollapse(null));
+    try std.testing.expect(!parseHcW1FuseCollapse("1"));
+    try std.testing.expect(!parseHcW1FuseCollapse("0"));
+    try std.testing.expect(!parseHcW1FuseCollapse(""));
 }
 
 test "context buckets as graph.py makes them" {

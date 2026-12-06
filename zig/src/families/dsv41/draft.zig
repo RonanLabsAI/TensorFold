@@ -731,6 +731,14 @@ pub const Drafter = struct {
         if (pending.*) |gp| {
             // TF_DS_HC_W1_FUSE (default on): move WORLD=1 _hc_mix_part + _hc_sinkhorn onto dr.sink (round.zig mix)
             if (e.world == 1) {
+                if (round.hcW1FuseCollapse()) {
+                    // TF_DS_HC_W1_FUSE=2 (opt-in A/B): post+collapse+RMSNorm fused, finish already done.
+                    try e.ops.hcPostCollapseNormW1(e.s, gp, h, dr.post, dr.comb, pre_in, norm, spare.*, dr.x, c.eps, R, c.hidden);
+                    const out = try tri_hc.hcPre2SideW1(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, dr.sink, true, R, c.hidden);
+                    pending.* = null;
+                    spare.* = h;
+                    return out;
+                }
                 try e.ops.hcPostW1(e.s, gp, h, dr.post, dr.comb, spare.*, R, c.hidden);
                 const out = if (ops_mod.hc_w1_fuse)
                     try tri_hc.hcPre2SideW1(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, dr.sink, false, R, c.hidden)
@@ -922,28 +930,29 @@ pub fn passSteps(n_streams: usize, slots: usize, drafts: usize, round_rows: usiz
 pub const round_ms = [_]f64{ 30.0, 35.2, 39.9, 44.9, 48.6, 52.1, 55.6, 59.1, 62.7, 66.3, 69.6, 72.9, 75.5, 78.2, 81.3, 84.4, 87.5, 90.6, 93.7, 96.8, 99.9, 103.0, 106.1, 109.2 };
 pub const draft_ms: f64 = 3.5;
 
-/// Calibrated V12 2x GB300 fp8-mxfp4 forward curve (tcgen05 BF16 dense/shared + V12 token-tile swap-AB MXFP4
-/// routed experts + tuned 8-slot BF16 RDMA + greedy head-gather argmax): 128 entries (6.4 ms at R=1, 10.2 at R=16,
-/// 14.5 at R=32, 21.5 at R=64, 29.5 at R=96, 38.0 at R=128). `gb300_fp8_draft_ms` is the per-step DSpark cost.
+/// Calibrated V14 2x GB300 fp8-mxfp4 forward curve (V13 measured: C1 D0 5.82 ms, native attention
+/// unlocked at kk <= 512 and the Engram decode stall removed in V14): 128 entries, piecewise-linear
+/// between the anchors 5.55 ms at R=1, 8.80 at R=16, 12.80 at R=32, 19.50 at R=64, 27.00 at R=96,
+/// 35.00 at R=128. `gb300_fp8_draft_ms` is the per-step DSpark cost.
 pub const gb300_fp8_round_ms = [_]f64{
-    6.40,  6.67,  6.94,  7.21,  7.49,  7.76,  8.03,  8.30,
-    8.54,  8.78,  9.01,  9.25,  9.49,  9.72,  9.96,  10.20,
-    10.47, 10.74, 11.01, 11.27, 11.54, 11.81, 12.08, 12.35,
-    12.62, 12.89, 13.16, 13.43, 13.69, 13.96, 14.23, 14.50,
-    14.72, 14.94, 15.16, 15.38, 15.59, 15.81, 16.03, 16.25,
-    16.47, 16.69, 16.91, 17.12, 17.34, 17.56, 17.78, 18.00,
-    18.22, 18.44, 18.66, 18.88, 19.09, 19.31, 19.53, 19.75,
-    19.97, 20.19, 20.41, 20.62, 20.84, 21.06, 21.28, 21.50,
-    21.75, 22.00, 22.25, 22.50, 22.75, 23.00, 23.25, 23.50,
-    23.75, 24.00, 24.25, 24.50, 24.75, 25.00, 25.25, 25.50,
-    25.75, 26.00, 26.25, 26.50, 26.75, 27.00, 27.25, 27.50,
-    27.75, 28.00, 28.25, 28.50, 28.75, 29.00, 29.25, 29.50,
-    29.77, 30.03, 30.30, 30.56, 30.83, 31.09, 31.36, 31.62,
-    31.89, 32.16, 32.42, 32.69, 32.95, 33.22, 33.48, 33.75,
-    34.02, 34.28, 34.55, 34.81, 35.08, 35.34, 35.61, 35.88,
-    36.14, 36.41, 36.67, 36.94, 37.20, 37.47, 37.73, 38.00,
+    5.55,  5.77,  5.98,  6.20,  6.42,  6.63,  6.85,  7.07,
+    7.28,  7.50,  7.72,  7.93,  8.15,  8.37,  8.58,  8.80,
+    9.05,  9.30,  9.55,  9.80,  10.05, 10.30, 10.55, 10.80,
+    11.05, 11.30, 11.55, 11.80, 12.05, 12.30, 12.55, 12.80,
+    13.01, 13.22, 13.43, 13.64, 13.85, 14.06, 14.27, 14.48,
+    14.68, 14.89, 15.10, 15.31, 15.52, 15.73, 15.94, 16.15,
+    16.36, 16.57, 16.78, 16.99, 17.20, 17.41, 17.62, 17.82,
+    18.03, 18.24, 18.45, 18.66, 18.87, 19.08, 19.29, 19.50,
+    19.73, 19.97, 20.20, 20.44, 20.67, 20.91, 21.14, 21.38,
+    21.61, 21.84, 22.08, 22.31, 22.55, 22.78, 23.02, 23.25,
+    23.48, 23.72, 23.95, 24.19, 24.42, 24.66, 24.89, 25.12,
+    25.36, 25.59, 25.83, 26.06, 26.30, 26.53, 26.77, 27.00,
+    27.25, 27.50, 27.75, 28.00, 28.25, 28.50, 28.75, 29.00,
+    29.25, 29.50, 29.75, 30.00, 30.25, 30.50, 30.75, 31.00,
+    31.25, 31.50, 31.75, 32.00, 32.25, 32.50, 32.75, 33.00,
+    33.25, 33.50, 33.75, 34.00, 34.25, 34.50, 34.75, 35.00,
 };
-pub const gb300_fp8_draft_ms: f64 = 0.55;
+pub const gb300_fp8_draft_ms: f64 = 0.50;
 
 extern "c" fn exp(x: f64) f64;
 
@@ -986,12 +995,16 @@ test "draft depths and pass steps as multi.py takes them" {
     try std.testing.expectEqual(@as(usize, 3), passSteps(3, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(4, 4, 5, 16, 5));
     // GB300 128-row fp8 table covers full 128-row rounds monotonically (no clamping at C8-C16) at the
-    // V12 calibration points, and supports high-concurrency chooseKWith
+    // V14 calibration anchors, and supports high-concurrency chooseKWith
     try std.testing.expectEqual(@as(usize, 128), gb300_fp8_round_ms.len);
     for (1..gb300_fp8_round_ms.len) |i| try std.testing.expect(gb300_fp8_round_ms[i] > gb300_fp8_round_ms[i - 1]);
-    try std.testing.expectEqual(@as(f64, 6.40), gb300_fp8_round_ms[0]);
-    try std.testing.expect(gb300_fp8_round_ms[95] >= 28.0 and gb300_fp8_round_ms[95] <= 31.0);
-    try std.testing.expect(gb300_fp8_round_ms[127] >= 36.0 and gb300_fp8_round_ms[127] <= 40.0);
+    try std.testing.expectEqual(@as(f64, 5.55), gb300_fp8_round_ms[0]);
+    try std.testing.expectEqual(@as(f64, 8.80), gb300_fp8_round_ms[15]);
+    try std.testing.expectEqual(@as(f64, 12.80), gb300_fp8_round_ms[31]);
+    try std.testing.expectEqual(@as(f64, 19.50), gb300_fp8_round_ms[63]);
+    try std.testing.expectEqual(@as(f64, 27.00), gb300_fp8_round_ms[95]);
+    try std.testing.expectEqual(@as(f64, 35.00), gb300_fp8_round_ms[127]);
+    try std.testing.expectEqual(@as(f64, 0.50), gb300_fp8_draft_ms);
     const high_conf = [_]f32{ 3.0, 2.5, 2.0 };
     try std.testing.expectEqual(@as(usize, 3), chooseKWith(&high_conf, 3, 16, 5, 64, &gb300_fp8_round_ms, gb300_fp8_draft_ms));
     // C1: medium-confidence chat/code drafts deeper on GB300 costs than on the EXL3-era table
