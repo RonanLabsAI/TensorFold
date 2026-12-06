@@ -2,13 +2,15 @@
 
 Pure native ARM64 Zig + `sm_103a` CUDA support for the official unquantized release checkpoint **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** (`F8_E4M3` `32×32` `UE8M0` dense linears + `MXFP4` `E2M1` + `UE8M0` 384 routed experts + `BF16` embed/head/compressor/indexer.wk, zero sidecar) on **NVIDIA DGX Station GB300** — supporting both **2× GB300 (`TP=2`, dual-rail RoCE v2 RDMA)** and **1× GB300 single-station (`TP=1`, zero RDMA, zero NCCL, Grace NVLink-C2C pinned zero-copy per-expert cold split)**.
 
-## Architecture & Kernel Summary (V11)
+## Architecture & Kernel Summary (V12)
 
-- **Swap-AB + 4-Deep `cp.async` SMEM MXFP4 Grouped MoE & Dynamic Grace Hot-Expert Swap (`zig/kernels/cuda/dsv41_mxfp4_experts.cu`, `zig/src/families/dsv41/{mxfp4_experts,weights}.zig`):**
-  - Uses dequantized weights as the 16-row MMA operand A and tokens as the 8-wide operand B (`gu_sc1`/`gu_sc2`/`dn_sc1`/`dn_sc2` + NVLink-C2C split variants `*_split`), halving tensor-core instructions per weight byte, reusing each dequantized tile across up to 16 tokens, and streaming weights via 4-deep `cp.async` into SMEM with full Blackwell `griddepcontrol.wait` PDL synchronization.
-  - **100% bit-identical** to the prior MXFP4 decode kernels across both HBM-only (`TP=2`) and HBM+Grace (`TP=1`) paths (`-12%` to `-31%` MoE kernel latency across `R = 1..128`; opt-out fallback `TF_DS_MXFP4_SC=0`; opt-in `sm_103a` `tcgen05.mma` MXFP4 prototype `TF_DS_MXFP4_TC=1`).
-  - **Dynamic Grace ↔ HBM3e Hot-Expert Swap (`TF_DS_HOT_SWAP=1`, `1× GB300 TP=1`):** piggybacks per-layer usage tracking on `group_decode_split` and in-place NVLink-C2C weight swaps on the combine launch (0 extra kernel launches, 100% CUDA-graph-safe, 100% SHA-256 bit-exact), cutting Grace expert fetches **4×** (`2.66% → 0.66%` on standard bench; `5.57% → 4.80%` on out-of-domain multilingual prompts).
+- **Bit-Exact Token-Split Swap-AB MXFP4 Grouped MoE & Dynamic Grace Hot-Expert Swap (`zig/kernels/cuda/dsv41_mxfp4_experts.cu`, `zig/src/families/dsv41/{mxfp4_experts,weights}.zig`):**
+  - V12 token-tile swap-AB kernels (`gu_tk`/`dn_tk` + NVLink-C2C `*_split`, 1 CTA per `(expert, 8-token tile)` with CTA-shared async activation staging and 16B scale-block loads; `R >= 9` on HBM-only `TP=2`, `R >= 2` on Grace-split `TP=1`, opt-out `TF_DS_MXFP4_V12=0`) eliminate hot-expert serialization and scale-load stalls: **`-23.7%` at `R=16`**, **`-33.5%` at `R=64` (`-6.8 ms/round`)**, **`-36.4%` at `R=96` (`-9.7 ms/round`)**, and **`-38.6%` at `R=128` (`-12.6 ms/round`)** on `TP=2` (`4.63 TB/s` peak on `TP=1`), with **0 bit differences** vs V10/V11.
+  - **Dynamic Grace ↔ HBM3e Hot-Expert Swap (`TF_DS_HOT_SWAP=1`, `1× GB300 TP=1`):** piggybacks per-layer usage tracking on `group_decode_split` and in-place NVLink-C2C weight swaps on the combine launch (0 extra kernel launches, 100% CUDA-graph-safe, 100% SHA-256 bit-exact), cutting Grace expert fetches **4×** (`2.66% → 0.66%`).
   - Shared expert (`sh_w1`/`sh_w3`/`swiglu_bf16`/`sh_w2`) overlapped on a dedicated parallel CUDA stream (`rd.par`, `4 MiB` `cublasLt` workspace) concurrently with routed MXFP4 experts, followed by deterministic slot-order combine.
+- **GB300-Tuned 8-Slot BF16 RDMA Ring, Size-Aware Rails & 2-Chunk Pipelined Gather (`zig/kernels/cuda/dsv41/rdma_gather.cu`, `zig/src/families/dsv41/{rdma,rdma_seq}.zig`):**
+  - 8-slot ring, alternating single-rail writes for small payloads (`<= 256 KiB`, `TF_RDMA_SINGLE_RAIL_BYTES`), 2-chunk pipelined gather (`stage0 → stage1 → collect0 → collect1`) from `640 KiB` (`TF_RDMA_CHUNK=0` opt-out), and `sm_103a` wide-vector block tuning: saves **`-0.92 µs`** (`R=1`) to **`-8.96 µs/gather`** (`R=128`) with **0 mismatches** across 7,920 mapped-ring outputs and 7,200 RoCE loopback gathers.
+  - **TP=2 Greedy Head-Gather Argmax Shortcut** (`16 B/row` vs `258 KB/row`) + pinned async `roundArgmax` D2H (`model.zig`), load-cached FP32 router gates (`buildGateF`, guarded by `>= 4 GiB` free VRAM), contiguous 40/40-layer strided-batched `wo_a` BF16 cache, and `TF_DS_DEC_IDX_SPLIT` TP=2 decode indexer column-split.
 - **Deterministic `cublasLt` `tcgen05` BF16, Tuned `M <= 8` FP8/BF16 GEMV & Full-Stack Zero-VRAM `cublasLt` MXFP8 (`zig/src/families/dsv41/{cublas,fp8_linear,prompt,round}.zig`, `zig/kernels/cuda/dsv41_fp8.cu`):**
   - Load-time FP8 → BF16 dense/shared/Engram/DSpark + router weight cache (`TF_DS_DENSE_BF16`, auto-enabled when free HBM ≥ 32 GiB) dispatched through a cached **`libcublasLt.so.13`** plan cache (`SPLITK_NUM=1, REDUCTION_SCHEME=NONE` for wide-N & strided-batched `wo_a`; fixed `SPLITK_NUM=4, REDUCTION_SCHEME=COMPUTE_TYPE` for narrow-N/wide-K decode shapes — zero stream-K, zero atomics, 100% bit-exact).
   - Tuned `M <= 8` `m8_fixed` / `m8_stream` GEMV kernels (100% bit-identical across all 48 `(projection, M=1..8)` cases): BF16 LM `head` reaches **`6.057 TB/s`**, FP8 `wq_b` reaches **`3.486 TB/s`**. Opt-in cached BF16 `M <= 8` kernels available via `TF_DS_DENSE_BF16_SMALL=1`.
@@ -32,33 +34,28 @@ Pure native ARM64 Zig + `sm_103a` CUDA support for the official unquantized rele
 
 ## Standardized Benchmark Results — `2× GB300 TP=2` (`max_tokens=256`, `temperature=0`, `TF_DS_L2_PREFETCH=0`, `TF_DS_ENGRAM_MMAP=1`, zero cost-model overrides, warm)
 
-| Benchmark | EXL3 2.7bpw (`2× GB300`) | V9.1 `BF16` (`RR=96/128`) | **V10 `F32 RDMA` (`RR=128`, `D1`)** | **V10 `BF16 RDMA` (`RR=96`, `D1`)** | **V10 `BF16 RDMA` (`RR=128`, `D1`)** | **V10 `F32` / `BF16` (`--no-drafts`, `D0`)** |
+| Benchmark | EXL3 2.7bpw (`2× GB300`) | V9.1 `BF16` | V10 `BF16` (`RR=96/128`) | **V12 `BF16 RDMA` (`RR=96`, `D1`)** | **V12 `BF16 RDMA` (`RR=128`, `D1`)** | **V12 `BF16` (`--no-drafts`, `D0`)** |
 |---|---:|---:|---:|---:|---:|---:|
-| **C1 math (`tok/s`)** | `281.9` | `387.5` | `396.7` | `418.7` | **`419.6`** (`+48.8%` vs EXL3) | `145.7` / **`146.7`** |
-| **C1 code (`tok/s`)** | `238.6` | `336.0` | `308.3` | `362.4` | **`363.6`** (`+52.4%` vs EXL3) | `145.2` / **`146.1`** |
-| **C1 chat (`tok/s`)** | `181.2` | `265.6` | `272.8` | `279.2` | **`281.5`** (`+55.4%` vs EXL3) | `145.6` / **`146.4`** |
-| **Prefill 1.7k (`1664 + 32`)** | — | `0.352s` | `0.360s` | `0.352s` | **`0.350s`** | — |
-| **C2 aggregate (`tok/s`)** | — | `380.4` | — | **`439.3`** (`220.0` med) | `437.4` (`220.5` med) | — |
-| **C4 aggregate (`tok/s`)** | — | `559.6` | `622.2` (`159.2` med) | **`663.8`** (`171.2` med) | `647.1` (`166.6` med) | — / `474.9` |
-| **C8 aggregate (`tok/s`)** | — | `846.9` | `874.4` (`111.9` med) | `945.8` (`123.5` med) | **`961.1`** (`123.5` med) | — |
-| **C16 aggregate (`tok/s`)** | `551.3` | `1,142.3` | `1,202.8` (`77.1` med) | **`1,288.8`** (`83.2` med, **`+133.8%` vs EXL3**) | **`1,282.6`** (`83.0` med) | `1,132.1` / **`1,190.2`** |
+| **C1 math (`tok/s`)** | `281.9` | `387.5` | `419.6` | **`421.5`** (`+49.5%` vs EXL3) | **`421.5`** | `145.2` |
+| **C1 code (`tok/s`)** | `238.6` | `336.0` | `363.6` | `364.9` | **`365.1`** (`+53.0%` vs EXL3) | **`147.1`** |
+| **C1 chat (`tok/s`)** | `181.2` | `265.6` | `281.5` | `281.1` | **`282.1`** (`+55.7%` vs EXL3) | `146.7` |
+| **Prefill 1.7k (`1664 + 32`)** | — | `0.352s` | `0.350s` | **`0.3389s`** | **`0.3389s`** | — |
+| **C2 aggregate (`tok/s`)** | — | `380.4` | `439.3` | **`478.6`** (`241.5` med) | `478.5` (`241.4` med) | — |
+| **C4 aggregate (`tok/s`)** | — | `559.6` | `663.8` | `720.0` (`184.8` med) | **`720.9`** (`185.0` med) | `492.3` |
+| **C8 aggregate (`tok/s`)** | — | `846.9` | `961.1` | **`1,083.1`** (`143.3` med) | `1,072.8` (`140.8` med) | — |
+| **C16 aggregate (`tok/s`)** | `551.3` | `1,142.3` | `1,288.8` | `1,444.0` (`94.0` med) | **`1,480.4`** (`97.4` med, **`+168.5%` vs EXL3**) | **`1,262.0`** (`+31.9%` vs V9.1) |
 
-## Single-Station `1× GB300 TP=1` Results (Unified V11 Binary, Zero RDMA, Zero NCCL, `max_tokens=256`, `RR=64`, `ctx=65536`, zero cost-model overrides)
+## Single-Station `1× GB300 TP=1` Results (Unified V12 Binary, Zero RDMA, Zero NCCL, `max_tokens=256`, `RR=64`, `ctx=65536`, zero cost-model overrides)
 
 | Config (`1× GB300 TP=1`) | Grace Split Policy | GPU HBM3e | C1 math | C1 code | C1 chat | C2 agg | C4 agg | C8 agg | C16 agg | Prefill 1.7k |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Initial `TP=1` (`H=8` whole-layer, 128 tok) | 8 whole layers (`53.8 GiB`) | `243.7 GiB` | `123.4` | `98.9` | `99.7` | `144.8` | `206.0` | `255.7` | `281.6` | — |
 | V9.1 `D1` (`DSpark ON`) | `70/384` `bias_hi` (`50.3 GiB`) | `240.8 GiB` | `222.4` | `209.0` | `174.0` | `223.4` | `246.9` | `386.8` | `471.4` | `0.531s` |
-| V10 `D1` (`FP8 Exact`, default) | `70/384` `profile` (`50.3 GiB`) | `240.8 GiB` | **`295.4`** | **`274.0`**¹ | **`215.2`** | `299.8` | `417.2` | `548.4` | `636.7` | `0.456s` |
-| **V11 `D1` (`FP8 Exact + HotSwap`)** | **`70/384` `profile` + hot swap** | **`240.8 GiB`** | `285.8` | `273.0` | `213.5` | `313.4` | `419.2` | `555.2` | `642.9` | **`0.442s`** |
-| **V11 `D0` (`FP8 Exact + HotSwap`, `--no-drafts`)** | **`60/384` `profile` + hot swap** | **`240.0 GiB`** | `109.8` | `100.5` | `108.4` | `198.1` | `351.5` | `549.8` | **`717.4`** | — |
-| **V11 `D1` (`MXFP8=1 + HotSwap`, 0 VRAM)** | **`70/384` `profile` + hot swap** | **`240.8 GiB`** | `266.8` | `223.1` | `202.5` | **`325.7`** (`167.2` med) | **`462.0`** (`+87.1%` vs V9.1!) | **`603.7`** (`618.7`²) | **`755.4`** (`50.2` med, **`+60.2%` vs V9.1!**) | `0.454s` |
-| **V11 `D0` (`MXFP8=1 + HotSwap`, `--no-drafts`)** | **`60/384` `profile` + hot swap** | **`240.0 GiB`** | **`110.5`** | **`109.7`** | **`110.4`** | `194.2` | `358.7` | `573.5` | **`757.5`** (`+37.4%` vs `2×` EXL3!) | — |
-
-> ¹ Warm steady-state (`274.0 tok/s`, SHA `12d5ee3c53d7f03e`).  
-> ² Peak warm C8 with `TF_DS_DENSE_MXFP8=1` + `TF_DS_HOT_SWAP=1` (`618.7 tok/s`, `78.5` med).
-
-> **V11 `2× GB300 TP=2` Verified:** C1 math **`419.1`**, code **`363.0`**, chat **`280.8`**, Prefill 1.7k **`0.346s`** (`0.340s` best), **C2 `451.2`** (new record, `+11.9` vs V10), C4 `654.4`, C8 `943.6`, C16 `1,275.7` (`1,288.8` V10) — **100% SHA-256 bit-exact match with V9.1/V10**.
+| V11 `D1` (`MXFP8=1 + HotSwap`) | `70/384` `profile` + hot swap | `240.8 GiB` | `266.8` | `223.1` | `202.5` | `325.7` | `462.0` | `603.7` | `755.4` | `0.454s` |
+| **V12 `D1` (`FP8 Exact + HotSwap`)** | **`70/384` `profile` + hot swap** | **`240.8 GiB`** | **`306.7`** (`+37.9%` vs V9.1!) | **`284.6`** (`+36.2%`) | **`227.2`** (`+30.6%`) | `326.5` | `458.9` | `604.9` | `714.9` (`+51.7%`) | `0.448s` |
+| **V12 `D0` (`FP8 Exact + HotSwap`, `--no-drafts`)** | **`60/384` `profile` + hot swap** | **`240.0 GiB`** | `110.3` | `108.8` | `109.9` | `209.4` | `373.3` | `595.1` | **`763.2`** (`+30.9%`) | — |
+| **V12 `D1` (`MXFP8=1 + HotSwap`, 0 VRAM)** | **`70/384` `profile` + hot swap** | **`240.8 GiB`** | `291.0` | `238.1` | `213.2` | **`347.7`** (`178.6` med) | **`506.6`** (`+105.2%` vs V9.1!) | **`679.5`** (`85.9` med) | **`853.3`** (`54.7` med, **`+81.0%` vs V9.1, `+54.8%` vs `2×` EXL3!**) | **`0.435s`** |
+| **V12 `D0` (`MXFP8=1 + HotSwap`, `--no-drafts`)** | **`60/384` `profile` + hot swap** | **`240.0 GiB`** | **`110.8`** | **`110.0`** | **`110.7`** | `210.8` | `385.9` | `628.4` | `838.7` | — |
 
 ## Bit-Exact Determinism & DSpark Parity Gate (100% PASS)
 

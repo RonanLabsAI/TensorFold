@@ -199,10 +199,10 @@ fn tkTiles(p: usize, maxu: usize) usize {
     return @min(p, maxu + (p + tk_tokens - 1) / tk_tokens);
 }
 
-/// Gate/up on the V12 kernels from 5 rows (2 with Grace experts): below that the one-warp gu_sc1 CTAs spread the
-/// few experts over more SMs. Down runs V12 at every R.
-fn tkGateUp(r: usize, split: bool) bool {
-    return r >= if (split) @as(usize, 2) else 5;
+/// V12 token-tile swap-AB threshold: on HBM-only TP=2 (split=false), R <= 8 cannot exceed one 8-token tile and
+/// stays on the 1-warp (16-col) sc1 kernels for full SM utilization; on Grace-split TP=1 (split=true), R >= 2 uses V12.
+fn tkUse(r: usize, split: bool) bool {
+    return r >= if (split) @as(usize, 2) else 9;
 }
 
 pub const Scratch = struct {
@@ -410,10 +410,9 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         a.add(limit);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.xd }) |v| a.add(v);
         const use_sc = scFits(k, d, i);
-        const use_tk = tkFits(k, d, i);
-        const tk_gu = use_tk and tkGateUp(r, true);
-        const gu_fn = if (tk_gu) k.gu_tk_split else if (use_sc) (if (r <= 8) k.gu_sc1_split else k.gu_sc2_split) else if (r <= 8) k.gu_m8_split else k.gu_m16_split;
-        const gu_x: usize = if (tk_gu) tkTiles(p, maxu) else maxu;
+        const use_tk = tkFits(k, d, i) and tkUse(r, true);
+        const gu_fn = if (use_tk) k.gu_tk_split else if (use_sc) (if (r <= 8) k.gu_sc1_split else k.gu_sc2_split) else if (r <= 8) k.gu_m8_split else k.gu_m16_split;
+        const gu_x: usize = if (use_tk) tkTiles(p, maxu) else maxu;
         try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(gu_x), .y = @intCast(i / bn_dec) }, .block = .{ .x = 128 }, .pdl = true }, s, &a);
 
         // 3. Unified split HBM3e + Grace NVLink-C2C 512B-coalesced SMEM down
@@ -436,14 +435,13 @@ pub fn decode(k: *const Kernels, fp8k: *const fp8_linear.Kernels, blas: ?*const 
         a.add(limit);
         for ([_]u64{ sc.active_ids, sc.active_count, sc.member_off, sc.member_cnt, sc.members, sc.xd }) |v| a.add(v);
         // swap-AB: R <= 8 one 16-column warp a CTA, else four (64 columns); same arguments, bit-identical outputs
-        // V12 (tkFits): one 64-column CTA per (expert, 8-token tile), grid x over the tiles; bit-identical outputs
+        // V12 (tkFits + R > 8): one 64-column CTA per (expert, 8-token tile), grid x over the tiles; bit-identical outputs
         const use_sc = scFits(k, d, i);
-        const use_tk = tkFits(k, d, i);
-        const tk_gu = use_tk and tkGateUp(r, false);
-        const gu_fn = if (tk_gu) k.gu_tk else if (use_sc) (if (r <= 8) k.gu_sc1 else k.gu_sc2) else if (r <= 8) k.gu_m8 else k.gu_m16;
-        const gu_cols: usize = if (tk_gu) 64 else if (use_sc) (if (r <= 8) 16 else 64) else bn_dec;
-        const gu_x: usize = if (tk_gu) tkTiles(p, maxu) else maxu;
-        try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(gu_x), .y = @intCast(i / gu_cols) }, .block = .{ .x = @intCast(if (tk_gu) 128 else if (use_sc) 2 * gu_cols else 128) }, .pdl = true }, s, &a);
+        const use_tk = tkFits(k, d, i) and tkUse(r, false);
+        const gu_fn = if (use_tk) k.gu_tk else if (use_sc) (if (r <= 8) k.gu_sc1 else k.gu_sc2) else if (r <= 8) k.gu_m8 else k.gu_m16;
+        const gu_cols: usize = if (use_tk) 64 else if (use_sc) (if (r <= 8) 16 else 64) else bn_dec;
+        const gu_x: usize = if (use_tk) tkTiles(p, maxu) else maxu;
+        try cuda.launch.launch(gu_fn, .{ .grid = .{ .x = @intCast(gu_x), .y = @intCast(i / gu_cols) }, .block = .{ .x = @intCast(if (use_tk) 128 else if (use_sc) 2 * gu_cols else 128) }, .pdl = true }, s, &a);
 
         // 3. Routed MXFP4 down: BN=32 FP32 MMA (42-reg dn_m8 for R<=8, single-pass dn_m16 for R>8 Zipfian hot experts)
         a = .{};
