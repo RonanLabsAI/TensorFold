@@ -76,18 +76,19 @@ pub fn hostPlan(world: u32, quant: @import("config.zig").QuantFormat, layers: us
 }
 
 /// Single-station 1x GB300 TP=1 (fp8-mxfp4) lane core round costs by rows (TF_DS_ROUND_MS unset): forward ms of a
-/// round of 1..64 rows, measured on the served model (swap-AB MXFP4 experts, profile Grace placement, 60-70/384 Grace
-/// experts a layer, ROUND_ROWS 64): 9.45 ms at 1 row, 23.0 at 16, ~62 at 64 (rounds over 16 rows are drafts at C4-C16,
-/// so the core now prices them instead of seeing rows 25..64 as free under the 24-row served table).
+/// round of 1..64 rows. Recalibrated for V12/V13 (swap-AB MXFP4 experts, Engram RAM-mmap, zero-copy TP=1 gathers;
+/// live --profile on 1x GB300): ~8.0 ms at 1 row, ~11.0 at 5, ~16.0 at 16, ~22.0 at 32, ~36.0 at 64, piecewise-linear
+/// between those anchors (rounds over 16 rows are drafts at C4-C16, so the core prices them instead of seeing rows
+/// 25..64 as free under the 24-row served table). The old V10 curve (9.4..62.4) overpriced TP=1 rounds by 15-40%.
 pub const tp1_round_ms = [_]f64{
-    9.4,  10.4, 11.1, 11.8, 12.8, 13.7, 14.6, 15.6,
-    16.5, 17.4, 18.4, 19.3, 20.2, 21.1, 22.1, 23.0,
-    23.7, 24.4, 25.1, 25.8, 26.4, 27.1, 27.8, 28.5,
-    29.2, 29.9, 30.6, 31.3, 31.9, 32.6, 33.3, 34.0,
-    34.7, 35.6, 36.5, 37.4, 38.3, 39.2, 40.1, 41.0,
-    41.8, 42.7, 43.6, 44.5, 45.4, 46.3, 47.2, 48.1,
-    49.0, 49.9, 50.8, 51.7, 52.6, 53.5, 54.4, 55.3,
-    56.1, 57.0, 57.9, 58.8, 59.7, 60.6, 61.5, 62.4,
+    8.0,  8.8,  9.5,  10.2, 11.0, 11.5, 11.9, 12.4,
+    12.8, 13.3, 13.7, 14.2, 14.6, 15.1, 15.5, 16.0,
+    16.4, 16.8, 17.1, 17.5, 17.9, 18.2, 18.6, 19.0,
+    19.4, 19.8, 20.1, 20.5, 20.9, 21.2, 21.6, 22.0,
+    22.4, 22.9, 23.3, 23.8, 24.2, 24.6, 25.1, 25.5,
+    25.9, 26.4, 26.8, 27.2, 27.7, 28.1, 28.6, 29.0,
+    29.4, 29.9, 30.3, 30.8, 31.2, 31.6, 32.1, 32.5,
+    32.9, 33.4, 33.8, 34.2, 34.7, 35.1, 35.6, 36.0,
 };
 /// Its per-step DSpark draft cost (TF_DS_DRAFT_MS unset; passed as `.mtp_step_ms` to lanes/depth.zig).
 pub const tp1_draft_ms: f64 = 0.65;
@@ -1521,4 +1522,10 @@ test "the embedded expert profile covers every layer of the checkpoint it was me
 test "the TP=1 round table covers 64-row rounds and rises with rows" {
     try std.testing.expectEqual(@as(usize, 64), tp1_round_ms.len);
     for (1..tp1_round_ms.len) |i| try std.testing.expect(tp1_round_ms[i] > tp1_round_ms[i - 1]);
+    // the V12/V13 measured anchors (rows are 1-based: index r - 1)
+    try std.testing.expectApproxEqAbs(@as(f64, 8.0), tp1_round_ms[0], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f64, 11.0), tp1_round_ms[4], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f64, 16.0), tp1_round_ms[15], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f64, 22.0), tp1_round_ms[31], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f64, 36.0), tp1_round_ms[63], 0.05);
 }

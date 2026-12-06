@@ -224,6 +224,11 @@ pub const Model = struct {
         m.prof = false;
         m.timer = null;
         m.ptimer = null;
+        // m.* = undefined above: the field defaults do not apply, so zero the round-clock sums explicitly
+        // (uninitialized, --profile printed a garbage clk_rounds)
+        m.clk_ph = @splat(0);
+        m.clk_cnt = @splat(0);
+        m.clk_rounds = 0;
         m.t_enqueue = 0;
         m.t_forward = 0;
         m.t_absorb = 0;

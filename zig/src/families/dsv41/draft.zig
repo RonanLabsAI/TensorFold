@@ -30,6 +30,7 @@ const mxfp4_experts = @import("mxfp4_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
 const draft2d = @import("draft2d.zig");
 const round = @import("round.zig"); // round.rdma_bf16: the resolved TF_RDMA_BF16 switch the stage gathers share
+const ops_mod = @import("ops.zig"); // ops_mod.hc_w1_fuse: the resolved TF_DS_HC_W1_FUSE switch mix shares
 
 const Engine = prompt.Engine;
 const Chunk = prompt.Chunk;
@@ -360,7 +361,9 @@ pub const Drafter = struct {
         dr.u = try a.take(R * b0.groups * b0.wo_a[0].n * 2);
         dr.xb = try a.take(R * b0.wo_b.k * 2);
         dr.pa = try a.take(R * d * 4);
-        dr.ga = try a.take(e.world * R * d * 4);
+        // TP=1 (no 2D split): stageGather is .local and gatherF32 skips dst == src, so alias ga/gm onto pa/pm
+        // (round.zeroCopyGather: pa/pm are only rewritten after the pending post naming ga/gm is consumed)
+        dr.ga = if (round.zeroCopyGather(e.world, e.two != null)) dr.pa else try a.take(e.world * R * d * 4);
         const ne: usize = b0.experts.count - 1;
         dr.gl = try a.take(@max(16 * (d / 256), R) * ne * 4);
         dr.xf = try a.take(R * d * 4);
@@ -372,7 +375,7 @@ pub const Drafter = struct {
         dr.pick = try a.take(R * dr.slots_moe * 4);
         dr.mw = try a.take(R * dr.slots_moe * 4);
         dr.pm = try a.take(R * d * 4);
-        dr.gm = try a.take(e.world * R * d * 4);
+        dr.gm = if (round.zeroCopyGather(e.world, e.two != null)) dr.pm else try a.take(e.world * R * d * 4);
         // Model._moe_scratch(("moe", top-k + 1, the stages' experts, decode)): one decode scratch of their own
         dr.mxs = .{};
         if (c.quant == .fp8_mxfp4) {
@@ -726,7 +729,9 @@ pub const Drafter = struct {
             dr.side_out = true;
         } else |_| {};
         if (pending.*) |gp| {
-            if (e.world == 1) {
+            // TF_DS_HC_W1_FUSE (default on): hcPre2's posted path at WORLD=1 too (round.zig mix); =0: V12's
+            // hcPostW1 + plain hcPre2
+            if (e.world == 1 and !ops_mod.hc_w1_fuse) {
                 try e.ops.hcPostW1(e.s, gp, h, dr.post, dr.comb, spare.*, R, c.hidden);
                 const out = try tri_hc.hcPre2(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, dr.sink, R, c.hidden);
                 pending.* = null;

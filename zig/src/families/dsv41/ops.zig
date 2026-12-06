@@ -16,6 +16,20 @@ fn blocks(count: usize, threads: usize) u32 {
 pub var l2_delay_ns: c_longlong = 3000;
 pub var l2_rate_gbps: f64 = 230;
 
+/// TF_DS_HC_W1_FUSE (resolved at Ops.load; default on): at world == 1 a mix posts through tri_hc.hcPre2's posted
+/// path (the served _hc_post_only + deferred finish here, _hc_mix_part + _hc_sinkhorn on the sink stream, as TP=2
+/// runs it) instead of hcPostW1 + a plain hcPre2. TF_DS_HC_W1_FUSE=0 restores the V12 two-step path bit for bit.
+pub var hc_w1_fuse: bool = true;
+/// TF_DS_COMP2_FUSE (resolved at Ops.load; default on): the ratio-2 compressor's scatter/gather/compress chain as
+/// scatterRows2 + gatherCompress2 (2 launches, no gathered intermediates) instead of 2 scatters + a memset + 2
+/// gathers + exact.compress2. TF_DS_COMP2_FUSE=0 restores the V12 chain bit for bit.
+pub var comp2_fuse: bool = true;
+
+fn fuseEnv() void {
+    if (std.c.getenv("TF_DS_HC_W1_FUSE")) |v| hc_w1_fuse = v[0] != '0';
+    if (std.c.getenv("TF_DS_COMP2_FUSE")) |v| comp2_fuse = v[0] != '0';
+}
+
 /// tf_ds_l2_prefetch_kernel's argument: up to 16 device ranges (their first byte and length).
 pub const Prefetch = extern struct { ptr: [16]u64 = @splat(0), bytes: [16]u64 = @splat(0), n: c_int = 0 };
 
@@ -48,11 +62,15 @@ pub const Ops = struct {
     assemble_rest: cuda.Function,
     keys_rebase: cuda.Function,
     hc_post_w1: cuda.Function,
+    scatter2: cuda.Function,
+    gather_compress2: cuda.Function,
+    hc_post_collapse_norm_w1: cuda.Function,
     f32_to_bf16_vec8: cuda.Function,
     bf16_to_f32_vec8: cuda.Function,
 
     /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
     pub fn load(d: *const cuda.Driver, pointwise: []const u8, movement: []const u8, family: []const u8) !Ops {
+        fuseEnv();
         var pw = try cuda.Module.load(d, pointwise);
         errdefer pw.unload();
         var mv = try cuda.Module.load(d, movement);
@@ -88,6 +106,9 @@ pub const Ops = struct {
             .assemble_rest = try fm.function("tf_ds_assemble_rest_kernel"),
             .keys_rebase = try fm.function("tf_ds_keys_rebase_kernel"),
             .hc_post_w1 = try fm.function("tf_dsv41_hc_post_w1"),
+            .scatter2 = try fm.function("tf_dsv41_scatter_rows2"),
+            .gather_compress2 = try fm.function("tf_dsv41_gather_compress2"),
+            .hc_post_collapse_norm_w1 = try fm.function("tf_dsv41_hc_post_collapse_norm_w1"),
             .f32_to_bf16_vec8 = try fm.function("tf_ds_f32_to_bf16_vec8"),
             .bf16_to_f32_vec8 = try fm.function("tf_ds_bf16_to_f32_vec8"),
         };
@@ -178,6 +199,23 @@ pub const Ops = struct {
         a.add(@as(c_longlong, @intCast(bytes)));
         a.add(@as(c_int, @intCast(rows)));
         try go(o.scatter, s, rows, 256, &a);
+    }
+
+    /// scatterRows of two row sets at the same indices in one launch: dst0 row idx[i] = src0 row i and dst1 row
+    /// idx[i] = src1 row i (the ratio-2 compressor's kv and score stores). The same bytes as two scatterRows.
+    pub fn scatterRows2(o: *const Ops, s: cuda.Stream, src0: u64, src1: u64, src_ld: usize, idx: u64, dst0: u64, dst1: u64, dst_ld: usize, bytes: usize, rows: usize) !void {
+        if (rows == 0) return;
+        var a: cuda.Args = .{};
+        a.add(src0);
+        a.add(src1);
+        a.add(@as(c_longlong, @intCast(src_ld)));
+        a.add(idx);
+        a.add(dst0);
+        a.add(dst1);
+        a.add(@as(c_longlong, @intCast(dst_ld)));
+        a.add(@as(c_longlong, @intCast(bytes)));
+        a.add(@as(c_int, @intCast(rows)));
+        try go(o.scatter2, s, rows, 256, &a);
     }
 
     /// rounds.py _candidates_fast's mask when the pool takes every block: out [rows, nb] u8 (row stride os) = the block
@@ -403,6 +441,19 @@ pub const Ops = struct {
         try cuda.launch.launch(o.hc_post_w1, .{ .grid = .{ .x = blocks(d / 4, 128), .y = @intCast(rows) }, .block = .{ .x = 128 } }, s, &a);
     }
 
+    /// hcPostW1 plus the next mix's collapse + RMSNorm in one pass: h_out [rows, 4, d] bf16 (hc_post_w1's bytes,
+    /// may alias h) and out [rows, d] bf16 = RMSNorm(sum_s pre_in[s] * h_out[s], norm_w, eps). A/B probe for the
+    /// finish's collapse bytes (tri_hc.hcPre2 still owns `part` and the Sinkhorn, and its finish recomputes out).
+    pub fn hcPostCollapseNormW1(o: *const Ops, s: cuda.Stream, g: u64, h: u64, post: u64, comb: u64, pre_in: u64, norm_w: u64, h_out: u64, out: u64, eps: f32, rows: usize, d: usize) !void {
+        if (rows == 0 or d == 0) return;
+        if (d > 8192) return error.UnsupportedShape;
+        var a: cuda.Args = .{};
+        for ([_]u64{ g, h, post, comb, pre_in, norm_w, h_out, out }) |v| a.add(v);
+        a.add(eps);
+        a.add(@as(c_int, @intCast(d)));
+        try cuda.launch.launch(o.hc_post_collapse_norm_w1, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
+    }
+
     /// Vectorized 8-element f32 -> bf16 cast with Blackwell PDL overlap (count must be divisible by 8).
     pub fn f32ToBf16Vec8(o: *const Ops, s: cuda.Stream, in: u64, out: u64, count: usize) !void {
         if (count == 0) return;
@@ -438,6 +489,26 @@ pub const Ops = struct {
         a.add(@as(u64, bytes));
         a.add(invalid);
         try go(o.gather, s, rows, 256, &a);
+    }
+
+    /// The ratio-2 compressor's two gathers and exact.compress2 in one launch: out bf16 [g, c] from raw_kv and
+    /// raw_score (fp32 [src_rows, c]) at the pair indices gi [2 * g] int64, at compress2's rounding points. An
+    /// index outside [0, src_rows) sets the uint32 flag `invalid` (0: no flag) and reads that pair row from the
+    /// fall-backs kv_fb / score_fb ([g, 2, c]) — what gatherRows (leaving the stale row) + compress2 compute.
+    pub fn gatherCompress2(o: *const Ops, s: cuda.Stream, raw_kv: u64, raw_score: u64, src_rows: usize, gi: u64, kv_fb: u64, score_fb: u64, out: u64, invalid: u64, g: usize, c: usize) !void {
+        if (g == 0 or c == 0) return;
+        var a: cuda.Args = .{};
+        a.add(raw_kv);
+        a.add(raw_score);
+        a.add(@as(c_longlong, @intCast(src_rows)));
+        a.add(gi);
+        a.add(kv_fb);
+        a.add(score_fb);
+        a.add(out);
+        a.add(invalid);
+        a.add(@as(c_int, @intCast(g)));
+        a.add(@as(c_int, @intCast(c)));
+        try cuda.launch.launch(o.gather_compress2, .{ .grid = .{ .x = @min(4096, blocks(g * c, 256)) }, .block = .{ .x = 256 } }, s, &a);
     }
 };
 

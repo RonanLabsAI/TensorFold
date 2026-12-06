@@ -327,14 +327,18 @@ pub const Round = struct {
         rd.xb = try a.take(R * l0.wo_b.k * 2);
         rd.u = try a.take(R * l0.groups * l0.wo_a[0].n * 2);
         rd.pa = try a.take(R * d * 4);
-        rd.ga = try a.take(e.world * R * d * 4);
+        // TP=1 (no 2D split): the gather is a local copy, so alias ga/gm onto pa/pm and Engine.gatherF32 skips it
+        // (dst == src). Safe: pa is written by attention, then pending == ga is only read by the FFN mix before the
+        // next attention writes pa; pm is written by moe, then pending == gm is only read by the next layer's
+        // Engram flush or attention mix (or the final post) before the next moe writes pm. 86 D2D copies a round.
+        rd.ga = if (zeroCopyGather(e.world, e.two != null)) rd.pa else try a.take(e.world * R * d * 4);
         rd.pa16 = try a.take(R * d * 2);
         rd.ga16 = try a.take(e.world * R * d * 2);
         rd.gl = try a.take(R * (d / 256) * c.experts * 4);
         rd.pick = try a.take(R * e.slots() * 4);
         rd.mw = try a.take(R * e.slots() * 4);
         rd.pm = try a.take(R * d * 4);
-        rd.gm = try a.take(e.world * R * d * 4);
+        rd.gm = if (zeroCopyGather(e.world, e.two != null)) rd.pm else try a.take(e.world * R * d * 4);
         rd.e_in = .{ 0, 0 };
         rd.ek = 0;
         rd.ekg = 0;
@@ -345,7 +349,8 @@ pub const Round = struct {
             rd.e_in[1] = try a.take(R * ew.k * 2);
             const en = if (e.two) |tw| tw.engramWidth() else ew.n; // the summed projection's width (2D: both pairs')
             rd.ek = try a.take(R * ew.n * 4);
-            rd.ekg = try a.take(e.world * R * en * 4);
+            // at world == 1 ekg is never read (ek goes straight to toBf16(ek -> ekv)); alias it onto ek
+            rd.ekg = if (zeroCopyGather(e.world, e.two != null)) rd.ek else try a.take(e.world * R * en * 4);
             rd.ekv = try a.take(R * en * 2);
             break;
         }
@@ -515,9 +520,9 @@ pub const Round = struct {
     fn mark(rd: *Round, e: *const Engine, p: PhaseTimer.Phase) !void {
         if (rd.clk != 0 and rd.clk_marks and (rd.clk_ratio == null or rd.clk_ratio.? == rd.cur_ratio)) {
             const now = cuda.launch.count;
-            rd.launches[@intFromEnum(p)] += now -% rd.launch_mark;
+            rd.launches[@backingInt(p)] += now -% rd.launch_mark;
             rd.launch_mark = now;
-            try rd.clock(e, @intFromEnum(p));
+            try rd.clock(e, @backingInt(p));
         }
         if (rd.timer) |t| try t.mark(e.s, p);
     }
@@ -719,13 +724,20 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
                 try tri_basic.rmsnorm(t, rd.ckv, hd, lay.comp_norm, rd.lat, hd, c.eps, R, hd);
             } else if (ratio == 2) {
                 // rk[rslot] = kv, rs[rslot] = score; the group's two rows back (rk[gi], rs[gi]); the pair's softmax-
-                // weighted sum to bf16 (torch's ops: exact.compress2's bytes), then the RMSNorm (Triton's)
-                try e.ops.scatterRows(e.s, rd.ckv, hd * 4, rd.g(.rslot), cs.raw_kv[li], hd * 4, hd * 4, R);
-                try e.ops.scatterRows(e.s, rd.cgate, hd * 4, rd.g(.rslot), cs.raw_score[li], hd * 4, hd * 4, R);
-                try e.d.check(e.d.api.cuMemsetD8Async(ch.invalid, 0, 4, e.s.handle), "cuMemsetD8Async");
-                try e.ops.gatherRows(e.s, cs.raw_kv[li], cs.slots * raw_rows, rd.g(.gi), rd.kvg, hd * 4, 2 * R, ch.invalid);
-                try e.ops.gatherRows(e.s, cs.raw_score[li], cs.slots * raw_rows, rd.g(.gi), rd.sg, hd * 4, 2 * R, ch.invalid);
-                try e.exact.compress2(e.s, rd.kvg, rd.sg, rd.lat2, R, hd);
+                // weighted sum to bf16 (torch's ops: exact.compress2's bytes), then the RMSNorm (Triton's). The
+                // scatter stays its own launch ahead of the gather (a token's pair may read a slot this same round
+                // wrote); TF_DS_COMP2_FUSE=0 restores the unfused chain.
+                if (ops_mod.comp2_fuse) {
+                    try e.ops.scatterRows2(e.s, rd.ckv, rd.cgate, hd * 4, rd.g(.rslot), cs.raw_kv[li], cs.raw_score[li], hd * 4, hd * 4, R);
+                    try e.ops.gatherCompress2(e.s, cs.raw_kv[li], cs.raw_score[li], cs.slots * raw_rows, rd.g(.gi), rd.kvg, rd.sg, rd.lat2, ch.invalid, R, hd);
+                } else {
+                    try e.ops.scatterRows(e.s, rd.ckv, hd * 4, rd.g(.rslot), cs.raw_kv[li], hd * 4, hd * 4, R);
+                    try e.ops.scatterRows(e.s, rd.cgate, hd * 4, rd.g(.rslot), cs.raw_score[li], hd * 4, hd * 4, R);
+                    try e.d.check(e.d.api.cuMemsetD8Async(ch.invalid, 0, 4, e.s.handle), "cuMemsetD8Async");
+                    try e.ops.gatherRows(e.s, cs.raw_kv[li], cs.slots * raw_rows, rd.g(.gi), rd.kvg, hd * 4, 2 * R, ch.invalid);
+                    try e.ops.gatherRows(e.s, cs.raw_score[li], cs.slots * raw_rows, rd.g(.gi), rd.sg, hd * 4, 2 * R, ch.invalid);
+                    try e.exact.compress2(e.s, rd.kvg, rd.sg, rd.lat2, R, hd);
+                }
                 try tri_basic.rmsnorm(t, rd.lat2, hd, lay.comp_norm, rd.lat, hd, c.eps, R, hd);
             } else return notPorted(@src());
             sh.kv_layer = li;
@@ -975,7 +987,6 @@ fn linearBytes(l: weights.Linear, use_bf16: bool) [2]u64 {
     return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
 }
 
-
 /// Halve decode RoCE v2 RDMA all-gather payload (f32 -> bf16 -> gather -> f32) for attn/MoE partials (TF_RDMA_BF16=0|1).
 pub var rdma_bf16: bool = false;
 
@@ -992,6 +1003,23 @@ fn gatherDecode(e: *const Engine, rd: *const Round, src: u64, dst: u64, count: u
         return;
     }
     try e.gatherF32(src, dst, count);
+}
+
+/// Whether a rank's decode all-gather is the identity, so the gathered buffer may alias the partial it gathers
+/// (Engine.gatherF32 skips dst == src at world == 1; the 2D split's quarters/pair gathers really move bytes).
+/// The alias is sound only under the round's pending discipline: the partial (pa/pm, dr.pa/dr.pm) is written,
+/// then pending names the gathered buffer, and that pending post is consumed (read-only) by the next mix before
+/// the partial's producer runs again — verified at every pa/ga/pm/gm site in round.zig and draft.zig.
+pub fn zeroCopyGather(world: usize, two: bool) bool {
+    return world == 1 and !two;
+}
+
+test "zero-copy TP=1 gathers alias only when the gather is the identity" {
+    try std.testing.expect(zeroCopyGather(1, false));
+    try std.testing.expect(!zeroCopyGather(1, true));
+    try std.testing.expect(!zeroCopyGather(2, false));
+    try std.testing.expect(!zeroCopyGather(2, true));
+    try std.testing.expect(!zeroCopyGather(4, true));
 }
 
 /// A measurement's L2 prefetches left out (TF_DS_L2_SKIP, read at Model.open: bit 1 the "attn" fork after q, 2 the "moe"
@@ -1337,13 +1365,17 @@ fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params
         rd.side_out = true;
     } else |_| {};
     if (pending.*) |gp| {
-        if (e.world == 1) {
+        if (e.world == 1 and !ops_mod.hc_w1_fuse) {
             try e.ops.hcPostW1(e.s, gp, h, rd.post, rd.comb, spare.*, R, c.hidden);
             const out = try tri_hc.hcPre2(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, null, rd.sink, R, c.hidden);
             pending.* = null;
             spare.* = h;
             return out;
         }
+        // world > 1, or TF_DS_HC_W1_FUSE at world == 1: hcPre2's posted path (hc_dots: _hc_post_only and the
+        // deferred finish on this stream, _hc_mix_part + _hc_sinkhorn on rd.sink's stream) — at world == 1 the
+        // posted sum is the single rank's partial, so the post is hcPostW1's math in the served kernel, and the
+        // mixes leave the main stream as they do at TP=2. TF_DS_HC_W1_FUSE=0 restores the V12 path above.
         const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, rd.sink, R, c.hidden);
         pending.* = null;
         spare.* = h;

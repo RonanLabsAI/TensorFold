@@ -42,14 +42,50 @@ pub fn gatherMmap(t: Table, ids: []const i64, out_w: []u8, out_s: []u8) !void {
     }
 }
 
+/// `MemTotal:` and `MemAvailable:` of a /proc/meminfo text, in KiB (0 where a line is absent or unparseable).
+pub const MemInfoKiB = struct { total_kib: u64, avail_kib: u64 };
+
+pub fn parseMeminfoKiB(text: []const u8) MemInfoKiB {
+    var out: MemInfoKiB = .{ .total_kib = 0, .avail_kib = 0 };
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const dst: *u64, const rest: []const u8 = if (std.mem.startsWith(u8, line, "MemTotal:"))
+            .{ &out.total_kib, line["MemTotal:".len..] }
+        else if (std.mem.startsWith(u8, line, "MemAvailable:"))
+            .{ &out.avail_kib, line["MemAvailable:".len..] }
+        else
+            continue;
+        const num = std.mem.trim(u8, rest, " \t");
+        const end = std.mem.indexOfAny(u8, num, " \t") orelse num.len;
+        dst.* = std.fmt.parseInt(u64, num[0..end], 10) catch 0;
+    }
+    return out;
+}
+
 /// True when the host should mmap Engram safetensors directly from RAM/page-cache instead of O_DIRECT NVMe reads.
-/// Opt-in via TF_DS_ENGRAM_MMAP=1 (use on >=384 GiB hosts with Engram shards warm in RAM page cache to avoid cold faults).
+/// TF_DS_ENGRAM_MMAP always wins ('0' off, anything else on). Otherwise auto-on on Linux hosts with at least
+/// 384 GiB total RAM and 220 GiB available (494 GiB GB300 stations: both Engram shards, 203 GB, sit in page cache
+/// with room to spare — measured -0.92 ms/step at TP=2 C16 and -1.8..-3.0 ms/step at TP=1, bit-exact); smaller
+/// hosts stay on O_DIRECT so a cold cache cannot fault the tables in mid-round.
 pub fn shouldMmap(io: std.Io) bool {
     _ = io;
     if (std.c.getenv("TF_DS_ENGRAM_MMAP")) |v| {
         return v[0] != '0';
     }
-    return false;
+    if (comptime @import("builtin").os.tag != .linux) return false;
+    const fd = std.c.open("/proc/meminfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return false;
+    defer _ = std.c.close(fd);
+    var buf: [4096]u8 = undefined;
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = std.c.read(fd, buf[len..].ptr, buf.len - len);
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    const mi = parseMeminfoKiB(buf[0..len]);
+    const gib: u64 = 1024 * 1024; // KiB in a GiB
+    return mi.total_kib >= 384 * gib and mi.avail_kib >= 220 * gib;
 }
 
 pub const Tables = struct {
@@ -128,6 +164,14 @@ pub const Tables = struct {
             const s = kv.value_ptr[1] orelse return error.MissingEngramTable;
             if (w.rows != s.rows) return error.BadEngramTable;
             try t.layers.put(gpa, kv.key_ptr.*, .{ .fd_w = w.fd, .base_w = w.base, .row_w = w.row, .fd_s = s.fd, .base_s = s.base, .row_s = s.row, .rows = w.rows, .fd_wd = w.dfd, .fd_sd = s.dfd, .map_w = w.map, .map_s = s.map });
+        }
+        if (want_mmap) {
+            var mapped: usize = 0;
+            var lv = t.layers.valueIterator();
+            while (lv.next()) |tab| if (tab.isMapped()) {
+                mapped += 1;
+            };
+            if (mapped > 0) std.log.info("dsv41: Engram RAM-mmap active on {d} layers (TF_DS_ENGRAM_MMAP=0 to disable)", .{mapped});
         }
         return t;
     }
@@ -544,4 +588,38 @@ test "parallel pool decodeMmap and decodeBuf match serial decodeRow bit-for-bit"
     var bad_ids: [64]i64 = @splat(0);
     bad_ids[63] = @intCast(rows);
     try std.testing.expectError(error.ReadFailed, pool.decodeMmap(tab, &bad_ids, &bad_out));
+}
+
+test "shouldMmap meminfo parsing: totals, availability, and malformed lines" {
+    const gib: u64 = 1024 * 1024;
+    // a 494 GiB GB300 station with the Engram shards resident: auto-mmap thresholds met
+    const big = parseMeminfoKiB(
+        \\MemTotal:       517996544 kB
+        \\MemFree:        104857600 kB
+        \\MemAvailable:   300000000 kB
+        \\Buffers:           123456 kB
+        \\
+    );
+    try std.testing.expectEqual(@as(u64, 517996544), big.total_kib);
+    try std.testing.expectEqual(@as(u64, 300000000), big.avail_kib);
+    try std.testing.expect(big.total_kib >= 384 * gib and big.avail_kib >= 220 * gib);
+    // a small host: below both thresholds, stays on O_DIRECT
+    const small = parseMeminfoKiB("MemTotal: 33554432 kB\nMemAvailable: 16000000 kB\n");
+    try std.testing.expectEqual(@as(u64, 33554432), small.total_kib);
+    try std.testing.expect(!(small.total_kib >= 384 * gib and small.avail_kib >= 220 * gib));
+    // big total but little available (cache crowded out): no auto-mmap
+    const busy = parseMeminfoKiB("MemTotal: 517996544 kB\nMemAvailable: 100000000 kB\n");
+    try std.testing.expect(!(busy.total_kib >= 384 * gib and busy.avail_kib >= 220 * gib));
+    // missing lines, junk values and look-alike keys parse as 0 / are ignored
+    const junk = parseMeminfoKiB("MemTotalFoo: 999 kB\nMemAvailable: nope kB\nSwapTotal: 5 kB\n");
+    try std.testing.expectEqual(@as(u64, 0), junk.total_kib);
+    try std.testing.expectEqual(@as(u64, 0), junk.avail_kib);
+    const empty = parseMeminfoKiB("");
+    try std.testing.expectEqual(@as(u64, 0), empty.total_kib);
+    try std.testing.expectEqual(@as(u64, 0), empty.avail_kib);
+    // tabs, no unit suffix, and a final line without a newline
+    const odd = parseMeminfoKiB("MemTotal:\t402653184\nMemAvailable:   230686720 kB");
+    try std.testing.expectEqual(@as(u64, 402653184), odd.total_kib);
+    try std.testing.expectEqual(@as(u64, 230686720), odd.avail_kib);
+    try std.testing.expect(odd.total_kib >= 384 * gib and odd.avail_kib >= 220 * gib);
 }

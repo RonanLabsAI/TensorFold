@@ -694,6 +694,123 @@ extern "C" __global__ void tf_dsv41_hc_post_w1(const float* __restrict__ g, cons
     }
 }
 
+// Ratio-2 compressor's two scatters in one launch: dst0 row idx[r] = src0 row r and dst1 row idx[r] = src1 row r
+// (the same distinct int64 indices, `bytes` bytes a row, rows src_ld / dst_ld bytes apart), a row a block. The bytes
+// are exactly tf_ds_scatter_rows_kernel's twice; the scatter must complete before any gather of the same round's
+// rows (a later token's pair may read an earlier token's slot), so this stays a separate launch ahead of the fused
+// gather + compress below.
+extern "C" __global__ void tf_dsv41_scatter_rows2(const uint8_t* src0, const uint8_t* src1, long long src_ld,
+                                                   const long long* idx, uint8_t* dst0, uint8_t* dst1, long long dst_ld,
+                                                   long long bytes, int rows) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const long long at = idx[r] * dst_ld;
+    const uint8_t* s0 = src0 + (long long)r * src_ld;
+    const uint8_t* s1 = src1 + (long long)r * src_ld;
+    uint8_t* d0 = dst0 + at;
+    uint8_t* d1 = dst1 + at;
+    if ((((uintptr_t)s0 | (uintptr_t)s1 | (uintptr_t)d0 | (uintptr_t)d1 | (uintptr_t)bytes) & 15) == 0) {
+        const uint4* a = (const uint4*)s0;
+        const uint4* b = (const uint4*)s1;
+        uint4* x = (uint4*)d0;
+        uint4* y = (uint4*)d1;
+        for (long long j = threadIdx.x; j < bytes / 16; j += blockDim.x) {
+            x[j] = a[j];
+            y[j] = b[j];
+        }
+    } else {
+        for (long long j = threadIdx.x; j < bytes; j += blockDim.x) {
+            d0[j] = s0[j];
+            d1[j] = s1[j];
+        }
+    }
+}
+
+// Ratio-2 _compress fused with its two gathers: out bf16 [G, C] from the positional stores raw_kv / raw_score
+// (fp32 [src_rows, C]) at the pair indices gi [2 * G] int64, at tf_ds_compress2_kernel's exact rounding points
+// (the pair softmax: max, the sum of exp(s - max) from 0, exp(s - max) / sum; the products; the pair's sum as
+// reduce_kernel adds it). An index outside [0, src_rows) sets *invalid (when non-null) and reads that pair row
+// from kv_fb / score_fb ([G, 2, C]) instead — exactly what gatherRows + compress2 compute (the gather leaves the
+// stale row, compress2 reads it). No intermediate gathered rows touch DRAM.
+extern "C" __global__ void tf_dsv41_gather_compress2(const float* raw_kv, const float* raw_score, long long src_rows,
+                                                       const long long* gi, const float* kv_fb, const float* score_fb,
+                                                       __nv_bfloat16* out, unsigned int* invalid, int G, int C) {
+    const long long n = (long long)G * C;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) {
+        const long long g = i / C, c = i % C;
+        const long long i0 = gi[2 * g], i1 = gi[2 * g + 1];
+        const bool ok0 = i0 >= 0 && i0 < src_rows, ok1 = i1 >= 0 && i1 < src_rows;
+        if ((!ok0 || !ok1) && invalid) atomicExch(invalid, 1u);
+        const float s0 = ok0 ? raw_score[i0 * C + c] : score_fb[(2 * g) * C + c];
+        const float s1 = ok1 ? raw_score[i1 * C + c] : score_fb[(2 * g + 1) * C + c];
+        const float k0 = ok0 ? raw_kv[i0 * C + c] : kv_fb[(2 * g) * C + c];
+        const float k1 = ok1 ? raw_kv[i1 * C + c] : kv_fb[(2 * g + 1) * C + c];
+        float m = -3.402823466e+38f;
+        m = m < s0 ? s0 : m;
+        m = m < s1 ? s1 : m;
+        float sum = 0.f;
+        sum = __fadd_rn(sum, expf(__fsub_rn(s0, m)));
+        sum = __fadd_rn(sum, expf(__fsub_rn(s1, m)));
+        const float p0 = __fdiv_rn(expf(__fsub_rn(s0, m)), sum);
+        const float p1 = __fdiv_rn(expf(__fsub_rn(s1, m)), sum);
+        const float y0 = __fmul_rn(k0, p0);
+        const float y1 = __fmul_rn(k1, p1);
+        float t = __fadd_rn(__fadd_rn(0.f, y0), __fadd_rn(0.f, y1));
+        t = __fadd_rn(t, 0.f);
+        t = __fadd_rn(t, 0.f);
+        out[i] = __float2bfloat16_rn(t);
+    }
+}
+
+// Single-rank (WORLD=1) mHC post + the next mix's collapse + RMSNorm in one pass over h: xout [rows, 4, D] bf16 is
+// tf_dsv41_hc_post_w1's output byte for byte (the same per-element fp32 math, all four input streams read before
+// any write, so xout may alias x), and out [rows, D] bf16 = RMSNorm(sum_s pre_in[s] * xout_s, norm_w, eps) of the
+// bf16-rounded post, as _hc_finish_s's collapse half computes it (the collapse in fp32 over the four streams in
+// order, rsqrt(mean of squares + eps), out = bf16(norm_w * (collapsed * r))). A row a block; D <= 8192 (the
+// collapsed row stages in shared memory). Producing `part` / the Sinkhorn stays with tri_hc.hcPre2, whose finish
+// recomputes out — this kernel is the A/B probe for proving the collapse bytes before the finish can be skipped.
+extern "C" __global__ void __launch_bounds__(256) tf_dsv41_hc_post_collapse_norm_w1(
+    const float* __restrict__ g, const __nv_bfloat16* x, const float* __restrict__ post,
+    const float* __restrict__ comb, const float* __restrict__ pre_in, const __nv_bfloat16* norm_w,
+    __nv_bfloat16* xout, __nv_bfloat16* out, float eps, int D) {
+    __shared__ float col[8192];
+    __shared__ float red[256];
+    const int r = blockIdx.x;
+    const float* pr = post + (size_t)r * 4;
+    const float* cr = comb + (size_t)r * 16;
+    const float* pi = pre_in + (size_t)r * 4;
+    const __nv_bfloat16* xr = x + (size_t)r * 4 * D;
+    __nv_bfloat16* orow = xout + (size_t)r * 4 * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float b = __bfloat162float(__float2bfloat16_rn(g[(size_t)r * D + d]));
+        float xv[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) xv[t] = __bfloat162float(xr[(size_t)t * D + d]);
+        float acc = 0.f;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const float m = ((cr[s] * xv[0] + cr[4 + s] * xv[1]) + cr[8 + s] * xv[2]) + cr[12 + s] * xv[3];
+            const __nv_bfloat16 hnew = __float2bfloat16_rn(pr[s] * b + m);
+            orow[(size_t)s * D + d] = hnew;
+            acc += pi[s] * __bfloat162float(hnew);
+        }
+        col[d] = acc;
+    }
+    __syncthreads();
+    float ss = 0.f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) ss += col[d] * col[d];
+    red[threadIdx.x] = ss;
+    __syncthreads();
+    for (int off = (int)blockDim.x / 2; off > 0; off >>= 1) {
+        if ((int)threadIdx.x < off) red[threadIdx.x] += red[threadIdx.x + off];
+        __syncthreads();
+    }
+    const float rr = rsqrtf(red[0] / (float)D + eps);
+    __nv_bfloat16* orr = out + (size_t)r * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x)
+        orr[d] = __float2bfloat16_rn(__bfloat162float(norm_w[d]) * (col[d] * rr));
+}
+
 // Vectorized 8-element f32 -> bf16 cast (round to nearest even) with Blackwell PDL overlap for BF16 RDMA decode gather.
 // count8 = total_elements / 8; pointers must be 16-byte aligned.
 extern "C" __global__ void __launch_bounds__(256)
