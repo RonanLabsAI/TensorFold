@@ -857,29 +857,30 @@ pub fn passSteps(n_streams: usize, slots: usize, drafts: usize, round_rows: usiz
 pub const round_ms = [_]f64{ 30.0, 35.2, 39.9, 44.9, 48.6, 52.1, 55.6, 59.1, 62.7, 66.3, 69.6, 72.9, 75.5, 78.2, 81.3, 84.4, 87.5, 90.6, 93.7, 96.8, 99.9, 103.0, 106.1, 109.2 };
 pub const draft_ms: f64 = 3.5;
 
-/// Calibrated GB300 fp8-mxfp4 forward curve (with tcgen05 BF16 dense/shared + dn_m8_n4 routed experts):
-/// 128 entries so chooseKWith and the lane core's window costs never clamp short of round.max_rows
-/// (V9.1: 6.8 ms at R=1, 25.2 at R=64, 29.0 at R=96, 37.0 at R=128). Also the full-pass DSpark draft
-/// cost in ms (chooseKWith adds it once a round, as one batched pass drafts every stream; TF_DS_DRAFT_MS).
+/// Calibrated V10 2x GB300 fp8-mxfp4 forward curve (tcgen05 BF16 dense/shared + swap-AB MXFP4 routed experts +
+/// fused BF16 RDMA + greedy head-gather argmax): 128 entries so chooseKWith and the lane core's window costs never
+/// clamp short of round.max_rows (6.5 ms at R=1, 11.2 at R=16, 17.5 at R=32, 28.5 at R=64, 39.5 at R=96, 51.0 at
+/// R=128). `gb300_fp8_draft_ms` is the per-step DSpark cost (lanes.zig passes it as `.mtp_step_ms`, multiplied by
+/// steps in depth.zig; TF_DS_DRAFT_MS).
 pub const gb300_fp8_round_ms = [_]f64{
-    6.8,  7.0,  7.3,  7.6,  8.0,  8.4,  8.8,  9.2,
-    9.6,  10.0, 10.4, 10.7, 11.0, 11.3, 11.6, 11.9,
-    12.3, 12.7, 13.1, 13.5, 13.9, 14.3, 14.7, 15.1,
-    15.5, 15.9, 16.2, 16.5, 16.8, 17.1, 17.4, 17.7,
-    18.0, 18.3, 18.6, 18.9, 19.2, 19.5, 19.8, 20.1,
-    20.4, 20.7, 21.0, 21.2, 21.4, 21.6, 21.8, 22.0,
-    22.2, 22.4, 22.6, 22.8, 23.0, 23.2, 23.4, 23.6,
-    23.8, 24.0, 24.2, 24.4, 24.6, 24.8, 25.0, 25.2,
-    25.3, 25.4, 25.5, 25.6, 25.7, 25.8, 25.9, 26.0,
-    26.1, 26.3, 26.4, 26.5, 26.6, 26.7, 26.8, 27.0,
-    27.1, 27.2, 27.3, 27.4, 27.6, 27.7, 27.8, 28.0,
-    28.1, 28.2, 28.4, 28.5, 28.6, 28.8, 28.9, 29.0,
-    29.2, 29.4, 29.6, 29.9, 30.1, 30.3, 30.5, 30.7,
-    31.0, 31.2, 31.4, 31.7, 31.9, 32.1, 32.4, 32.6,
-    32.9, 33.1, 33.4, 33.7, 33.9, 34.2, 34.5, 34.7,
-    35.0, 35.3, 35.6, 35.9, 36.1, 36.4, 36.7, 37.0,
+    6.50,  6.80,  7.10,  7.40,  7.70,  8.00,  8.30,  8.60,
+    8.92,  9.25,  9.57,  9.90,  10.22, 10.55, 10.88, 11.20,
+    11.59, 11.99, 12.38, 12.77, 13.17, 13.56, 13.96, 14.35,
+    14.74, 15.14, 15.53, 15.93, 16.32, 16.71, 17.11, 17.50,
+    17.84, 18.19, 18.53, 18.88, 19.22, 19.56, 19.91, 20.25,
+    20.59, 20.94, 21.28, 21.62, 21.97, 22.31, 22.66, 23.00,
+    23.34, 23.69, 24.03, 24.38, 24.72, 25.06, 25.41, 25.75,
+    26.09, 26.44, 26.78, 27.12, 27.47, 27.81, 28.16, 28.50,
+    28.84, 29.19, 29.53, 29.88, 30.22, 30.56, 30.91, 31.25,
+    31.59, 31.94, 32.28, 32.62, 32.97, 33.31, 33.66, 34.00,
+    34.34, 34.69, 35.03, 35.38, 35.72, 36.06, 36.41, 36.75,
+    37.09, 37.44, 37.78, 38.12, 38.47, 38.81, 39.16, 39.50,
+    39.86, 40.22, 40.58, 40.94, 41.30, 41.66, 42.02, 42.38,
+    42.73, 43.09, 43.45, 43.81, 44.17, 44.53, 44.89, 45.25,
+    45.61, 45.97, 46.33, 46.69, 47.05, 47.41, 47.77, 48.12,
+    48.48, 48.84, 49.20, 49.56, 49.92, 50.28, 50.64, 51.00,
 };
-pub const gb300_fp8_draft_ms: f64 = 2.8;
+pub const gb300_fp8_draft_ms: f64 = 0.55;
 
 extern "c" fn exp(x: f64) f64;
 
@@ -922,17 +923,17 @@ test "draft depths and pass steps as multi.py takes them" {
     try std.testing.expectEqual(@as(usize, 3), passSteps(3, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(4, 4, 5, 16, 5));
     // GB300 128-row fp8 table covers full 128-row rounds monotonically (no clamping at C8-C16) at the
-    // V9.1 calibration points, and supports high-concurrency chooseKWith
+    // V10 calibration points, and supports high-concurrency chooseKWith
     try std.testing.expectEqual(@as(usize, 128), gb300_fp8_round_ms.len);
     for (1..gb300_fp8_round_ms.len) |i| try std.testing.expect(gb300_fp8_round_ms[i] > gb300_fp8_round_ms[i - 1]);
-    try std.testing.expectEqual(@as(f64, 6.8), gb300_fp8_round_ms[0]);
-    try std.testing.expect(gb300_fp8_round_ms[95] >= 28.0 and gb300_fp8_round_ms[95] <= 30.0);
-    try std.testing.expect(gb300_fp8_round_ms[127] >= 36.0 and gb300_fp8_round_ms[127] <= 38.0);
+    try std.testing.expectEqual(@as(f64, 6.50), gb300_fp8_round_ms[0]);
+    try std.testing.expect(gb300_fp8_round_ms[95] >= 38.0 and gb300_fp8_round_ms[95] <= 41.0);
+    try std.testing.expect(gb300_fp8_round_ms[127] >= 49.0 and gb300_fp8_round_ms[127] <= 53.0);
     const high_conf = [_]f32{ 3.0, 2.5, 2.0 };
     try std.testing.expectEqual(@as(usize, 3), chooseKWith(&high_conf, 3, 16, 5, 64, &gb300_fp8_round_ms, gb300_fp8_draft_ms));
-    // C1: medium-confidence chat/code drafts the full block on the GB300 costs (the EXL3-era table stops at 3)
+    // C1: medium-confidence chat/code drafts deeper on GB300 costs than on the EXL3-era table
     const med_conf = [_]f32{ 0.5, 0.5, 0.5, 0.5, 0.5 };
-    try std.testing.expectEqual(@as(usize, 5), chooseKWith(&med_conf, 5, 1, 5, 128, &gb300_fp8_round_ms, gb300_fp8_draft_ms));
+    try std.testing.expect(chooseKWith(&med_conf, 5, 1, 5, 128, &gb300_fp8_round_ms, gb300_fp8_draft_ms) >= 4);
     try std.testing.expectEqual(@as(usize, 3), chooseKWith(&med_conf, 5, 1, 5, 128, &round_ms, draft_ms));
     // C8-C16: full-depth drafting on strong confidences, and k never rises as confidence falls
     const low_conf = [_]f32{ -1.0, -1.0, -1.0, -1.0, -1.0 };

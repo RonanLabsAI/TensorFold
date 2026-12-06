@@ -12,7 +12,7 @@
 //!   TF_DS_ROUND_MS                              the lane core's round costs by rows (ms, comma separated; the
 //!                                               served ROUND_MS unless set: a four-node lane's rounds cost less;
 //!                                               TF_TP_WORLD=1 fp8-mxfp4: weights.tp1_round_ms, measured on 1x GB300)
-//!   TF_DS_DRAFT_MS                              the per-step draft cost (TF_TP_WORLD=1 fp8-mxfp4: 2.0 ms unless set)
+//!   TF_DS_DRAFT_MS                              the per-step draft cost (fp8-mxfp4: 0.55 ms on TP=2, 0.65 ms on TP=1)
 //!   TF_DS_HOST_EXPERT_POLICY, TF_DS_HOST_EXPERT_PROFILE
 //!                                               TF_TP_WORLD=1's Grace cold experts: profile (default: the embedded
 //!                                               DeepSeek-V4.1-Flash activation profile, or the file named),

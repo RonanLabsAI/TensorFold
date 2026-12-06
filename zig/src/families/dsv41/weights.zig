@@ -80,7 +80,7 @@ pub fn hostPlan(world: u32, quant: @import("config.zig").QuantFormat, layers: us
 /// experts a layer, ROUND_ROWS 64): 9.45 ms at 1 row, 23.0 at 16, ~62 at 64 (rounds over 16 rows are drafts at C4-C16,
 /// so the core now prices them instead of seeing rows 25..64 as free under the 24-row served table).
 pub const tp1_round_ms = [_]f64{
-    9.4, 10.4, 11.1, 11.8, 12.8, 13.7, 14.6, 15.6,
+    9.4,  10.4, 11.1, 11.8, 12.8, 13.7, 14.6, 15.6,
     16.5, 17.4, 18.4, 19.3, 20.2, 21.1, 22.1, 23.0,
     23.7, 24.4, 25.1, 25.8, 26.4, 27.1, 27.8, 28.5,
     29.2, 29.9, 30.6, 31.3, 31.9, 32.6, 33.3, 34.0,
@@ -89,8 +89,8 @@ pub const tp1_round_ms = [_]f64{
     49.0, 49.9, 50.8, 51.7, 52.6, 53.5, 54.4, 55.3,
     56.1, 57.0, 57.9, 58.8, 59.7, 60.6, 61.5, 62.4,
 };
-/// Its per-step DSpark draft cost (TF_DS_DRAFT_MS unset): the sweep's best (1.0 / 2.0 / 3.5 / 6.0 ms) over C1..C16.
-pub const tp1_draft_ms: f64 = 2.0;
+/// Its per-step DSpark draft cost (TF_DS_DRAFT_MS unset; passed as `.mtp_step_ms` to lanes/depth.zig).
+pub const tp1_draft_ms: f64 = 0.65;
 
 pub fn hostExpertPolicy() HostExpertPolicy {
     if (std.c.getenv("TF_DS_HOST_EXPERT_POLICY")) |v| {
