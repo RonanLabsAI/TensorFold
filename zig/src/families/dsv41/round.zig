@@ -807,7 +807,9 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
                     try e.ops.copyRows(e.s, svis, R * 8, rd.score, R * 8, R * 8, 1);
                     break :blk rd.score;
                 };
-                try tri_index.indexScore(t, rd.iq4, idx_split.nodeKeys(k, sp.c0, id), rd.iw, vr, sp.n, rd.keys, cbase, true, rd.tmax, false, R, ih, id);
+                const sp_k = idx_split.nodeKeys(k, sp.c0, id);
+                if (e.fp8 == null or ih != 32 or id != 128 or !try fp8_linear.indexScoreDecode(e.fp8.?, e.s, rd.iq4, sp_k, rd.iw, vr, sp.n, rd.keys, cbase, true, rd.tmax, R))
+                    try tri_index.indexScore(t, rd.iq4, sp_k, rd.iw, vr, sp.n, rd.keys, cbase, true, rd.tmax, false, R, ih, id);
                 try tri_index.topKeysPruned(t, rd.keys, sp.n, rd.tmax, kk, rd.split_top, rd.pbufs, top, R, sp.n);
                 try e.ops.keysRebase(e.s, rd.split_top, kk, kk, sp.n, sp.c0, R);
                 try e.comm.allGather(rd.split_top, rd.keys, R * kk, .i64, e.s);
@@ -819,15 +821,18 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
                 if (nb > tri_index.topk_fused_max) {
                     // long buckets: each 64-key tile's maximum too; topk_select_pruned (the k best tiles, or torch's
                     // top-k of every key when there are no more tiles than k)
-                    try tri_index.indexKeys(t, rd.iq4, k, rd.iw, vis, nb, cbase, cand, c.candidate_block, rd.tmax, kk, rd.keys, R, ih, id);
+                    if (cand != null or e.fp8 == null or ih != 32 or id != 128 or !try fp8_linear.indexScoreDecode(e.fp8.?, e.s, rd.iq4, k, rd.iw, vis, nb, rd.keys, cbase, true, rd.tmax, R))
+                        try tri_index.indexKeys(t, rd.iq4, k, rd.iw, vis, nb, cbase, cand, c.candidate_block, rd.tmax, kk, rd.keys, R, ih, id);
                     try tri_index.topkSelectPruned(t, rd.keys, nb, rd.tmax, kk, vis, rd.cidx, rd.pbufs, top, R, nb);
                 } else {
-                    try tri_index.indexKeys(t, rd.iq4, k, rd.iw, vis, nb, cbase, cand, c.candidate_block, null, kk, rd.keys, R, ih, id);
+                    if (cand != null or e.fp8 == null or ih != 32 or id != 128 or !try fp8_linear.indexScoreDecode(e.fp8.?, e.s, rd.iq4, k, rd.iw, vis, nb, rd.keys, cbase, true, null, R))
+                        try tri_index.indexKeys(t, rd.iq4, k, rd.iw, vis, nb, cbase, cand, c.candidate_block, null, kk, rd.keys, R, ih, id);
                     try tri_index.topkSelect(t, rd.keys, nb, kk, vis, rd.cidx, top, R, nb);
                 }
             } else if (pow2 and li == c.candidate_source) {
                 // the candidate source: the scores, the pool from them, then their keys' top-k
-                try tri_index.indexScore(t, rd.iq4, k, rd.iw, vis, nb, rd.score, cbase, false, null, false, R, ih, id);
+                if (e.fp8 == null or ih != 32 or id != 128 or !try fp8_linear.indexScoreDecode(e.fp8.?, e.s, rd.iq4, k, rd.iw, vis, nb, rd.score, cbase, false, null, R))
+                    try tri_index.indexScore(t, rd.iq4, k, rd.iw, vis, nb, rd.score, cbase, false, null, false, R, ih, id);
                 const cb = c.candidate_block;
                 if (nb > c.candidate_blocks * cb) {
                     // _candidate_blocks: the block maxima (the newest pinned), their candidate_blocks best (ties to the

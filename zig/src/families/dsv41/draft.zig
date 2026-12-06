@@ -854,19 +854,28 @@ pub const Drafter = struct {
             .ring_rows = pool.ring,
             .parts = .{ .pm = dr.pm_, .pl = dr.pl_, .po = dr.po_ },
         };
-        try tri_attn.sparseAttn(t, attn_base);
-        if (split_h) {
-            var attn_hi = attn_base;
-            attn_hi.q = q1;
-            attn_hi.out = o1;
-            attn_hi.sink = lay.sink + hh * 4;
-            try tri_attn.sparseAttn(t, attn_hi);
-            try fp8_linear.ropeHeads(e.fp8.?, e.s, o0, rope.cos, rope.sin, pos, rd, true, R, hh, hd);
-            try fp8_linear.ropeHeads(e.fp8.?, e.s, o1, rope.cos, rope.sin, pos, rd, true, R, hh, hd);
-        } else if (c.quant == .fp8_mxfp4) {
-            try fp8_linear.ropeHeads(e.fp8.?, e.s, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
+        const use_native_attn = c.quant == .fp8_mxfp4 and e.fp8 != null and round.nativeAttnOn() and (hd == 128 or hd == 512) and hl % 16 == 0 and (!split_h or hl % 32 == 0) and (rd == 64);
+        if (use_native_attn) {
+            var attn_native = attn_base;
+            attn_native.h = hl;
+            // pass() packs bidx with stride pick_pad (16) when R > tri.decode_rows, padded with -1.
+            attn_native.n_idx = if (R > tri.decode_rows) pick_pad else dr.n;
+            try fp8_linear.sparseAttnDecodeRopeBf16(e.fp8.?, e.s, attn_native, rope.cos, rope.sin, pos, split_h);
         } else {
-            try tri_norm.ropeHeads(t, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
+            try tri_attn.sparseAttn(t, attn_base);
+            if (split_h) {
+                var attn_hi = attn_base;
+                attn_hi.q = q1;
+                attn_hi.out = o1;
+                attn_hi.sink = lay.sink + hh * 4;
+                try tri_attn.sparseAttn(t, attn_hi);
+                try fp8_linear.ropeHeads(e.fp8.?, e.s, o0, rope.cos, rope.sin, pos, rd, true, R, hh, hd);
+                try fp8_linear.ropeHeads(e.fp8.?, e.s, o1, rope.cos, rope.sin, pos, rd, true, R, hh, hd);
+            } else if (c.quant == .fp8_mxfp4) {
+                try fp8_linear.ropeHeads(e.fp8.?, e.s, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
+            } else {
+                try tri_norm.ropeHeads(t, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
+            }
         }
         // wo_ab: wo_a's inputs rotated from o's column blocks, its epilogue writing wo_b's rotated rows; wo_b (fp32)
         const uw = lay.groups * lay.wo_a[0].n;

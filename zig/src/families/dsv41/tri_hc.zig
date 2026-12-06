@@ -333,6 +333,11 @@ fn expectLog(log: *tri.Log, names: []const []const u8, wires: []const Wire) !voi
 
 test "TF_DS_NATIVE_HC takes hc_dots' main-stream pair only on its own shapes and alignment" {
     const a = stand(16); // 256-aligned, as the round arena's takes are
+    const saved = ops_mod.native_hc;
+    defer ops_mod.native_hc = saved;
+    ops_mod.native_hc = false;
+    try std.testing.expect(!nativeHcOk(2, 5120, a, a, a, a, a)); // default off
+    ops_mod.native_hc = true;
     try std.testing.expect(nativeHcOk(2, 5120, a, a, a, a, a));
     try std.testing.expect(nativeHcOk(1, 5120, a, a, a, a, a + 8));
     try std.testing.expect(!nativeHcOk(4, 5120, a, a, a, a, a)); // no native kernel past TP=2
@@ -340,9 +345,6 @@ test "TF_DS_NATIVE_HC takes hc_dots' main-stream pair only on its own shapes and
     try std.testing.expect(!nativeHcOk(2, 5120, a + 4, a, a, a, a)); // the gathered rows' float4 loads
     try std.testing.expect(!nativeHcOk(2, 5120, a, a, a, a + 2, a)); // the streams' 8-byte packs
     try std.testing.expect(!nativeHcOk(2, 5120, a, a, a, a, a + 2)); // the norm weight's packs
-    ops_mod.native_hc = false;
-    defer ops_mod.native_hc = true;
-    try std.testing.expect(!nativeHcOk(2, 5120, a, a, a, a, a)); // TF_DS_NATIVE_HC=0
 }
 
 test "hc_pre2 and hc_pre_pf launch in kernels.py's order, each kernel on the streams kernels.py gives it" {

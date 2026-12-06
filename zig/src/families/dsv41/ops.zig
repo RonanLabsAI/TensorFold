@@ -33,10 +33,10 @@ pub var qkv_fuse: bool = true;
 /// TF_DS_ABSORB_FUSE (resolved at Ops.load; default on): DSpark absorb's per-stage kv norm-ropes as
 /// kvNormRopeMulti (one PDL launch) instead of a launch a stage. TF_DS_ABSORB_FUSE=0 restores the loop.
 pub var absorb_fuse: bool = true;
-/// TF_DS_NATIVE_HC (resolved at Ops.load; default on): the hc_dots main-stream pair (_hc_post_only, then the
+/// TF_DS_NATIVE_HC (resolved at Ops.load; opt-in =1, default off): the hc_dots main-stream pair (_hc_post_only, then the
 /// deferred _hc_finish_s collapse) as hcPostCollapseNorm (one native PDL launch), and a standalone post as
-/// hcPostNative, at world > 1. TF_DS_NATIVE_HC=0 restores the Triton launches bit for bit.
-pub var native_hc: bool = true;
+/// hcPostNative, at world > 1. Default off because single-block-per-row loses SM occupancy vs 8-block _hc_post_only at low R.
+pub var native_hc: bool = false;
 
 /// A fuse switch's value: unset or anything but a leading "0" is on (the switches above read the same way).
 fn fuseFlag(text: ?[]const u8) bool {
