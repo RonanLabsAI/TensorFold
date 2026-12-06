@@ -28,7 +28,12 @@ pub const Layer = struct { index: u32, attn_hc: Hc, ffn_hc: Hc, in_norm: u64, po
 pub const Mtp = struct { enorm: u64, hnorm: u64, eh: u64, norm: u64, layer: Layer, draft: q4.Q4 };
 
 /// The kernels a load runs: affine4_pack's tf_pack_dense, and for the MTP head the quantizers and the 4-bit tiling.
-pub const Tools = struct { pack_dense: cuda.Function, quant: ?*const quant.Kernels = null, q4: ?*const q4.Kernels = null };
+pub const Tools = struct {
+    pack_dense: cuda.Function,
+    quant: ?*const quant.Kernels = null,
+    q4: ?*const q4.Kernels = null,
+    parallel_pack: bool = false,
+};
 
 /// A loaded tensor by the Python family's attribute path, for digests against its weights.
 pub const Named = struct { name: []u8, ptr: u64, len: usize };
@@ -67,6 +72,30 @@ fn toBf16(v: f32) u16 {
     if (std.math.isNan(v)) return @intCast((b >> 16) | 0x40);
     return @intCast((b + 0x7fff + ((b >> 16) & 1)) >> 16);
 }
+
+const ExpertPack = struct {
+    linears: [3]core.nvfp4.Linear,
+    up: []u32,
+    down: []u32,
+};
+
+const ExpertPackPool = struct {
+    jobs: []const ExpertPack,
+    dims: usize,
+    width: usize,
+    next: std.atomic.Value(usize) = .init(0),
+
+    fn run(p: *ExpertPackPool) void {
+        while (true) {
+            const i = p.next.fetchAdd(1, .monotonic);
+            if (i >= p.jobs.len) return;
+            const job = p.jobs[i];
+            const gate, const up, const down = job.linears;
+            X.packGateUp(job.up, .{ gate.codes, gate.scales }, .{ up.codes, up.scales }, p.width, p.dims);
+            X.packOne(job.down, down.codes, down.scales, p.dims, p.width);
+        }
+    }
+};
 
 const Loader = struct {
     gpa: std.mem.Allocator,
@@ -333,6 +362,36 @@ const Loader = struct {
         }
     }
 
+    fn expert(L: *Loader, i: u32, e: usize) ![3]core.nvfp4.Linear {
+        var ls: [3]core.nvfp4.Linear = undefined;
+        inline for (.{ "gate_proj", "up_proj", "down_proj" }, 0..) |proj, m| {
+            const name = try std.fmt.bufPrint(&L.name_buf, prefix ++ "layers.{d}.mlp.experts.{d}." ++ proj, .{ i, e });
+            ls[m] = try core.nvfp4.Linear.read(L.ck, name);
+        }
+        return ls;
+    }
+
+    /// Read checkpoint metadata on the calling thread. Workers only access mapped bytes and disjoint output slices.
+    fn packExperts(L: *Loader, i: u32, up: []u32, down: []u32, up_scale: []f32, down_scale: []f32, up_len: usize, down_len: usize) !void {
+        const c = &L.w.config;
+        const jobs = try L.gpa.alloc(ExpertPack, c.experts);
+        defer L.gpa.free(jobs);
+        for (jobs, 0..) |*job, e| {
+            const ls = try L.expert(i, e);
+            if (ls[0].n != c.moe_inter or ls[1].n != c.moe_inter or ls[2].n != c.hidden or
+                ls[0].k != c.hidden or ls[1].k != c.hidden or ls[2].k != c.moe_inter) return error.UnexpectedTensor;
+            job.* = .{ .linears = ls, .up = up[e * up_len ..][0..up_len], .down = down[e * down_len ..][0..down_len] };
+            up_scale[e * 2] = ls[0].global;
+            up_scale[e * 2 + 1] = ls[1].global;
+            down_scale[e] = ls[2].global;
+        }
+        var pool: ExpertPackPool = .{ .jobs = jobs, .dims = c.hidden, .width = c.moe_inter };
+        var workers: [7]?std.Thread = undefined;
+        for (&workers) |*w| w.* = std.Thread.spawn(.{}, ExpertPackPool.run, .{&pool}) catch null;
+        pool.run();
+        for (workers) |worker| if (worker) |w| w.join();
+    }
+
     /// weights.load's moe(i) on NVFP4: router and bias, routed experts as Experts4, the BF16 shared expert's share.
     fn moeLayer(L: *Loader, i: u32) !moe.Layer {
         const c = &L.w.config;
@@ -358,12 +417,10 @@ const Loader = struct {
         defer L.gpa.free(codes);
         const scales = try L.gpa.alloc(u8, d * ni / 16);
         defer L.gpa.free(scales);
-        if (i == c.layers) try L.quantizedExperts(i, up, down, up_scale, down_scale) else for (0..count) |e| {
-            var ls: [3]core.nvfp4.Linear = undefined;
-            inline for (.{ "gate_proj", "up_proj", "down_proj" }, 0..) |proj, m| {
-                const name = try std.fmt.bufPrint(&L.name_buf, prefix ++ "layers.{d}.mlp.experts.{d}." ++ proj, .{ i, e });
-                ls[m] = try core.nvfp4.Linear.read(L.ck, name);
-            }
+        if (i == c.layers) try L.quantizedExperts(i, up, down, up_scale, down_scale) else if (L.tools.parallel_pack and cut.lo == 0 and ni == c.moe_inter)
+            try L.packExperts(i, up, down, up_scale, down_scale, up_len, down_len)
+        else for (0..count) |e| {
+            const ls = try L.expert(i, e);
             // gate and up: the rank's rows; down: every row, the rank's columns
             const gate = .{ ls[0].codes[cut.lo * d / 2 ..][0 .. ni * d / 2], ls[0].scales[cut.lo * d / 16 ..][0 .. ni * d / 16] };
             const upm = .{ ls[1].codes[cut.lo * d / 2 ..][0 .. ni * d / 2], ls[1].scales[cut.lo * d / 16 ..][0 .. ni * d / 16] };

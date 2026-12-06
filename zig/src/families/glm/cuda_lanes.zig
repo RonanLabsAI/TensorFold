@@ -59,17 +59,20 @@ pub const Lanes = struct {
     /// Round loop facts: windows up to max_rows, drafts with the head loaded, shared windows unless TF_GLM_SHARED=0.
     pub fn facts(self: *const Lanes) lanes.Model {
         const drafting = self.x.e.mtp;
-        const sharing = drafting and !self.alone;
+        const shared_buffers = if (!self.alone) self.x.e.bs else null;
+        const sharing = shared_buffers != null;
         return .{
-            .exact_width = if (drafting) max_rows else 1,
+            // The lane core requires an exact width of at least two to share even single-token windows.
+            .exact_width = if (drafting or sharing) max_rows else 1,
             .gpu_tokens = false,
             .mtp = drafting,
             .speculate = drafting,
             .speculate_early = false,
             .drafts = engine.max_drafts,
             .hidden_rows = sharing,
-            .batch_rows = if (sharing) engine.shared_rows else 0,
-            .max_streams = if (sharing) engine.max_shared else 1,
+            .batch_rows = if (shared_buffers) |b| @intCast(b.rows) else 0,
+            .max_streams = if (sharing) self.x.e.sharedStreams() else 1,
+            .draft_streams = sharing and drafting and self.x.e.batch_mtp,
         };
     }
 
@@ -266,6 +269,7 @@ pub const Lanes = struct {
     fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
         const self = of(ptr);
         if (!self.x.e.mtp) return error.NoDraftHead;
+        if (requests.len > 1 and self.x.e.batch_mtp) return self.draftShared(requests);
         for (requests) |r| {
             const l = try self.bind(r.stream, if (r.rows) |rows| rows.len else null);
             if (r.position != self.x.e.pos() + 1) return error.PositionMismatch;
@@ -280,6 +284,21 @@ pub const Lanes = struct {
             }
             l.held_n = depth;
         }
+    }
+
+    fn draftShared(self: *Lanes, requests: []const be.DraftRequest) !void {
+        if (requests.len > engine.max_shared) return error.WindowTooWide;
+        var parts: [engine.max_shared]engine.DraftPart = undefined;
+        for (requests, parts[0..requests.len]) |r, *p| {
+            const rows = r.rows orelse return error.NoKeptRows;
+            if (r.lanes != null) return error.TreesNotBuilt;
+            for (rows, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
+            const l = try self.bind(r.stream, rows.len);
+            if (r.position != self.x.e.pos() + 1) return error.PositionMismatch;
+            l.held_n = @min(r.depth, engine.max_drafts);
+            p.* = .{ .slot = l.slot, .follow = r.follow[0..rows.len], .out = l.held[0..l.held_n] };
+        }
+        try self.x.e.draftShared(parts[0..requests.len]);
     }
 
     /// The stream left the rounds: its sequence is freed on every rank (slot 0 stays for the next stream).

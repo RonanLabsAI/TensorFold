@@ -156,7 +156,7 @@ pub const Forward = struct {
     ranks: []const Rank, // every rank of a local check, or this process's one
     exchange: Exchange,
     kda_wide: bool = true, // TF_GLM_KDA_DECODE_WIDE (the Python family's default): decode windows on KDA's three-kernel chain
-    pieces: ?*const Pieces = null, // a prompt chunk's exchanges in row pieces on a second stream (null: whole)
+    pieces: ?*const Pieces = null, // a prompt chunk's exchanges or decode's shared expert on a second stream
     split: bool = true, // TF_GLM_PREFILL_REDUCE=split (the default with send/recv): each rank glues its own rows
 
     pub fn set(f: *const Forward) glue.Set {
@@ -237,6 +237,9 @@ pub const Forward = struct {
                 if (out) |o| try mlp.fill(f.mlpKernels(), f.stream, m, b.dense, 0, rows, b.prefill, o);
             },
             .moe => |m| {
+                if (!b.prefill) if (f.pieces) |p| if (out) |o| {
+                    return moe.overlap(f.moeKernels(), f.stream, p.side, p.filled[0], p.gathered[0], m, b.moe, b.normed, c.hidden, rows, o);
+                };
                 try moe.body(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, b.prefill);
                 if (out) |o| try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, 0, rows, b.prefill, o);
             },
@@ -503,22 +506,33 @@ pub const Forward = struct {
         const n = ids.len;
         const c = &f.ranks[0].w.config;
         const D: usize = c.hidden;
-        for (f.ranks, hidden) |r, h| {
-            if (r.w.mtp == null) return error.NoMtpHead;
-            if (n == 0 or n > r.b.rows) return error.BadWindow;
-            if (r.st.mtp_len + n > r.st.capacity) return error.PastCapacity;
-            try f.d.check(f.d.api.cuMemcpyHtoDAsync_v2(r.b.ids, ids.ptr, n * 4, f.stream.handle), "cuMemcpyHtoDAsync");
-            if (h != r.b.hin) try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(r.b.hin, h, n * D * 2, f.stream.handle), "cuMemcpyDtoDAsync");
-            const m = r.w.mtp.?;
+        for (f.ranks, 0..) |r, rank| {
+            const m = r.w.mtp orelse return error.NoMtpHead;
             const b = r.b;
+            const solo = [_]Seg{.{ .st = r.st, .row0 = 0, .rows = n }};
+            const segs = if (r.segs.len > 0) r.segs else &solo;
+            const sources = if (r.segs.len > 0) hidden else hidden[rank..][0..1];
+            if (n == 0 or n > r.b.rows) return error.BadWindow;
+            try f.d.check(f.d.api.cuMemcpyHtoDAsync_v2(r.b.ids, ids.ptr, n * 4, f.stream.handle), "cuMemcpyHtoDAsync");
+            for (segs, sources) |g, h| {
+                if (g.st.mtp_len + g.rows > g.st.capacity) return error.PastCapacity;
+                const at = b.hin + g.row0 * D * 2;
+                if (h != at) try f.copy(f.stream, at, h, g.rows * D * 2);
+            }
             try glue.embedB16(f.set(), f.stream, b.ids, r.w.embed, b.me, n, D, 1);
-            if (r.st.mtp_len == 0) try f.d.check(f.d.api.cuMemsetD8Async(b.me, 0, D * 2, f.stream.handle), "cuMemsetD8Async"); // position 0's embedding is zeroed
+            for (segs) |g| {
+                if (g.st.mtp_len == 0) try f.d.check(f.d.api.cuMemsetD8Async(b.me + g.row0 * D * 2, 0, D * 2, f.stream.handle), "cuMemsetD8Async");
+            }
             try glue.rmsnorm(f.set(), f.stream, b.me, D, m.enorm, b.mcat, 2 * D, null, c.eps, n, D);
             try glue.rmsnorm(f.set(), f.stream, b.hin, D, m.hnorm, b.mcat + D * 2, 2 * D, null, c.eps, n, D);
             try b16.matmul(f.set(), f.stream, b.mcat, 2 * D, m.eh, b.mx, b.kda.mm_part, n, D, 2 * D, false);
             try glue.rmsnorm(f.set(), f.stream, b.mx, D, m.layer.in_norm, b.normed, D, b.xs, c.eps, n, D);
-            const nch = @min(latent.chunksFor(r.st.mtp_len + n), b.nch);
-            try dsa_block.block(.{ .set = f.set(), .ops = f.m.ops() }, f.stream, m.layer.mixer.mla, r.st.mtp_caches, b.dsa, b.normed, D, n, r.st.mtp_pos_dev, r.st.mtp_len, nch, b.part_rows, slot(r, n));
+            if (r.segs.len > 0) {
+                try shared.attention(f, r, m.layer.mixer.mla, n, slot(r, n), true, 0);
+            } else {
+                const nch = @min(latent.chunksFor(r.st.mtp_len + n), b.nch);
+                try dsa_block.block(.{ .set = f.set(), .ops = f.m.ops() }, f.stream, m.layer.mixer.mla, r.st.mtp_caches, b.dsa, b.normed, D, n, r.st.mtp_pos_dev, r.st.mtp_len, nch, b.part_rows, slot(r, n));
+            }
         }
         try f.gather(n);
         for (f.ranks) |r| {
@@ -533,8 +547,18 @@ pub const Forward = struct {
             const m = r.w.mtp.?;
             const b = r.b;
             try glue.residualAdd(f.set(), f.stream, b.mx, b.mx, b.gathered, n, D, r.w.share.world);
-            try glue.rmsnorm(f.set(), f.stream, b.mx + (n - 1) * D * 2, D, m.norm, b.fnormed, D, b.fxs, c.eps, 1, D);
-            if (!b.prefill) try q4.matmul(&f.m.q4, f.stream, b.fnormed, D, b.fxs, m.draft, b.logits, 1);
+            var last = b.mx + (n - 1) * D * 2;
+            var output = b.fnormed;
+            const picks = @max(1, r.segs.len);
+            if (r.segs.len > 0) {
+                for (r.segs, 0..) |g, i| {
+                    try f.copy(f.stream, b.hin + i * D * 2, b.mx + (g.row0 + g.rows - 1) * D * 2, D * 2);
+                }
+                last = b.hin;
+                output = b.me; // preserve the target window's final-normalized rows in b.fnormed
+            }
+            try glue.rmsnorm(f.set(), f.stream, last, D, m.norm, output, D, b.fxs, c.eps, picks, D);
+            if (!b.prefill) try q4.matmul(&f.m.q4, f.stream, output, D, b.fxs, m.draft, b.logits, picks);
         }
     }
 

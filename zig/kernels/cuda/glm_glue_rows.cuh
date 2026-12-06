@@ -114,8 +114,9 @@ extern "C" __global__ void tf_glm_hc_post(const __nv_bfloat16* x, __nv_bfloat16*
 }
 
 // glue._combine: fp32 sum over slots in order of y[r][k] wts[r][k] (fma from 0), y fp32 or bf16, 8 columns a thread.
-extern "C" __global__ void tf_glm_combine(
-        const void* y, int y_f32, const float* wts, float* out, int64_t d, int slots) {
+template <bool SHARED>
+__device__ __forceinline__ void glm_combine(
+        const void* y, int y_f32, const float* shared, const float* wts, float* out, int64_t d, int slots) {
   const int64_t c = glm_glue::col8();
   if (c >= d) return;
   const int64_t r = blockIdx.x;
@@ -123,7 +124,9 @@ extern "C" __global__ void tf_glm_combine(
   for (int k = 0; k < slots; ++k) {
     const int64_t i = (r * slots + k) * d + c;
     float v[8];
-    if (y_f32)
+    if (SHARED && k == slots - 1)
+      glm_glue::ld8(shared + r * d + c, v);
+    else if (y_f32)
       glm_glue::ld8(static_cast<const float*>(y) + i, v);
     else
       glm_glue::ld8(static_cast<const __nv_bfloat16*>(y) + i, v);
@@ -133,6 +136,16 @@ extern "C" __global__ void tf_glm_combine(
   float* o = out + r * d + c;
   *reinterpret_cast<float4*>(o) = make_float4(a[0], a[1], a[2], a[3]);
   *reinterpret_cast<float4*>(o + 4) = make_float4(a[4], a[5], a[6], a[7]);
+}
+
+extern "C" __global__ void tf_glm_combine(
+        const void* y, int y_f32, const float* wts, float* out, int64_t d, int slots) {
+  glm_combine<false>(y, y_f32, nullptr, wts, out, d, slots);
+}
+
+extern "C" __global__ void tf_glm_combine_shared(
+        const float* y, const float* shared, const float* wts, float* out, int64_t d, int slots) {
+  glm_combine<true>(y, 1, shared, wts, out, d, slots);
 }
 
 // glue._router_sum and qmm._reduce: ks slices of `total` fp32 added in order (fp32 or bf16 out), 8 values a thread.
@@ -191,12 +204,14 @@ extern "C" __global__ void tf_glm_conv_shift(__nv_bfloat16* conv, const __nv_bfl
   for (int j = 0; j < 3; ++j) conv[l * conv_layer + j * c + k] = v[j];
 }
 
-// decode.sample_rows' greedy pick, as the host scan: first max of n bf16 logits, NaN never wins; out fp32 bits, lo+id.
+// First max of n bf16 logits per row, NaN never wins; out fp32 bits, lo+id.
 extern "C" __global__ void __launch_bounds__(1024) tf_glm_top1(const unsigned short* logits, int64_t n, unsigned lo,
                                                                 unsigned* out) {
   __shared__ float sv[1024];
   __shared__ unsigned si[1024];
   const int t = threadIdx.x;
+  logits += static_cast<int64_t>(blockIdx.x) * n;
+  out += static_cast<int64_t>(blockIdx.x) * 2;
   float top = -__int_as_float(0x7f800000);
   unsigned best = 0xffffffffu;
   for (int64_t i = t; i < n; i += 1024) {

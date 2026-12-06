@@ -16,6 +16,9 @@ pub const Options = struct {
     capacity: usize, // tokens a sequence holds
     mtp: bool, // load the MTP head (drafts)
     settings: ranks.Settings,
+    gb300_opt: bool = false,
+    overlap_moe: bool = false,
+    batch_mtp: bool = false,
 };
 
 /// Rank 0's own word on its request (cancelled or not); the other ranks have none and hear rank 0's.
@@ -27,12 +30,16 @@ pub const max_drafts = 3;
 /// A prompt pass's chunk rows (decode.prefill's).
 pub const prompt_rows = fw.prefill_rows;
 
-/// A shared verify's max rows and streams: under hc_pre's 64-row block change, 8 streams of 4 rows.
-pub const shared_rows = 32;
-pub const max_shared = 8;
+/// A shared verify can hold 16 streams of 4 rows on one GB300.
+pub const max_shared = 16;
+pub const shared_rows = max_shared * (1 + max_drafts);
+const legacy_max_shared = 8;
 
 /// One stream's window of a shared verify: its slot, its ids, and its drawn tokens.
 pub const Part = struct { slot: u32, ids: []const u32, out: []u32 };
+
+/// Kept target rows' following tokens and room for the next draft chain.
+pub const DraftPart = struct { slot: u32, follow: []const u32, out: []u32 };
 
 /// A kept prompt state as the prompt cache holds it: the id every rank keeps its own copy under, and its position.
 pub const Kept = struct { id: u64, at: u32 };
@@ -71,7 +78,7 @@ pub const Engine = struct {
     bp: fw.Buffers, // prompt chunks
     bd: fw.Buffers, // verify windows
     bm: fw.Buffers, // the MTP head's rows
-    bs: ?fw.Buffers = null, // shared verify windows (with the MTP head, as the lane core shares only then)
+    bs: ?fw.Buffers = null, // shared verify windows
     hold: cuda.DeviceBuffer, // the prompt's last row's hidden (decode's e.last_hidden), the first draft's source
     pairs: cuda.DeviceBuffer, // every rank's (value, id) of a greedy draw
     smp: sampler.Sampler,
@@ -80,6 +87,9 @@ pub const Engine = struct {
     slot: u32 = 0,
     capacity: usize,
     mtp: bool,
+    gb300_opt: bool = false, // single-rank GB300 dispatch, TF_GLM_GB300_OPT=0 restores the old path
+    overlap_moe: bool = false,
+    batch_mtp: bool = false,
     heat_gate: heat.Gate, // upstream's bands (off unless set), read before each prompt chunk on the gathered maximum
     shared_buf: cuda.DeviceBuffer, // one f64 every rank all-reduces to its maximum
     snaps: std.AutoHashMapUnmanaged(u64, Snap) = .empty, // kept prompt states by id (the same ids on every rank)
@@ -130,7 +140,12 @@ pub const Engine = struct {
         const layers = try a.alloc(u32, if (o.settings.layers > 0) o.settings.layers else c.layers);
         for (layers, 0..) |*l, i| l.* = @intCast(i);
         e.* = .{ .gpa = gpa, .io = io, .heat_gate = .{ .bands = o.settings.heat, .root = heatRoot() }, .shared_buf = undefined, .d = d, .c = c, .share = share, .spans = spans, .lib = lib, .comm = comm, .settings = o.settings, .m = m, .stream = stream, .pieces = pieces, .w = undefined, .capacity = o.capacity, .bp = undefined, .bd = undefined, .bm = undefined, .hold = undefined, .pairs = undefined, .smp = undefined, .mtp = o.mtp };
-        e.w = try weights.load(gpa, io, d, stream, e.m.tools(), checkpoint, c, share, layers, o.mtp);
+        e.gb300_opt = o.gb300_opt;
+        e.overlap_moe = o.overlap_moe;
+        e.batch_mtp = o.batch_mtp;
+        var tools = e.m.tools();
+        tools.parallel_pack = e.gb300_opt;
+        e.w = try weights.load(gpa, io, d, stream, tools, checkpoint, c, share, layers, o.mtp);
         errdefer e.w.deinit();
         try e.bind(0);
         errdefer {
@@ -143,11 +158,14 @@ pub const Engine = struct {
         errdefer e.bd.deinit();
         e.bm = try fw.Buffers.init(d, &e.w, fw.window_rows, false, o.capacity);
         errdefer e.bm.deinit();
-        if (o.mtp) e.bs = try fw.Buffers.initShared(d, &e.w, shared_rows, o.capacity);
+        if (o.mtp or e.gb300_opt) {
+            const rows = e.sharedStreams() * @as(usize, if (o.mtp) 1 + max_drafts else 1);
+            e.bs = try fw.Buffers.initShared(d, &e.w, rows, o.capacity);
+        }
         errdefer if (e.bs) |*b| b.deinit();
         e.hold = try cuda.DeviceBuffer.alloc(d, c.hidden * 2);
         errdefer e.hold.free();
-        e.pairs = try cuda.DeviceBuffer.alloc(d, 8 * world);
+        e.pairs = try cuda.DeviceBuffer.alloc(d, 8 * (if (e.gb300_opt) shared_rows else world));
         errdefer e.pairs.free();
         e.smp = try sampler.Sampler.init(d, c.vocab, fw.window_rows);
         errdefer e.smp.deinit();
@@ -182,12 +200,13 @@ pub const Engine = struct {
     }
 
     fn exchange(e: *const Engine) fw.Exchange {
+        if (e.gb300_opt) return .local;
         return .{ .nccl = .{ .lib = e.lib, .comm = e.comm } };
     }
 
     fn view(e: *Engine, b: *fw.Buffers, out: *[1]fw.Rank) fw.Forward {
         out.* = .{.{ .w = &e.w, .st = &e.cur.st, .b = b }};
-        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = if (b == &e.bp) &e.pieces else null, .split = e.settings.split, .kda_wide = e.settings.kda_wide };
+        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = if (b == &e.bp or e.overlap_moe) &e.pieces else null, .split = e.settings.split, .kda_wide = e.settings.kda_wide };
     }
 
     /// Binds slot `slot`'s sequence for the steps that follow, making it (a zeroed state) on first use.
@@ -404,26 +423,38 @@ pub const Engine = struct {
     /// Several streams' windows in one forward: shared row ops, per-part attention and KDA.
     pub fn verifyShared(e: *Engine, parts: []const Part) !void {
         const b = if (e.bs) |*x| x else return error.NoSharedWindows;
-        if (parts.len == 0 or parts.len > max_shared) return error.WindowTooWide;
+        if (parts.len == 0 or parts.len > e.sharedStreams()) return error.WindowTooWide;
         var segs: [max_shared]fw.Seg = undefined;
         var ids: [shared_rows]u32 = undefined;
         var rows: usize = 0;
+        var all_greedy = e.gb300_opt;
         for (parts, 0..) |p, i| {
-            if (p.ids.len == 0 or p.ids.len > fw.window_rows or rows + p.ids.len > shared_rows) return error.WindowTooWide;
+            if (p.ids.len == 0 or p.ids.len > fw.window_rows or rows + p.ids.len > b.rows) return error.WindowTooWide;
             for (parts[0..i]) |q| if (q.slot == p.slot) return error.SlotTwice;
             try e.bind(p.slot);
             segs[i] = .{ .st = &e.cur.st, .row0 = rows, .rows = p.ids.len };
+            all_greedy = all_greedy and e.cur.sampling == null;
             @memcpy(ids[rows..][0..p.ids.len], p.ids);
             rows += p.ids.len;
         }
         var one: [1]fw.Rank = .{.{ .w = &e.w, .st = segs[0].st, .b = b, .segs = segs[0..parts.len] }};
-        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .kda_wide = e.settings.kda_wide };
+        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = if (e.overlap_moe) &e.pieces else null, .split = e.settings.split, .kda_wide = e.settings.kda_wide };
         try f.run(@ptrCast(ids[0..rows]));
+        var picked: [shared_rows]u32 = undefined;
+        if (all_greedy) try e.greedyLocal(b.logits, picked[0..rows]);
         for (parts, segs[0..parts.len]) |p, g| {
             try e.bind(p.slot);
             e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
-            try e.draw(b.logits + g.row0 * e.share.vocab.len() * 2, g.rows, g.st.pos + 1, p.out);
+            if (all_greedy) {
+                @memcpy(p.out[0..g.rows], picked[g.row0..][0..g.rows]);
+            } else {
+                try e.draw(b.logits + g.row0 * e.share.vocab.len() * 2, g.rows, g.st.pos + 1, p.out);
+            }
         }
+    }
+
+    pub fn sharedStreams(e: *const Engine) u32 {
+        return if (e.gb300_opt) max_shared else legacy_max_shared;
     }
 
     /// forward.commit of the last window's first `n` rows (the KDA replay when fewer than it ran).
@@ -460,22 +491,98 @@ pub const Engine = struct {
         }
     }
 
+    /// Absorb each stream's kept target rows, then advance every active MTP chain together at each depth.
+    pub fn draftShared(e: *Engine, parts: []const DraftPart) !void {
+        const b = if (e.bs) |*x| x else return error.NoSharedWindows;
+        if (!e.mtp or !e.batch_mtp) return error.NoDraftHead;
+        if (parts.len < 2 or parts.len > max_shared) return error.WindowTooWide;
+        const D = e.c.hidden;
+        var seqs: [max_shared]*Seq = undefined;
+        var all_greedy = true;
+        for (parts, seqs[0..parts.len]) |p, *seq| {
+            if (p.follow.len == 0 or p.follow.len > 1 + max_drafts or p.out.len > max_drafts) return error.WindowTooWide;
+            try e.bind(p.slot);
+            seq.* = e.cur;
+            all_greedy = all_greedy and e.cur.sampling == null;
+            try e.cur.st.setMtpLen(e.stream, e.cur.st.mtp_len - e.cur.in_head);
+            e.cur.in_head = 0;
+        }
+
+        var previous: [max_shared]usize = undefined;
+        for (0..max_drafts) |level| {
+            var segs: [max_shared]fw.Seg = undefined;
+            var hidden: [max_shared]u64 = undefined;
+            var active: [max_shared]usize = undefined;
+            var ids: [shared_rows]u32 = undefined;
+            var count: usize = 0;
+            var rows: usize = 0;
+            for (parts, seqs[0..parts.len], 0..) |p, seq, i| {
+                if (level > 0 and p.out.len <= level) continue;
+                const tokens = if (level == 0) p.follow else p.out[level - 1 ..][0..1];
+                segs[count] = .{ .st = &seq.st, .row0 = rows, .rows = tokens.len };
+                hidden[count] = if (level == 0) seq.rows_at else b.me + previous[i] * D * 2;
+                active[count] = i;
+                previous[i] = count;
+                @memcpy(ids[rows..][0..tokens.len], tokens);
+                rows += tokens.len;
+                count += 1;
+            }
+            if (count == 0) break;
+            var one: [1]fw.Rank = undefined;
+            const f = e.view(b, &one);
+            one[0].segs = segs[0..count];
+            try f.mtp(@ptrCast(ids[0..rows]), hidden[0..count]);
+
+            for (active[0..count], segs[0..count]) |i, g| {
+                try g.st.setMtpLen(e.stream, g.st.mtp_len + g.rows);
+                if (level > 0) seqs[i].in_head += 1;
+            }
+            var picked: [max_shared]u32 = undefined;
+            if (all_greedy) try e.greedyLocal(b.logits, picked[0..count]);
+            for (active[0..count], 0..) |i, j| {
+                const p = parts[i];
+                if (p.out.len <= level) continue;
+                if (all_greedy) {
+                    p.out[level] = picked[j];
+                } else {
+                    try e.bind(p.slot);
+                    try e.draw(b.logits + j * e.share.vocab.len() * 2, 1, e.cur.st.pos + 1 + level, p.out[level..][0..1]);
+                }
+            }
+        }
+    }
+
     /// `rows` logits rows of this rank's vocabulary -> the tokens at positions first, first + 1, ...
     fn draw(e: *Engine, logits: u64, rows: usize, first: u64, out: []u32) !void {
         if (e.cur.sampling) |s| return e.smp.draw(e.stream, e.exchange(), e.spans, &.{.{ .rank = e.share.rank, .logits = logits }}, rows, first, sampler.rule(s), out);
+        if (e.gb300_opt) return e.greedyLocal(logits, out[0..rows]);
         for (0..rows) |r| out[r] = try e.greedy(logits + r * e.share.vocab.len() * 2);
+    }
+
+    /// One top-1 block per row and one readback for the whole single-rank window.
+    fn greedyLocal(e: *Engine, logits: u64, out: []u32) !void {
+        try e.launchTop1(logits, e.pairs.ptr, out.len);
+        try e.stream.synchronize();
+        var pairs: [shared_rows][2]u32 = undefined;
+        try e.pairs.download(0, std.mem.sliceAsBytes(pairs[0..out.len]));
+        for (out, pairs[0..out.len]) |*dst, pair| dst.* = pair[1];
+    }
+
+    fn launchTop1(e: *Engine, logits: u64, dst: u64, rows: usize) !void {
+        var a: cuda.Args = .{};
+        a.add(logits);
+        a.add(@as(i64, @intCast(e.share.vocab.len())));
+        a.add(@as(u32, @intCast(e.share.vocab.lo)));
+        a.add(dst);
+        try cuda.launch.launch(e.m.glue.top1, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, e.stream, &a);
     }
 
     /// decode.sample_rows' greedy pick: per-rank top-1 (tf_glm_top1), all-gathered, largest value then lowest id.
     fn greedy(e: *Engine, logits: u64) !u32 {
         const world = e.share.world;
-        var a: cuda.Args = .{};
-        a.add(logits);
-        a.add(@as(i64, @intCast(e.share.vocab.len())));
-        a.add(@as(u32, @intCast(e.share.vocab.lo)));
-        a.add(e.pairs.ptr + e.share.rank * 8);
-        try cuda.launch.launch(e.m.glue.top1, .{ .grid = .{ .x = 1 }, .block = .{ .x = 1024 } }, e.stream, &a);
-        try e.lib.check(e.lib.api.ncclAllGather(e.pairs.ptr + e.share.rank * 8, e.pairs.ptr, 2, .u32, e.comm, e.stream.handle), "ncclAllGather");
+        const local = e.pairs.ptr + e.share.rank * 8;
+        try e.launchTop1(logits, local, 1);
+        try e.lib.check(e.lib.api.ncclAllGather(local, e.pairs.ptr, 2, .u32, e.comm, e.stream.handle), "ncclAllGather");
         try e.stream.synchronize();
         var all: [ranks.max_world][2]u32 = undefined; // Engine.init refuses a larger world
         try e.d.check(e.d.api.cuMemcpyDtoH_v2(&all, e.pairs.ptr, world * 8), "cuMemcpyDtoH");

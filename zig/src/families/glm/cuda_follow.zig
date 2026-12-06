@@ -109,6 +109,7 @@ pub const Leader = struct {
 
     /// The step on the bound stream's sequence (its slot) to every rank.
     fn send(x: Leader, h: Header, ids: []const u32) !void {
+        if (x.e.gb300_opt) return;
         var hh = h;
         hh.slot = x.e.slot;
         try x.link.send(x.e.m.glue.put_words, hh, ids);

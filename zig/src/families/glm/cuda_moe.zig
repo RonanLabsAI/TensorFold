@@ -60,17 +60,36 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
 
 /// moe_block's fill of rows lo..hi: shared expert into the last slot, slot sum into out fp32 (any range, same bits).
 pub fn fill(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize, prompt: bool, out: u64) !void {
+    try shared(k, stream, l, s, x, x_stride, lo, hi);
     const d = l.routed.dims;
     const slots = l.top_k + 1;
     const n = hi - lo;
     const eb: usize = if (prompt) 2 else 4; // the slot rows: bf16 in a prompt chunk
-    try b16.matmul(k.set, stream, x + lo * x_stride * 2, x_stride, l.shared_gu, s.sgu + lo * 2 * l.shared * 2, s.mm_part, n, 2 * l.shared, d, false);
-    try glue.swiglu(k.set, stream, s.sgu + lo * 2 * l.shared * 2, s.sact + lo * l.shared * 2, s.sxs + lo * (l.shared / 64) * 4, l.routed.limit, n, l.shared);
-    try b16.matmul(k.set, stream, s.sact + lo * l.shared * 2, l.shared, l.shared_down, s.sy + lo * d * 4, s.mm_part, n, d, l.shared, true);
     var a: cuda.Args = .{};
     a.add(s.sy + lo * d * 4);
     a.add(s.ey + lo * slots * d * eb);
     for ([_]usize{ n, d, slots, l.top_k, @intFromBool(prompt) }) |v| a.add(@as(c_int, @intCast(v)));
     try cuda.launch.launch(k.put_slot, .{ .grid = .{ .x = @intCast((n * d + 255) / 256) }, .block = .{ .x = 256 } }, stream, &a);
     try glue.combine(k.set, stream, s.ey + lo * slots * d * eb, !prompt, s.wts + lo * slots * 4, out, n, d, slots);
+}
+
+/// The shared expert writes its own FP32 rows and uses separate scratch from routing.
+fn shared(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize) !void {
+    const d = l.routed.dims;
+    const n = hi - lo;
+    try b16.matmul(k.set, stream, x + lo * x_stride * 2, x_stride, l.shared_gu, s.sgu + lo * 2 * l.shared * 2, s.mm_part, n, 2 * l.shared, d, false);
+    try glue.swiglu(k.set, stream, s.sgu + lo * 2 * l.shared * 2, s.sact + lo * l.shared * 2, s.sxs + lo * (l.shared / 64) * 4, l.routed.limit, n, l.shared);
+    try b16.matmul(k.set, stream, s.sact + lo * l.shared * 2, l.shared, l.shared_down, s.sy + lo * d * 4, s.mm_part, n, d, l.shared, true);
+}
+
+/// Decode's routed and shared experts can read the normalized rows concurrently.
+pub fn overlap(k: Kernels, stream: cuda.Stream, side: cuda.Stream, ready: cuda.Event, finished: cuda.Event, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, out: u64) !void {
+    try ready.record(stream);
+    try side.wait(ready);
+    errdefer side.synchronize() catch {};
+    try shared(k, side, l, s, x, x_stride, 0, rows);
+    try finished.record(side);
+    try body(k, stream, l, s, x, x_stride, rows, false);
+    try stream.wait(finished);
+    try glue.combineShared(k.set, stream, s.ey, s.sy, s.wts, out, rows, l.routed.dims, l.top_k + 1);
 }
