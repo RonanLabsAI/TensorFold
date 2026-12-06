@@ -1,7 +1,32 @@
 //! Engram's host side: the n-gram row ids of each position (DeepSeek's engram.py rule, as the served Engram.hashes
 //! computes it with numpy) and the FP8 row decode. Rows themselves are read by the I/O module.
+//!
+//! The GPU side lives in round.zig's stretch (an Engram layer's block): the pending post, the wkv projection
+//! (prompt.grouped), the ek all-gather, the ranks' sum to bf16 (ops.add2Bf16, or ops.toBf16 at world == 1) and
+//! _engram_gate -- 5 launches plus the gather a layer, 2 Engram layers a round.
 const std = @import("std");
 const Config = @import("config.zig").Config;
+
+/// TF_DS_ENGRAM_FUSE (default on): an Engram layer issues its wkv projection, ek gather and rank sum before
+/// the pending post's side-stream join (they read only rd.e_in, ready since the round's start), so neither
+/// the join nor the post delays this rank's gather staging behind the previous layer's MoE gather.
+/// TF_DS_ENGRAM_FUSE=0 restores the post-first order. The kernels and their inputs are unchanged either way.
+pub fn parseFuse(text: ?[]const u8) bool {
+    const t = text orelse return true;
+    return t.len == 0 or t[0] != '0';
+}
+
+pub fn fuseOn() bool {
+    const S = struct {
+        var init: bool = false;
+        var val: bool = true;
+    };
+    if (!S.init) {
+        S.val = parseFuse(if (std.c.getenv("TF_DS_ENGRAM_FUSE")) |v| std.mem.span(v) else null);
+        S.init = true;
+    }
+    return S.val;
+}
 
 pub const max_layers = 2;
 pub const max_ngram = 4;
@@ -220,6 +245,14 @@ pub fn bf16(x: f32) u16 {
     if (std.math.isNan(x)) return 0x7fc0;
     const round = 0x7fff + ((u >> 16) & 1);
     return @intCast((u +% round) >> 16);
+}
+
+test "TF_DS_ENGRAM_FUSE parsing: unset or non-zero is on, a leading 0 is off" {
+    try std.testing.expect(parseFuse(null));
+    try std.testing.expect(parseFuse(""));
+    try std.testing.expect(parseFuse("1"));
+    try std.testing.expect(!parseFuse("0"));
+    try std.testing.expect(!parseFuse("00"));
 }
 
 test "the table decode is the per-value decode for every byte and scale" {
