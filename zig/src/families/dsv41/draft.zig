@@ -238,6 +238,20 @@ pub const Drafter = struct {
     ao: u64,
     apos: u64,
     arows: u64,
+    // TF_DS_HC_SIDE (as round.Round.useSide/usePar): the mixes' Sinkhorn half on a stream of its own
+    // (forked behind each mix, joined before the next mix and the final post: body always ends joined,
+    // so a pass graph captures it like round's stretches), and the MXFP4 shared expert beside the routed
+    // ones on par. Null (the default): the eager single-stream pass as ever.
+    side: ?cuda.Stream = null,
+    side_join: ?cuda.Event = null,
+    sink: ?tri_hc.Sink = null,
+    side_out: bool = false,
+    par: ?cuda.Stream = null,
+    par_fork: ?cuda.Event = null,
+    par_join: ?cuda.Event = null,
+    // the pass readback's pinned host staging (process-lifetime, as the arena's buffers; null: pageable)
+    out_pinned: ?[*]i64 = null,
+    conf_pinned: ?[*]f32 = null,
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
@@ -267,6 +281,15 @@ pub const Drafter = struct {
         dr.taps_w = c.dspark_taps.slice().len * d;
         dr.streams = 0;
         dr.steps = 0;
+        dr.side = null;
+        dr.side_join = null;
+        dr.sink = null;
+        dr.side_out = false;
+        dr.par = null;
+        dr.par_fork = null;
+        dr.par_join = null;
+        dr.out_pinned = null;
+        dr.conf_pinned = null;
         dr.graphs = null;
         dr.rows = try a.take(6 * R * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
@@ -388,6 +411,26 @@ pub const Drafter = struct {
         dr.ao = try a.take(ring * hd * 2);
         dr.apos = try a.take(ring * 8);
         dr.arows = try a.take(ring * 8);
+        // pinned readback staging (best effort: pass falls back to pageable copies without it)
+        {
+            var pinned_ptr: ?*anyopaque = null;
+            if (e.d.api.cuMemHostAlloc(&pinned_ptr, max_streams * (max_block + 1) * 8, cuda.abi.host_alloc_portable) == cuda.abi.success) {
+                if (pinned_ptr) |p| dr.out_pinned = @ptrCast(@alignCast(p));
+            }
+            pinned_ptr = null;
+            if (e.d.api.cuMemHostAlloc(&pinned_ptr, max_streams * max_block * 4, cuda.abi.host_alloc_portable) == cuda.abi.success) {
+                if (pinned_ptr) |p| dr.conf_pinned = @ptrCast(@alignCast(p));
+            }
+        }
+        // TF_DS_HC_SIDE: the drafter's own side/par streams (round.Round's for the target, the same switch)
+        if (std.c.getenv("TF_DS_HC_SIDE")) |v| if (!std.mem.eql(u8, std.mem.span(v), "0")) {
+            dr.side = try cuda.Stream.init(e.d, true);
+            dr.side_join = try cuda.Event.init(e.d, false);
+            dr.sink = .{ .s = dr.side.?, .fork = try cuda.Event.init(e.d, false) };
+            dr.par = try cuda.Stream.init(e.d, true);
+            dr.par_fork = try cuda.Event.init(e.d, false);
+            dr.par_join = try cuda.Event.init(e.d, false);
+        };
         return dr;
     }
 
@@ -424,9 +467,16 @@ pub const Drafter = struct {
         var n: usize = 0;
         var pos: [max_absorb]i64 = undefined;
         var rows: [max_absorb]i64 = undefined;
+        // Zero-copy fast path: the items' taps already tile one contiguous run in order (a single item
+        // always; a verify round's windows when they cover rd.taps back to back): mainKeys reads them in
+        // place instead of a copyRows a item into dr.at. Any gap, overlap or reordering keeps the copy.
+        var tiled = items.len > 0;
+        for (1..items.len) |i| {
+            if (items[i].taps != items[i - 1].taps + items[i - 1].n * dr.taps_w * 2) tiled = false;
+        }
         for (items) |it| {
             if (it.slot >= pool.slots or n + it.n > max_absorb) return error.BadAbsorb;
-            try e.ops.copyRows(e.s, it.taps, dr.taps_w * 2, dr.at + n * dr.taps_w * 2, dr.taps_w * 2, dr.taps_w * 2, it.n);
+            if (!tiled) try e.ops.copyRows(e.s, it.taps, dr.taps_w * 2, dr.at + n * dr.taps_w * 2, dr.taps_w * 2, dr.taps_w * 2, it.n);
             for (0..it.n) |r| {
                 const p = it.start + r;
                 pos[n + r] = @intCast(p);
@@ -437,7 +487,7 @@ pub const Drafter = struct {
         if (n == 0) return;
         try prompt.upload(e, dr.apos, &pos, n * 8);
         try prompt.upload(e, dr.arows, &rows, n * 8);
-        try dr.mainKeys(e, ch, dr.at, n);
+        try dr.mainKeys(e, ch, if (tiled) items[0].taps else dr.at, n);
         for (dr.ds.blocks, 0..) |lay, j| {
             try tri_norm.kvNormRope(e.t, dr.ak[j], lay.kv_norm, e.plain.cos, e.plain.sin, dr.apos, pool.rings[j], pool.slots * pool.ring, dr.arows, e.c.eps, true, e.c.rope_dim, dr.ao, n, e.c.head_dim);
         }
@@ -499,11 +549,20 @@ pub const Drafter = struct {
         for (0..N) |i| ho[i * ts] = tokens[i];
         try prompt.upload(e, dr.out, &ho, N * ts * 8);
         if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps) else try dr.body(e, ch, pool, N, steps, probe);
-        // one host read: the drafts and the confidences
-        try e.s.synchronize();
+        // one host read: the drafts and the confidences (pinned async staging + the pass's only sync
+        // when init got pinned memory; else the pageable sync-then-copy as ever)
         var hc: [max_streams * max_block]f32 = undefined;
-        try e.d.check(e.d.api.cuMemcpyDtoH_v2(&ho, dr.out, N * ts * 8), "cuMemcpyDtoH");
-        try e.d.check(e.d.api.cuMemcpyDtoH_v2(&hc, dr.conf, N * steps * 4), "cuMemcpyDtoH");
+        if (dr.out_pinned != null and dr.conf_pinned != null) {
+            try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(dr.out_pinned.?, dr.out, N * ts * 8, e.s.handle), "cuMemcpyDtoHAsync");
+            try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(dr.conf_pinned.?, dr.conf, N * steps * 4, e.s.handle), "cuMemcpyDtoHAsync");
+            try e.s.synchronize();
+            @memcpy(ho[0 .. N * ts], dr.out_pinned.?[0 .. N * ts]);
+            @memcpy(hc[0 .. N * steps], dr.conf_pinned.?[0 .. N * steps]);
+        } else {
+            try e.s.synchronize();
+            try e.d.check(e.d.api.cuMemcpyDtoH_v2(&ho, dr.out, N * ts * 8), "cuMemcpyDtoH");
+            try e.d.check(e.d.api.cuMemcpyDtoH_v2(&hc, dr.conf, N * steps * 4), "cuMemcpyDtoH");
+        }
         for (0..N) |i| for (0..steps) |j| {
             dr.drafts[i][j] = ho[i * ts + 1 + j];
             dr.confs[i][j] = hc[i * steps + j];
@@ -546,6 +605,7 @@ pub const Drafter = struct {
             pending = dr.gm;
             std.mem.swap(u64, &pre, &pre_f);
         }
+        try dr.joinSide(e); // (a pass ends joined: the final post and the head read the side work's post/comb/pre)
         if (e.world == 1) {
             try e.ops.hcPostW1(e.s, dr.gm, h, dr.post, dr.comb, h, R, d);
         } else {
@@ -590,24 +650,37 @@ pub const Drafter = struct {
         try e.blas.xv(dr.conf_in, dr.confw, dr.conf, N * steps, w);
     }
 
+    /// The main stream waits for the side work forked so far (round.Round.joinSide).
+    fn joinSide(dr: *Drafter, e: *const Engine) !void {
+        if (!dr.side_out) return;
+        try e.s.wait(dr.side_join.?);
+        dr.side_out = false;
+    }
+
     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare
-    /// buffer, which becomes the streams; no side stream in the drafter); returns the streams.
+    /// buffer, which becomes the streams); returns the streams. With TF_DS_HC_SIDE the mixes' Sinkhorn half
+    /// runs on dr.side as the target's mixes do (round.zig mix): forked behind this mix, joined at the next
+    /// one (and before the final post in body), the same kernels and inputs, so the same bytes.
     fn mix(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
         const c = e.c;
+        try dr.joinSide(e);
+        defer if (dr.side) |s| if (dr.side_join.?.record(s)) {
+            dr.side_out = true;
+        } else |_| {};
         if (pending.*) |gp| {
             if (e.world == 1) {
                 try e.ops.hcPostW1(e.s, gp, h, dr.post, dr.comb, spare.*, R, c.hidden);
-                const out = try tri_hc.hcPre2(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, null, R, c.hidden);
+                const out = try tri_hc.hcPre2(e.t, spare.*, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, dr.sink, R, c.hidden);
                 pending.* = null;
                 spare.* = h;
                 return out;
             }
-            const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, null, R, c.hidden);
+            const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, dr.sink, R, c.hidden);
             pending.* = null;
             spare.* = h;
             return out;
         }
-        return tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, null, R, c.hidden);
+        return tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, dr.sink, R, c.hidden);
     }
 
     /// BatchDraftGraph._attention (fused): stage j's attention partial pa [R, D] fp32 from its mixed rows x.
@@ -747,6 +820,14 @@ pub const Drafter = struct {
         }
         try tri_norm.route(e.t, dr.gl, kc, lay.gate_b, dr.topk, c.routed_scaling, lay.experts.count - 1, dr.pick, dr.mw, R, ne, dr.slots_moe);
         if (lay.experts.mxfp4 != null) {
+            // The target round's decode window directly (mxfp4_experts.prompt forwards here at these
+            // shapes): the BN=32 decode kernels, with the shared expert beside the routed ones on
+            // dr.par under TF_DS_HC_SIDE (par_blas null: the FP8 shared kernels there; without par
+            // the sequential shared of the prompt call, bit for bit). Drafts only steer acceptance,
+            // so the decode path needs no output-parity proof against the chunk path.
+            if (R <= 128 and R * dr.topk <= 768) {
+                return mxfp4_experts.decode(e.mx.?, e.fp8.?, e.blas, null, e.s, dr.par, dr.par_fork, dr.par_join, lay.experts, dr.mxs, dr.x, c.hidden, dr.pick, dr.mw, dr.pm, R, dr.slots_moe, c.swiglu_limit);
+            }
             return mxfp4_experts.prompt(e.mx.?, e.fp8.?, e.blas, e.s, ch.ws.w, lay.experts, dr.mxs, dr.x, c.hidden, dr.pick, dr.mw, dr.pm, R, dr.slots_moe, c.swiglu_limit);
         }
         // routed(): fewer than EXACT_ROWS rows take the decode window's fused path, more the chunk's (13+ streams)
@@ -776,8 +857,10 @@ pub fn passSteps(n_streams: usize, slots: usize, drafts: usize, round_rows: usiz
 pub const round_ms = [_]f64{ 30.0, 35.2, 39.9, 44.9, 48.6, 52.1, 55.6, 59.1, 62.7, 66.3, 69.6, 72.9, 75.5, 78.2, 81.3, 84.4, 87.5, 90.6, 93.7, 96.8, 99.9, 103.0, 106.1, 109.2 };
 pub const draft_ms: f64 = 3.5;
 
-/// Calibrated 64-row GB300 fp8-mxfp4 forward curve (with tcgen05 BF16 dense/shared + dn_m8_n4 routed experts)
-/// and per-step DSpark draft cost (used when quant == .fp8_mxfp4 and TF_DS_ROUND_MS / TF_DS_DRAFT_MS are unset).
+/// Calibrated GB300 fp8-mxfp4 forward curve (with tcgen05 BF16 dense/shared + dn_m8_n4 routed experts):
+/// 128 entries so chooseKWith and the lane core's window costs never clamp short of round.max_rows
+/// (V9.1: 6.8 ms at R=1, 25.2 at R=64, 29.0 at R=96, 37.0 at R=128). Also the full-pass DSpark draft
+/// cost in ms (chooseKWith adds it once a round, as one batched pass drafts every stream; TF_DS_DRAFT_MS).
 pub const gb300_fp8_round_ms = [_]f64{
     6.8,  7.0,  7.3,  7.6,  8.0,  8.4,  8.8,  9.2,
     9.6,  10.0, 10.4, 10.7, 11.0, 11.3, 11.6, 11.9,
@@ -787,8 +870,16 @@ pub const gb300_fp8_round_ms = [_]f64{
     20.4, 20.7, 21.0, 21.2, 21.4, 21.6, 21.8, 22.0,
     22.2, 22.4, 22.6, 22.8, 23.0, 23.2, 23.4, 23.6,
     23.8, 24.0, 24.2, 24.4, 24.6, 24.8, 25.0, 25.2,
+    25.3, 25.4, 25.5, 25.6, 25.7, 25.8, 25.9, 26.0,
+    26.1, 26.3, 26.4, 26.5, 26.6, 26.7, 26.8, 27.0,
+    27.1, 27.2, 27.3, 27.4, 27.6, 27.7, 27.8, 28.0,
+    28.1, 28.2, 28.4, 28.5, 28.6, 28.8, 28.9, 29.0,
+    29.2, 29.4, 29.6, 29.9, 30.1, 30.3, 30.5, 30.7,
+    31.0, 31.2, 31.4, 31.7, 31.9, 32.1, 32.4, 32.6,
+    32.9, 33.1, 33.4, 33.7, 33.9, 34.2, 34.5, 34.7,
+    35.0, 35.3, 35.6, 35.9, 36.1, 36.4, 36.7, 37.0,
 };
-pub const gb300_fp8_draft_ms: f64 = 0.6;
+pub const gb300_fp8_draft_ms: f64 = 2.8;
 
 extern "c" fn exp(x: f64) f64;
 
@@ -830,11 +921,28 @@ test "draft depths and pass steps as multi.py takes them" {
     try std.testing.expectEqual(@as(usize, 5), passSteps(2, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(3, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(4, 4, 5, 16, 5));
-    // GB300 64-row fp8 table covers full 64-row rounds monotonically and supports high-concurrency chooseKWith
-    try std.testing.expectEqual(@as(usize, 64), gb300_fp8_round_ms.len);
+    // GB300 128-row fp8 table covers full 128-row rounds monotonically (no clamping at C8-C16) at the
+    // V9.1 calibration points, and supports high-concurrency chooseKWith
+    try std.testing.expectEqual(@as(usize, 128), gb300_fp8_round_ms.len);
     for (1..gb300_fp8_round_ms.len) |i| try std.testing.expect(gb300_fp8_round_ms[i] > gb300_fp8_round_ms[i - 1]);
+    try std.testing.expectEqual(@as(f64, 6.8), gb300_fp8_round_ms[0]);
+    try std.testing.expect(gb300_fp8_round_ms[95] >= 28.0 and gb300_fp8_round_ms[95] <= 30.0);
+    try std.testing.expect(gb300_fp8_round_ms[127] >= 36.0 and gb300_fp8_round_ms[127] <= 38.0);
     const high_conf = [_]f32{ 3.0, 2.5, 2.0 };
     try std.testing.expectEqual(@as(usize, 3), chooseKWith(&high_conf, 3, 16, 5, 64, &gb300_fp8_round_ms, gb300_fp8_draft_ms));
+    // C1: medium-confidence chat/code drafts the full block on the GB300 costs (the EXL3-era table stops at 3)
+    const med_conf = [_]f32{ 0.5, 0.5, 0.5, 0.5, 0.5 };
+    try std.testing.expectEqual(@as(usize, 5), chooseKWith(&med_conf, 5, 1, 5, 128, &gb300_fp8_round_ms, gb300_fp8_draft_ms));
+    try std.testing.expectEqual(@as(usize, 3), chooseKWith(&med_conf, 5, 1, 5, 128, &round_ms, draft_ms));
+    // C8-C16: full-depth drafting on strong confidences, and k never rises as confidence falls
+    const low_conf = [_]f32{ -1.0, -1.0, -1.0, -1.0, -1.0 };
+    const top_conf = [_]f32{ 3.0, 2.5, 2.0, 1.5, 1.0 };
+    for ([_]usize{ 8, 16 }) |live| {
+        try std.testing.expectEqual(@as(usize, 5), chooseKWith(&top_conf, 5, live, 5, 128, &gb300_fp8_round_ms, gb300_fp8_draft_ms));
+        const k_med = chooseKWith(&med_conf, 5, live, 5, 128, &gb300_fp8_round_ms, gb300_fp8_draft_ms);
+        const k_low = chooseKWith(&low_conf, 5, live, 5, 128, &gb300_fp8_round_ms, gb300_fp8_draft_ms);
+        try std.testing.expect(k_med >= k_low and k_low < 5);
+    }
     // ROUND_ROWS = 96 / 128 unlocks full k=5 drafts even at C16
     try std.testing.expectEqual(@as(usize, 5), depth(16, 5, 96));
     try std.testing.expectEqual(@as(usize, 5), depth(16, 5, 128));
