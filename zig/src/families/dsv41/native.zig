@@ -10,7 +10,16 @@
 //!   TF_DS_ARENA_GIB                             a first block of device memory for the buffers (unset: they take what
 //!                                               they need, the pool's caches by the context)
 //!   TF_DS_ROUND_MS                              the lane core's round costs by rows (ms, comma separated; the
-//!                                               served ROUND_MS unless set: a four-node lane's rounds cost less)
+//!                                               served ROUND_MS unless set: a four-node lane's rounds cost less;
+//!                                               TF_TP_WORLD=1 fp8-mxfp4: weights.tp1_round_ms, measured on 1x GB300)
+//!   TF_DS_DRAFT_MS                              the per-step draft cost (TF_TP_WORLD=1 fp8-mxfp4: 2.0 ms unless set)
+//!   TF_DS_HOST_EXPERT_POLICY, TF_DS_HOST_EXPERT_PROFILE
+//!                                               TF_TP_WORLD=1's Grace cold experts: profile (default: the embedded
+//!                                               DeepSeek-V4.1-Flash activation profile, or the file named),
+//!                                               bias_hi, bias_lo or tail
+//!   TF_DS_DUMP_EXPERT_COUNTS=PATH               count each layer's routed expert activations into PATH (the
+//!                                               profile format), rewritten every 2 s
+//!   TF_DS_MXFP4_SC=0                            the pre-swap-AB MXFP4 decode kernels (same results, slower)
 //!   TF_DS_WINDOW                                the streams' shared pool of positions (unset: --context; the
 //!                                               four-node lane's 2,097,152 with requests of up to --context)
 //!   TF_DS_ROUND_ROWS, TF_DS_STREAMS             a round's rows at most (16; the four-node lane's 48) and the pool's

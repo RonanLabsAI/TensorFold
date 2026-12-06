@@ -234,10 +234,11 @@ pub const Model = struct {
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
-        const gb300_costs = o.round_ms == null and c.quant == .fp8_mxfp4 and o.world == 2;
-        m.round_ms = o.round_ms orelse if (gb300_costs) &draft.gb300_fp8_round_ms else &draft.round_ms;
+        const gb300_tp2 = o.round_ms == null and c.quant == .fp8_mxfp4 and o.world == 2;
+        const gb300_tp1 = c.quant == .fp8_mxfp4 and o.world == 1; // single-station GB300: its measured round costs
+        m.round_ms = o.round_ms orelse if (gb300_tp2) &draft.gb300_fp8_round_ms else if (gb300_tp1) &weights.tp1_round_ms else &draft.round_ms;
         if (m.round_ms.len == 0) return error.BadRoundMs;
-        m.draft_ms = o.draft_ms orelse if (gb300_costs) draft.gb300_fp8_draft_ms else draft.draft_ms;
+        m.draft_ms = o.draft_ms orelse if (gb300_tp2) draft.gb300_fp8_draft_ms else if (gb300_tp1) weights.tp1_draft_ms else draft.draft_ms;
         m.stream = try cuda.Stream.init(d, true);
         errdefer m.stream.deinit();
 

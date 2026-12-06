@@ -2071,3 +2071,497 @@ tf_dsv41_swiglu_bf16(const __nv_bfloat16* __restrict__ g, const __nv_bfloat16* _
     }
     dsv41_mxfp4::pdl_launch();
 }
+
+// --------------------------------------------------------------------------------------------------------------------
+// Swap-AB MXFP4 decode kernels (R <= 128): the dequantized weights are the MMA A operand (16 output columns x k16) and
+// the tokens are the B operand (k16 x 8 tokens). Every k-slot carries the same product as mma_mxfp4_32 (lane t <-> MXFP4
+// group t, step j <-> group elements 4j..4j+3) and each output keeps one sequential FP32 accumulation chain over K, so
+// every output element is bit-identical to gu_m8 / gu_m16 / dn_m8 / dn_m16 / r1 / r2 for any R (row-invariant).
+// Half the HMMAs per weight byte (no padded M rows), zero A-fragment register shuffles, one dequantized A fragment
+// reused across TT token tiles (hot experts load each weight once per 8*TT tokens), and a per-lane ST-stage cp.async
+// weight ring (each lane copies and reads only its own 16B code chunks and 4B scale words: no barriers).
+// --------------------------------------------------------------------------------------------------------------------
+namespace dsv41_mxfp4 {
+
+constexpr int SC_ST = 4;  // cp.async weight ring depth (K chunks of 128 in flight per lane)
+
+__device__ __forceinline__ void cpa16(void* smem, const void* g) {
+    const uint32_t sa = (uint32_t)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(sa), "l"(g) : "memory");
+}
+__device__ __forceinline__ void cpa4(void* smem, const void* g) {
+    const uint32_t sa = (uint32_t)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(sa), "l"(g) : "memory");
+}
+__device__ __forceinline__ void cpa_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void cpa_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory"); }
+
+// Word i (0..3, a compile-time constant after unrolling) of a uint4.
+__device__ __forceinline__ uint32_t u4_word(const uint4& v, int i) {
+    return i == 0 ? v.x : (i == 1 ? v.y : (i == 2 ? v.z : v.w));
+}
+
+template <bool GU>
+struct ScSmem {
+    static constexpr int NM = GU ? 2 : 1;
+    uint4 w[SC_ST][NM][2][32];
+    uint32_t s[SC_ST][NM][2][32];
+};
+
+// One warp: output columns [col0, col0 + 16) of the HBM expert `e` for all `cnt` members. GU: gate (wa) + up (wb) +
+// SwiGLU into xd [P, N] bf16 (K = D, N = I, X rows by pair / top_k); !GU: down into y [P, N] fp32 (K = I, N = D).
+template <bool GU, int TT>
+__device__ __forceinline__ void sc_warp(
+    const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
+    const uint8_t* __restrict__ wa_codes, const uint8_t* __restrict__ wa_scales,
+    const uint8_t* __restrict__ wb_codes, const uint8_t* __restrict__ wb_scales,
+    int K, int N, float limit, int e, int cnt, int first, const int* __restrict__ members,
+    __nv_bfloat16* __restrict__ xd, float* __restrict__ y, int col0, ScSmem<GU>& sm) {
+    constexpr int NM = ScSmem<GU>::NM;
+    constexpr int ST = SC_ST;
+    const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+    const int KG = K >> 5, KG4 = K >> 7;
+    const size_t rlo = (size_t)e * N + col0 + gq;
+    const uint4* wc[NM][2];
+    const uint32_t* ws[NM][2];
+#pragma unroll
+    for (int m = 0; m < NM; ++m) {
+        const uint8_t* cb = (m == 0) ? wa_codes : wb_codes;
+        const uint8_t* sb = (m == 0) ? wa_scales : wb_scales;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            wc[m][h] = reinterpret_cast<const uint4*>(cb + (rlo + 8 * h) * (size_t)(K >> 1)) + t;
+            ws[m][h] = reinterpret_cast<const uint32_t*>(sb + (rlo + 8 * h) * (size_t)KG);
+        }
+    }
+    auto issue = [&](int c) {
+        if (c < KG4) {
+            const int st = c % ST;
+#pragma unroll
+            for (int m = 0; m < NM; ++m)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    cpa16(&sm.w[st][m][h][lane], wc[m][h] + 4 * c);
+                    cpa4(&sm.s[st][m][h][lane], ws[m][h] + c);
+                }
+        }
+        cpa_commit();
+    };
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    for (int r0 = 0; r0 < cnt; r0 += 8 * TT) {
+        const int nt = min(TT, (cnt - r0 + 7) >> 3);
+        bool v[TT];
+        const uint4* xr[TT];
+#pragma unroll
+        for (int b = 0; b < TT; ++b) {
+            const int i = r0 + 8 * b + gq;
+            v[b] = (b < nt) && (i < cnt);
+            const int pr = v[b] ? members[first + i] : 0;
+            xr[b] = GU ? reinterpret_cast<const uint4*>(X + (size_t)(pr / top_k) * x_stride) + 4 * t
+                       : reinterpret_cast<const uint4*>(X + (size_t)pr * K) + 4 * t;
+        }
+        float acc[NM][TT][4];
+#pragma unroll
+        for (int m = 0; m < NM; ++m)
+#pragma unroll
+            for (int b = 0; b < TT; ++b) acc[m][b][0] = acc[m][b][1] = acc[m][b][2] = acc[m][b][3] = 0.f;
+#pragma unroll
+        for (int q = 0; q < ST - 1; ++q) issue(q);
+        uint4 px[TT][4];
+#pragma unroll
+        for (int b = 0; b < TT; ++b)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) px[b][k] = v[b] ? __ldg(xr[b] + k) : zero4;
+        for (int c = 0; c < KG4; ++c) {
+            issue(c + ST - 1);
+            cpa_wait<ST - 1>();
+            const int st = c % ST;
+            uint4 cw[NM][2];
+            uint32_t cs[NM][2];
+#pragma unroll
+            for (int m = 0; m < NM; ++m)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    cw[m][h] = sm.w[st][m][h][lane];
+                    cs[m][h] = ue8m0_to_bf16x2((sm.s[st][m][h][lane] >> (8 * t)) & 0xFFu);
+                }
+            uint4 xa[TT][4];
+#pragma unroll
+            for (int b = 0; b < TT; ++b)
+#pragma unroll
+                for (int k = 0; k < 4; ++k) xa[b][k] = px[b][k];
+            if (c + 1 < KG4) {
+#pragma unroll
+                for (int b = 0; b < TT; ++b)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) px[b][k] = v[b] ? __ldg(xr[b] + 16 * (c + 1) + k) : zero4;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                uint32_t A[NM][4];
+#pragma unroll
+                for (int m = 0; m < NM; ++m) {
+                    const uint32_t wl = u4_word(cw[m][0], j >> 1) >> ((j & 1) * 16);
+                    const uint32_t wh = u4_word(cw[m][1], j >> 1) >> ((j & 1) * 16);
+                    A[m][0] = mul2(e2m1x2_to_bf16x2(wl), cs[m][0]);
+                    A[m][1] = mul2(e2m1x2_to_bf16x2(wh), cs[m][1]);
+                    A[m][2] = mul2(e2m1x2_to_bf16x2(wl >> 8), cs[m][0]);
+                    A[m][3] = mul2(e2m1x2_to_bf16x2(wh >> 8), cs[m][1]);
+                }
+#pragma unroll
+                for (int b = 0; b < TT; ++b) {
+                    if (b < nt) {
+                        const uint32_t b0 = u4_word(xa[b][j >> 1], (j & 1) * 2);
+                        const uint32_t b1 = u4_word(xa[b][j >> 1], (j & 1) * 2 + 1);
+#pragma unroll
+                        for (int m = 0; m < NM; ++m) mma_m16n8k16(acc[m][b], A[m][0], A[m][1], A[m][2], A[m][3], b0, b1);
+                    }
+                }
+            }
+        }
+        cpa_wait<0>();
+        // acc[m][b]: [0] (col gq, token 2t), [1] (col gq, token 2t+1), [2] (col gq+8, token 2t), [3] (col gq+8, token 2t+1)
+#pragma unroll
+        for (int b = 0; b < TT; ++b) {
+#pragma unroll
+            for (int s2 = 0; s2 < 2; ++s2) {
+                const int i = r0 + 8 * b + 2 * t + s2;
+                if (b < nt && i < cnt) {
+                    const int pr = members[first + i];
+                    if constexpr (GU) {
+                        xd[(size_t)pr * N + col0 + gq] = __float2bfloat16_rn(swiglu_f32(acc[0][b][s2], acc[NM - 1][b][s2], limit));
+                        xd[(size_t)pr * N + col0 + gq + 8] = __float2bfloat16_rn(swiglu_f32(acc[0][b][2 + s2], acc[NM - 1][b][2 + s2], limit));
+                    } else {
+                        y[(size_t)pr * N + col0 + gq] = acc[0][b][s2];
+                        y[(size_t)pr * N + col0 + gq + 8] = acc[0][b][2 + s2];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Grace NVLink-C2C host expert gate+up+SwiGLU for one 32-column CTA tile (4 warps x 8 cols): the 512B-coalesced SMEM
+// staging path of routed_gate_up_split_body (identical arithmetic), with caller-provided SMEM.
+template <bool M16>
+__device__ __forceinline__ void host_gate_up_tile(
+    const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,
+    const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,
+    const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,
+    int D, int I, float limit, int e_loc, int cnt, int first, const int* __restrict__ members,
+    __nv_bfloat16* __restrict__ xd, uint4 (*sm_w)[8][32], uint8_t (*sm_s)[8 * 160]) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gq = lane >> 2;
+    const int t = lane & 3;
+    const int col_base = blockIdx.y * 32 + warp * 8;
+    const int KG = D >> 5;
+    const int KG4 = D >> 7;
+    const int u4_per_row = D >> 5;
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    const int m_step = M16 ? 16 : 8;
+    for (int r0 = 0; r0 < cnt; r0 += m_step) {
+        const int i0 = r0 + gq;
+        const bool v0 = (i0 < cnt);
+        const int pr0 = v0 ? members[first + i0] : 0;
+        const uint4* xr0 = reinterpret_cast<const uint4*>(X + (size_t)(pr0 / top_k) * x_stride) + 4 * t;
+        bool v1 = false;
+        int pr1 = 0;
+        const uint4* xr1 = xr0;
+        if constexpr (M16) {
+            const int i1 = r0 + gq + 8;
+            v1 = (i1 < cnt);
+            pr1 = v1 ? members[first + i1] : 0;
+            xr1 = reinterpret_cast<const uint4*>(X + (size_t)(pr1 / top_k) * x_stride) + 4 * t;
+        }
+        float a1[4] = {0.f, 0.f, 0.f, 0.f};
+        float a3[4] = {0.f, 0.f, 0.f, 0.f};
+        if (KG > 160) {
+            const size_t row = (size_t)e_loc * I + col_base + gq;
+            const uint4* wc1 = reinterpret_cast<const uint4*>(host_w1_codes + row * (size_t)(D >> 1)) + t;
+            const uint8_t* ws1 = host_w1_scales + row * (size_t)KG + t;
+            const uint4* wc3 = reinterpret_cast<const uint4*>(host_w3_codes + row * (size_t)(D >> 1)) + t;
+            const uint8_t* ws3 = host_w3_scales + row * (size_t)KG + t;
+            for (int c = 0; c < KG4; ++c) {
+                const uint4 w1 = __ldg(wc1 + 4 * c);
+                const uint32_t s1 = ue8m0_to_bf16x2(__ldg(ws1 + 4 * c));
+                const uint4 w3 = __ldg(wc3 + 4 * c);
+                const uint32_t s3 = ue8m0_to_bf16x2(__ldg(ws3 + 4 * c));
+                const uint4 xa0 = v0 ? __ldg(xr0 + 16 * c) : zero4, xa1 = v0 ? __ldg(xr0 + 16 * c + 1) : zero4;
+                const uint4 xa2 = v0 ? __ldg(xr0 + 16 * c + 2) : zero4, xa3 = v0 ? __ldg(xr0 + 16 * c + 3) : zero4;
+                const uint4 xb0 = v1 ? __ldg(xr1 + 16 * c) : zero4, xb1 = v1 ? __ldg(xr1 + 16 * c + 1) : zero4;
+                const uint4 xb2 = v1 ? __ldg(xr1 + 16 * c + 2) : zero4, xb3 = v1 ? __ldg(xr1 + 16 * c + 3) : zero4;
+                mma_mxfp4_32(a1, xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w1, s1);
+                mma_mxfp4_32(a3, xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w3, s3);
+            }
+        } else {
+            const size_t base_row = (size_t)e_loc * I + col_base;
+            const int s_bytes = 8 * KG;
+#pragma unroll 1
+            for (int pass = 0; pass < 2; ++pass) {
+                const uint8_t* cb = pass ? host_w3_codes : host_w1_codes;
+                const uint8_t* sb = pass ? host_w3_scales : host_w1_scales;
+                const uint4* w_base = reinterpret_cast<const uint4*>(cb + base_row * (size_t)(D >> 1));
+                const uint8_t* s_b = sb + base_row * (size_t)KG;
+                if ((s_bytes & 15) == 0) {
+                    const uint4* s_u4 = reinterpret_cast<const uint4*>(s_b);
+                    uint4* sm_s_u4 = reinterpret_cast<uint4*>(&sm_s[warp][0]);
+                    for (int i = lane; i < (s_bytes >> 4); i += 32) sm_s_u4[i] = __ldg(s_u4 + i);
+                } else {
+                    for (int i = lane; i < s_bytes; i += 32) sm_s[warp][i] = __ldg(s_b + i);
+                }
+                __syncwarp();
+                for (int c0 = 0; c0 < KG4; c0 += 8) {
+                    const int dc_max = (KG4 - c0 < 8) ? (KG4 - c0) : 8;
+                    const int n_u4 = dc_max * 4;
+                    const int u4_off = c0 * 4;
+#pragma unroll
+                    for (int row_i = 0; row_i < 8; ++row_i) {
+                        if (lane < n_u4) sm_w[warp][row_i][lane] = __ldg(w_base + (size_t)row_i * u4_per_row + u4_off + lane);
+                    }
+                    __syncwarp();
+                    for (int dc = 0; dc < dc_max; ++dc) {
+                        const int c = c0 + dc;
+                        const uint4 w = sm_w[warp][gq][dc * 4 + t];
+                        const uint32_t s = ue8m0_to_bf16x2(sm_s[warp][gq * KG + c * 4 + t]);
+                        const uint4 xa0 = v0 ? __ldg(xr0 + 16 * c) : zero4, xa1 = v0 ? __ldg(xr0 + 16 * c + 1) : zero4;
+                        const uint4 xa2 = v0 ? __ldg(xr0 + 16 * c + 2) : zero4, xa3 = v0 ? __ldg(xr0 + 16 * c + 3) : zero4;
+                        const uint4 xb0 = v1 ? __ldg(xr1 + 16 * c) : zero4, xb1 = v1 ? __ldg(xr1 + 16 * c + 1) : zero4;
+                        const uint4 xb2 = v1 ? __ldg(xr1 + 16 * c + 2) : zero4, xb3 = v1 ? __ldg(xr1 + 16 * c + 3) : zero4;
+                        if (pass == 0) mma_mxfp4_32(a1, xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w, s);
+                        else mma_mxfp4_32(a3, xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w, s);
+                    }
+                    __syncwarp();
+                }
+            }
+        }
+        if (v0) {
+            *reinterpret_cast<__nv_bfloat162*>(xd + (size_t)pr0 * I + col_base + 2 * t) =
+                __floats2bfloat162_rn(swiglu_f32(a1[0], a3[0], limit), swiglu_f32(a1[1], a3[1], limit));
+        }
+        if (v1) {
+            *reinterpret_cast<__nv_bfloat162*>(xd + (size_t)pr1 * I + col_base + 2 * t) =
+                __floats2bfloat162_rn(swiglu_f32(a1[2], a3[2], limit), swiglu_f32(a1[3], a3[3], limit));
+        }
+    }
+}
+
+// Grace NVLink-C2C host expert down for one 32-column CTA tile (4 warps x 8 cols): routed_down_split_body's
+// load-once SMEM path (identical arithmetic), with caller-provided SMEM.
+template <bool M16>
+__device__ __forceinline__ void host_down_tile(
+    const __nv_bfloat16* __restrict__ xd, const uint8_t* __restrict__ host_w2_codes,
+    const uint8_t* __restrict__ host_w2_scales, int I, int D, int e_loc, int cnt, int first,
+    const int* __restrict__ members, float* __restrict__ y, uint4 (*sm_w)[576], uint8_t (*sm_s)[8 * 72]) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gq = lane >> 2;
+    const int t = lane & 3;
+    const int col_base = blockIdx.y * 32 + warp * 8;
+    const int KG = I >> 5;
+    const int KG4 = I >> 7;
+    const int u4_per_row = I >> 5;
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    const int m_step = M16 ? 16 : 8;
+    const bool use_smem = (KG <= 72);
+    if (use_smem) {
+        const size_t base_row = (size_t)e_loc * D + col_base;
+        const uint4* w2_flat = reinterpret_cast<const uint4*>(host_w2_codes + base_row * (size_t)(I >> 1));
+        const int n_u4 = 8 * u4_per_row;
+#pragma unroll 4
+        for (int i = lane; i < n_u4; i += 32) sm_w[warp][i] = __ldg(w2_flat + i);
+        const uint8_t* s2_b = host_w2_scales + base_row * (size_t)KG;
+        const int s_bytes = 8 * KG;
+        if ((s_bytes & 15) == 0) {
+            const uint4* s2_u4 = reinterpret_cast<const uint4*>(s2_b);
+            uint4* sm_s_u4 = reinterpret_cast<uint4*>(&sm_s[warp][0]);
+            for (int i = lane; i < (s_bytes >> 4); i += 32) sm_s_u4[i] = __ldg(s2_u4 + i);
+        } else {
+            for (int i = lane; i < s_bytes; i += 32) sm_s[warp][i] = __ldg(s2_b + i);
+        }
+        __syncwarp();
+    }
+    for (int r0 = 0; r0 < cnt; r0 += m_step) {
+        const int i0 = r0 + gq;
+        const bool v0 = (i0 < cnt);
+        const int pr0 = v0 ? members[first + i0] : 0;
+        const uint4* xr0 = reinterpret_cast<const uint4*>(xd + (size_t)pr0 * I) + 4 * t;
+        bool v1 = false;
+        int pr1 = 0;
+        const uint4* xr1 = xr0;
+        if constexpr (M16) {
+            const int i1 = r0 + gq + 8;
+            v1 = (i1 < cnt);
+            pr1 = v1 ? members[first + i1] : 0;
+            xr1 = reinterpret_cast<const uint4*>(xd + (size_t)pr1 * I) + 4 * t;
+        }
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        const size_t row = (size_t)e_loc * D + col_base + gq;
+        const uint4* wc2 = reinterpret_cast<const uint4*>(host_w2_codes + row * (size_t)(I >> 1)) + t;
+        const uint8_t* ws2 = host_w2_scales + row * (size_t)KG + t;
+        const uint4* my_row = &sm_w[warp][gq * u4_per_row];
+        const uint8_t* my_s = &sm_s[warp][gq * KG];
+        for (int c = 0; c < KG4; ++c) {
+            const uint4 w2 = use_smem ? my_row[c * 4 + t] : __ldg(wc2 + 4 * c);
+            const uint32_t s2 = ue8m0_to_bf16x2(use_smem ? my_s[c * 4 + t] : __ldg(ws2 + 4 * c));
+            const uint4 xa0 = v0 ? __ldg(xr0 + 16 * c) : zero4, xa1 = v0 ? __ldg(xr0 + 16 * c + 1) : zero4;
+            const uint4 xa2 = v0 ? __ldg(xr0 + 16 * c + 2) : zero4, xa3 = v0 ? __ldg(xr0 + 16 * c + 3) : zero4;
+            const uint4 xb0 = v1 ? __ldg(xr1 + 16 * c) : zero4, xb1 = v1 ? __ldg(xr1 + 16 * c + 1) : zero4;
+            const uint4 xb2 = v1 ? __ldg(xr1 + 16 * c + 2) : zero4, xb3 = v1 ? __ldg(xr1 + 16 * c + 3) : zero4;
+            mma_mxfp4_32(acc, xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w2, s2);
+        }
+        if (v0) *reinterpret_cast<float2*>(y + (size_t)pr0 * D + col_base + 2 * t) = make_float2(acc[0], acc[1]);
+        if (v1) *reinterpret_cast<float2*>(y + (size_t)pr1 * D + col_base + 2 * t) = make_float2(acc[2], acc[3]);
+    }
+}
+
+}  // namespace dsv41_mxfp4
+
+// HBM-only swap-AB kernels. Grid: (maxu, N / (16 * WPC)), Block: 32 * WPC. Same arguments as gu_m8 / dn_m8.
+#define DEF_GU_SC(NAME, TT, WPC)                                                                                      \
+    extern "C" __global__ void __launch_bounds__(32 * WPC) NAME(                                                      \
+        const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,                                                 \
+        const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,                                  \
+        const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,                                  \
+        int D, int I, float limit,                                                                                    \
+        const int* __restrict__ active_ids, const int* __restrict__ active_count,                                     \
+        const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                       \
+        const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {                                            \
+        __shared__ dsv41_mxfp4::ScSmem<true> sm[WPC];                                                                 \
+        const int u = blockIdx.x;                                                                                     \
+        dsv41_mxfp4::pdl_wait();                                                                                      \
+        if (u >= active_count[0]) return;                                                                             \
+        const int cnt = member_cnt[u];                                                                                \
+        if (cnt <= 0) return;                                                                                         \
+        const int warp = threadIdx.x >> 5;                                                                            \
+        dsv41_mxfp4::sc_warp<true, TT>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, limit,     \
+                                       active_ids[u], cnt, member_off[u], members, xd, nullptr,                       \
+                                       (blockIdx.y * WPC + warp) * 16, sm[warp]);                                     \
+        dsv41_mxfp4::pdl_launch();                                                                                    \
+    }
+
+#define DEF_DN_SC(NAME, TT, WPC)                                                                                      \
+    extern "C" __global__ void __launch_bounds__(32 * WPC) NAME(                                                      \
+        const __nv_bfloat16* __restrict__ xd,                                                                         \
+        const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,                                  \
+        int I, int D,                                                                                                 \
+        const int* __restrict__ active_ids, const int* __restrict__ active_count,                                     \
+        const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                       \
+        const int* __restrict__ members, float* __restrict__ y) {                                                     \
+        __shared__ dsv41_mxfp4::ScSmem<false> sm[WPC];                                                                \
+        const int u = blockIdx.x;                                                                                     \
+        dsv41_mxfp4::pdl_wait();                                                                                      \
+        if (u >= active_count[0]) return;                                                                             \
+        const int cnt = member_cnt[u];                                                                                \
+        if (cnt <= 0) return;                                                                                         \
+        const int warp = threadIdx.x >> 5;                                                                            \
+        dsv41_mxfp4::sc_warp<false, TT>(xd, 0, 1, w2_codes, w2_scales, w2_codes, w2_scales, I, D, 0.f,               \
+                                        active_ids[u], cnt, member_off[u], members, nullptr, y,                       \
+                                        (blockIdx.y * WPC + warp) * 16, sm[warp]);                                    \
+        dsv41_mxfp4::pdl_launch();                                                                                    \
+    }
+
+DEF_GU_SC(tf_dsv41_mxfp4_gu_sc1, 1, 1)
+DEF_GU_SC(tf_dsv41_mxfp4_gu_sc2, 2, 4)
+DEF_DN_SC(tf_dsv41_mxfp4_dn_sc1, 1, 1)
+DEF_DN_SC(tf_dsv41_mxfp4_dn_sc2, 2, 4)
+
+// Split HBM3e + Grace NVLink-C2C swap-AB kernels. Grid: (maxu, N / 32), Block: 128 (same as gu_m8_split / dn_m8_split).
+// Host experts (grouped first) run the 512B-coalesced C2C staging tile on every 32-column CTA; HBM experts run four
+// 16-column swap-AB warps on the first N / 64 column CTAs (the rest exit). SMEM is shared between the two paths.
+#define DEF_GU_SC_SPLIT(NAME, TT, M16)                                                                                \
+    extern "C" __global__ void __launch_bounds__(128) NAME(                                                           \
+        const __nv_bfloat16* __restrict__ X, int x_stride, int top_k,                                                 \
+        const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,                                  \
+        const uint8_t* __restrict__ w3_codes, const uint8_t* __restrict__ w3_scales,                                  \
+        const uint8_t* __restrict__ host_w1_codes, const uint8_t* __restrict__ host_w1_scales,                        \
+        const uint8_t* __restrict__ host_w3_codes, const uint8_t* __restrict__ host_w3_scales,                        \
+        int hbm_e, int D, int I, float limit,                                                                         \
+        const int* __restrict__ active_ids, const int* __restrict__ active_count,                                     \
+        const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                       \
+        const int* __restrict__ members, __nv_bfloat16* __restrict__ xd) {                                            \
+        constexpr size_t SC_B = 4 * sizeof(dsv41_mxfp4::ScSmem<true>);                                               \
+        constexpr size_t HO_B = 4 * 8 * 32 * sizeof(uint4) + 4 * 8 * 160;                                             \
+        __shared__ __align__(16) uint8_t smem[SC_B > HO_B ? SC_B : HO_B];                                             \
+        const int u = blockIdx.x;                                                                                     \
+        dsv41_mxfp4::pdl_wait();                                                                                      \
+        if (u >= active_count[0]) return;                                                                             \
+        const int cnt = member_cnt[u];                                                                                \
+        if (cnt <= 0) return;                                                                                         \
+        const int slot = active_ids[u];                                                                               \
+        if (slot >= hbm_e) {                                                                                          \
+            dsv41_mxfp4::host_gate_up_tile<M16>(                                                                      \
+                X, x_stride, top_k, host_w1_codes, host_w1_scales, host_w3_codes, host_w3_scales, D, I, limit,        \
+                slot - hbm_e, cnt, member_off[u], members, xd, reinterpret_cast<uint4(*)[8][32]>(smem),               \
+                reinterpret_cast<uint8_t(*)[8 * 160]>(smem + 4 * 8 * 32 * sizeof(uint4)));                            \
+        } else {                                                                                                      \
+            if ((int)blockIdx.y >= (I >> 6)) return;                                                                  \
+            const int warp = threadIdx.x >> 5;                                                                        \
+            dsv41_mxfp4::sc_warp<true, TT>(X, x_stride, top_k, w1_codes, w1_scales, w3_codes, w3_scales, D, I, limit, \
+                                           slot, cnt, member_off[u], members, xd, nullptr, (blockIdx.y * 4 + warp) * 16, \
+                                           reinterpret_cast<dsv41_mxfp4::ScSmem<true>*>(smem)[warp]);                 \
+        }                                                                                                             \
+        dsv41_mxfp4::pdl_launch();                                                                                    \
+    }
+
+#define DEF_DN_SC_SPLIT(NAME, TT, M16)                                                                                \
+    extern "C" __global__ void __launch_bounds__(128) NAME(                                                           \
+        const __nv_bfloat16* __restrict__ xd,                                                                         \
+        const uint8_t* __restrict__ w2_codes, const uint8_t* __restrict__ w2_scales,                                  \
+        const uint8_t* __restrict__ host_w2_codes, const uint8_t* __restrict__ host_w2_scales,                        \
+        int hbm_e, int I, int D,                                                                                      \
+        const int* __restrict__ active_ids, const int* __restrict__ active_count,                                     \
+        const int* __restrict__ member_off, const int* __restrict__ member_cnt,                                       \
+        const int* __restrict__ members, float* __restrict__ y) {                                                     \
+        constexpr size_t SC_B = 4 * sizeof(dsv41_mxfp4::ScSmem<false>);                                              \
+        constexpr size_t HO_B = 4 * 576 * sizeof(uint4) + 4 * 8 * 72;                                                 \
+        __shared__ __align__(16) uint8_t smem[SC_B > HO_B ? SC_B : HO_B];                                             \
+        const int u = blockIdx.x;                                                                                     \
+        dsv41_mxfp4::pdl_wait();                                                                                      \
+        if (u >= active_count[0]) return;                                                                             \
+        const int cnt = member_cnt[u];                                                                                \
+        if (cnt <= 0) return;                                                                                         \
+        const int slot = active_ids[u];                                                                               \
+        if (slot >= hbm_e) {                                                                                          \
+            dsv41_mxfp4::host_down_tile<M16>(xd, host_w2_codes, host_w2_scales, I, D, slot - hbm_e, cnt,              \
+                                             member_off[u], members, y, reinterpret_cast<uint4(*)[576]>(smem),        \
+                                             reinterpret_cast<uint8_t(*)[8 * 72]>(smem + 4 * 576 * sizeof(uint4)));   \
+        } else {                                                                                                      \
+            if ((int)blockIdx.y >= (D >> 6)) return;                                                                  \
+            const int warp = threadIdx.x >> 5;                                                                        \
+            dsv41_mxfp4::sc_warp<false, TT>(xd, 0, 1, w2_codes, w2_scales, w2_codes, w2_scales, I, D, 0.f, slot, cnt, \
+                                            member_off[u], members, nullptr, y, (blockIdx.y * 4 + warp) * 16,         \
+                                            reinterpret_cast<dsv41_mxfp4::ScSmem<false>*>(smem)[warp]);               \
+        }                                                                                                             \
+        dsv41_mxfp4::pdl_launch();                                                                                    \
+    }
+
+DEF_GU_SC_SPLIT(tf_dsv41_mxfp4_gu_sc1_split, 1, false)
+DEF_GU_SC_SPLIT(tf_dsv41_mxfp4_gu_sc2_split, 2, true)
+DEF_DN_SC_SPLIT(tf_dsv41_mxfp4_dn_sc1_split, 1, false)
+DEF_DN_SC_SPLIT(tf_dsv41_mxfp4_dn_sc2_split, 2, true)
+
+// TF_DS_DUMP_EXPERT_COUNTS: adds 1 (launches) and its tokens to counts[e][0..1] for every routed expert of this decode
+// launch (counters in Grace-mapped memory). Reads only `pick`; never feeds a result. Block: 512, Grid: 1.
+extern "C" __global__ void __launch_bounds__(512)
+tf_dsv41_mxfp4_count(const int* __restrict__ pick, int R, int slots, int top_k, int E_routed, unsigned* __restrict__ counts) {
+    __shared__ int seen[512];
+    const int tid = threadIdx.x;
+    seen[tid] = 0;
+    __syncthreads();
+    dsv41_mxfp4::pdl_wait();
+    const int P = R * top_k;
+    for (int p = tid; p < P; p += 512) {
+        const int r = p / top_k;
+        const int s = p - r * top_k;
+        const int e = pick[r * slots + s];
+        if (e >= 0 && e < E_routed && e < 512) atomicAdd(&seen[e], 1);
+    }
+    __syncthreads();
+    if (tid < E_routed && seen[tid] > 0) {
+        atomicAdd(&counts[2 * tid], 1u);
+        atomicAdd(&counts[2 * tid + 1], (unsigned)seen[tid]);
+    }
+    dsv41_mxfp4::pdl_launch();
+}
