@@ -1,6 +1,6 @@
 //! The family's one-hop RDMA all-gather of small fp32 slices (TP decode on GB10), host half: the Python build's
 //! cuda/rdma_gather.cu v7 in Zig. The staging kernel copies this rank's slice into a slot of pinned host memory and
-//! rings a doorbell; the proxy thread splits the slot over the node's RDMA devices and writes the parts, with an
+//! rings a doorbell; the proxy thread routes the slot over one or more RDMA devices and writes the parts, with an
 //! immediate, into every peer's receive slot for this rank; a peer's proxy sees each part's receive completion and,
 //! once all of a sequence's parts are in, publishes it in that peer's flag; the collecting kernel waits for the flags
 //! and copies the slots out in rank order (or straight into the caller's views). The kernel pair is rdma_gather.cu's
@@ -19,8 +19,9 @@ pub const max_devices = seqs.max_devices;
 const recv_depth = 256; // receive requests kept posted on every QP (a write with immediate consumes one)
 const send_depth = 512;
 const cq_depth = 4096;
-const stage_threads = 512;
 const collect_threads = 256;
+const chunk_early_bytes = 320 * 1024;
+const chunk_default_bytes = 640 * 1024;
 const mtu_4096 = 5;
 const wc_recv_rdma_with_imm = 129;
 const host_register_portable = 0x01;
@@ -28,14 +29,15 @@ const host_register_devicemap = 0x02;
 
 pub const Error = error{ VerbsFailed, PostFailed, BadInfo, TooLarge, Failed, NoHostRegister } || cuda.Error || fabric.verbs.Error || std.posix.MMapError || std.Thread.SpawnError;
 
-/// The Python build's switches, with their defaults (TF_RDMA_SLOTS, TF_RDMA_STAGE_BLOCKS, ..., TF_RDMA_PDL as served).
 pub const Settings = struct {
-    slots: u32 = 4,
+    slots: u32 = 0, // auto: 8 on GB300 TP2, 4 elsewhere; TF_RDMA_SLOTS overrides
     max_bytes: usize,
     gid_index: u8 = 5,
-    stage_blocks: u32 = 16,
-    collect_blocks: u32 = 48,
+    stage_blocks: u32 = 0, // auto: architecture-specific cap
+    collect_blocks: u32 = 0,
     collect_grain: u32 = 4,
+    single_rail_max: u32 = 256 * 1024, // TF_RDMA_SINGLE_RAIL_BYTES=0 keeps striping
+    chunk: ?bool = null, // TF_RDMA_CHUNK=0 disables, =1 lowers the crossover to 320 KiB
     pdl: bool = true,
     own_early: bool = true,
     unroll: bool = true,
@@ -43,13 +45,14 @@ pub const Settings = struct {
     probing: bool = false,
 };
 
-/// What the other side's queue pairs toward this rank need (a device each), and where this rank's receive ring is.
+/// QPs are indexed by device. With two rails, indices 2 and 3 describe the devices' whole-slot QPs.
 pub const Info = extern struct {
     devices: u32,
     qpn: [max_devices]u32,
     psn: [max_devices]u32,
     rkey: [max_devices]u32,
     gid: [max_devices][16]u8,
+    layout: u32, // protocol version, chunking and slot count, in the old alignment gap
     recv: u64,
 };
 
@@ -60,14 +63,34 @@ pub const Kernels = struct {
     collect_into: cuda.Function,
     stage_bf16: cuda.Function,
     collect_into_bf16: cuda.Function,
+    chunks: ?ChunkKernels = null,
+
+    const ChunkKernels = struct {
+        stage: cuda.Function,
+        stage_bf16: cuda.Function,
+        collect: cuda.Function,
+        collect_bf16: cuda.Function,
+    };
 
     pub fn load(m: cuda.Module) cuda.Error!Kernels {
+        var chunk_stage: cuda.abi.Function = null;
+        const rc = m.d.api.cuModuleGetFunction(&chunk_stage, m.handle, "dsv41_rdma_stage_chunk");
+        const chunks: ?ChunkKernels = if (rc == cuda.abi.error_not_found) null else blk: {
+            try m.d.check(rc, "cuModuleGetFunction");
+            break :blk .{
+                .stage = .{ .d = m.d, .handle = chunk_stage },
+                .stage_bf16 = try m.function("dsv41_rdma_stage_bf16_chunk"),
+                .collect = try m.function("dsv41_rdma_collect_chunk"),
+                .collect_bf16 = try m.function("dsv41_rdma_collect_bf16_chunk"),
+            };
+        };
         return .{
             .stage = try m.function("dsv41_rdma_stage"),
             .collect = try m.function("dsv41_rdma_collect"),
             .collect_into = try m.function("dsv41_rdma_collect_into"),
             .stage_bf16 = try m.function("dsv41_rdma_stage_bf16"),
             .collect_into_bf16 = try m.function("dsv41_rdma_collect_into_bf16"),
+            .chunks = chunks,
         };
     }
 };
@@ -115,8 +138,8 @@ const Pinned = struct {
     }
 };
 
-/// One RDMA device: its context, protection domain, one completion queue for every QP, the rings' registrations and an
-/// RC queue pair per peer.
+/// One RDMA device and CQ. A two-rail ring uses separate QPs for striped writes and whole-slot writes, so the
+/// receiver can distinguish them by QP while keeping the sequence immediate unchanged.
 const Nic = struct {
     ctx: *vabi.Context,
     pd: *vabi.Pd,
@@ -124,8 +147,8 @@ const Nic = struct {
     mr_send: *vabi.Mr,
     mr_recv: *vabi.Mr,
     gid: [16]u8,
-    qps: [max_ranks]?*vabi.Qp = @splat(null),
-    psns: [max_ranks]u32 = @splat(0),
+    qps: [2][max_ranks]?*vabi.Qp = @splat(@splat(null)),
+    psns: [2][max_ranks]u32 = @splat(@splat(0)),
 };
 
 const Peer = struct {
@@ -142,6 +165,8 @@ pub const Ring = struct {
     v: *const Verbs = undefined,
     k: Kernels,
     s: Settings,
+    gb300: bool,
+    chunk_min: u32,
     rank: u32,
     world: u32,
     hr: HostReg,
@@ -179,8 +204,26 @@ pub const Ring = struct {
     }
 
     /// Rings, metadata and queue pairs (in INIT, receives posted) on `devices`; `connect` with every rank's `info` next.
-    pub fn create(gpa: std.mem.Allocator, d: *const cuda.Driver, k: Kernels, devices: []const []const u8, rank: u32, world: u32, s: Settings) Error!*Ring {
+    pub fn create(gpa: std.mem.Allocator, d: *const cuda.Driver, k: Kernels, devices: []const []const u8, rank: u32, world: u32, settings: Settings) Error!*Ring {
         if (world < 2 or world > max_ranks or rank >= world or devices.len == 0 or devices.len > max_devices) return error.BadInfo;
+        const gb300 = k.chunks != null and try k.stage.attribute(.binary_version) == 103;
+        var s = settings;
+        s.slots = try envInt("TF_RDMA_SLOTS", if (s.slots != 0) s.slots else if (gb300 and world == 2) 8 else 4);
+        s.single_rail_max = try envInt("TF_RDMA_SINGLE_RAIL_BYTES", s.single_rail_max);
+        if (std.c.getenv("TF_RDMA_CHUNK")) |value| {
+            const mode = std.fmt.parseInt(u1, std.mem.span(value), 10) catch return error.BadInfo;
+            s.chunk = mode != 0;
+        }
+        const chunk_min: u32 = if (k.chunks == null or world != 2 or devices.len != 2 or s.slots < 4)
+            0
+        else if (s.chunk) |enabled|
+            if (enabled) chunk_early_bytes else 0
+        else if (gb300)
+            chunk_default_bytes
+        else
+            0;
+        if (s.stage_blocks == 0) s.stage_blocks = if (gb300) 64 else 16;
+        if (s.collect_blocks == 0) s.collect_blocks = if (gb300) 96 else 48;
         if (s.slots < 2 or s.slots > seqs.max_slots or s.max_bytes == 0 or s.max_bytes % 64 != 0) return error.BadInfo;
         const r = try gpa.create(Ring);
         errdefer gpa.destroy(r);
@@ -197,17 +240,17 @@ pub const Ring = struct {
         var scalars = try cuda.DeviceBuffer.alloc(d, 80);
         errdefer scalars.free();
         try scalars.fill8(0, null);
-        r.* = .{ .d = d, .verbs = verbs, .k = k, .s = s, .rank = rank, .world = world, .hr = hr, .send = send, .recv = recv, .meta = meta, .scalars = scalars };
+        r.* = .{ .d = d, .verbs = verbs, .k = k, .s = s, .gb300 = gb300, .chunk_min = chunk_min, .rank = rank, .world = world, .hr = hr, .send = send, .recv = recv, .meta = meta, .scalars = scalars };
         r.v = &r.verbs;
         errdefer for (r.nics[0..r.nd]) |*n| r.closeNic(n);
         for (devices) |name| {
-            r.nics[r.nd] = try r.openNic(name);
+            r.nics[r.nd] = try r.openNic(name, devices.len == 2);
             r.nd += 1;
         }
         return r;
     }
 
-    fn openNic(r: *Ring, name: []const u8) Error!Nic {
+    fn openNic(r: *Ring, name: []const u8, whole_slot: bool) Error!Nic {
         const api = r.v.api;
         const ctx = try r.v.openDevice(name);
         errdefer _ = api.ibv_close_device(ctx);
@@ -222,33 +265,37 @@ pub const Ring = struct {
         errdefer _ = api.ibv_dereg_mr(mr_recv);
         const gid = try r.v.gid(ctx, 1, r.s.gid_index);
         var nic: Nic = .{ .ctx = ctx, .pd = pd, .cq = cq, .mr_send = mr_send, .mr_recv = mr_recv, .gid = gid.raw };
-        errdefer for (nic.qps) |q| if (q) |qp| {
-            _ = api.ibv_destroy_qp(qp);
-        };
-        for (0..r.world) |p| {
-            if (p == r.rank) continue;
-            var init: vabi.QpInitAttr = .{ .send_cq = cq, .recv_cq = cq, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = recv_depth, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 0 }, .qp_type = vabi.qpt_rc };
-            const qp = api.ibv_create_qp(pd, &init) orelse return error.VerbsFailed;
-            nic.qps[p] = qp;
-            var a: vabi.QpAttr = .{ .qp_state = vabi.qps_init, .port_num = 1, .qp_access_flags = vabi.access_remote_write };
-            const m = vabi.mask;
-            if (api.ibv_modify_qp(qp, &a, m.state | m.pkey_index | m.port | m.access_flags) != 0) return error.VerbsFailed;
-            for (0..recv_depth) |_| try postRecv(ctx, qp);
-            nic.psns[p] = (qp.qp_num *% 2654435761) & 0xFF_FFFF;
+        errdefer closeQps(r.v, &nic);
+        for (0..if (whole_slot) @as(usize, 2) else 1) |kind| {
+            for (0..r.world) |p| {
+                if (p == r.rank) continue;
+                var init: vabi.QpInitAttr = .{ .send_cq = cq, .recv_cq = cq, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = recv_depth, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 0 }, .qp_type = vabi.qpt_rc };
+                const qp = api.ibv_create_qp(pd, &init) orelse return error.VerbsFailed;
+                nic.qps[kind][p] = qp;
+                var a: vabi.QpAttr = .{ .qp_state = vabi.qps_init, .port_num = 1, .qp_access_flags = vabi.access_remote_write };
+                const m = vabi.mask;
+                if (api.ibv_modify_qp(qp, &a, m.state | m.pkey_index | m.port | m.access_flags) != 0) return error.VerbsFailed;
+                for (0..recv_depth) |_| try postRecv(ctx, qp);
+                nic.psns[kind][p] = (qp.qp_num *% 2654435761) & 0xFF_FFFF;
+            }
         }
         return nic;
     }
 
     fn closeNic(r: *Ring, n: *Nic) void {
         const api = r.v.api;
-        for (n.qps) |q| if (q) |qp| {
-            _ = api.ibv_destroy_qp(qp);
-        };
+        closeQps(r.v, n);
         _ = api.ibv_dereg_mr(n.mr_recv);
         _ = api.ibv_dereg_mr(n.mr_send);
         _ = api.ibv_destroy_cq(n.cq);
         _ = api.ibv_dealloc_pd(n.pd);
         _ = api.ibv_close_device(n.ctx);
+    }
+
+    fn closeQps(v: *const Verbs, nic: *const Nic) void {
+        for (nic.qps) |qs| for (qs) |q| {
+            if (q) |qp| _ = v.api.ibv_destroy_qp(qp);
+        };
     }
 
     pub fn destroy(r: *Ring, gpa: std.mem.Allocator) void {
@@ -267,14 +314,26 @@ pub const Ring = struct {
     pub fn info(r: *const Ring, p: u32) Info {
         var out: Info = std.mem.zeroes(Info);
         out.devices = r.nd;
+        out.layout = r.layout();
         out.recv = @intFromPtr(r.recv.mem.ptr);
         for (r.nics[0..r.nd], 0..) |n, d| {
-            out.qpn[d] = if (n.qps[p]) |qp| qp.qp_num else 0;
-            out.psn[d] = n.psns[p];
+            for (0..r.qpKinds()) |kind| {
+                const i = d + kind * r.nd;
+                out.qpn[i] = if (n.qps[kind][p]) |qp| qp.qp_num else 0;
+                out.psn[i] = n.psns[kind][p];
+            }
             out.rkey[d] = n.mr_recv.rkey;
             out.gid[d] = n.gid;
         }
         return out;
+    }
+
+    fn layout(r: *const Ring) u32 {
+        return (r.chunk_min << 6) | 0x20 | r.s.slots;
+    }
+
+    fn qpKinds(r: *const Ring) usize {
+        return if (r.nd == 2) 2 else 1;
     }
 
     /// `remote[p]`: what rank p's `info(rank)` gave. Moves every QP to RTR and RTS (the Python build's attributes).
@@ -284,16 +343,19 @@ pub const Ring = struct {
         const m = vabi.mask;
         for (remote, 0..) |ri, p| {
             if (p == r.rank) continue;
-            if (ri.devices != r.nd) return error.BadInfo;
+            if (ri.devices != r.nd or ri.layout != r.layout()) return error.BadInfo;
             const peer = &r.peers[p];
             peer.* = .{ .qpn = ri.qpn, .psn = ri.psn, .rkey = ri.rkey, .gid = ri.gid, .recv = ri.recv };
             for (r.nics[0..r.nd], 0..) |n, d| {
-                const qp = n.qps[p].?;
-                var a: vabi.QpAttr = .{ .qp_state = vabi.qps_rtr, .path_mtu = mtu_4096, .dest_qp_num = ri.qpn[d], .rq_psn = ri.psn[d], .max_dest_rd_atomic = 1, .min_rnr_timer = 12 };
-                a.ah_attr = .{ .grh = .{ .dgid = .{ .raw = ri.gid[d] }, .sgid_index = r.s.gid_index, .hop_limit = 64 }, .is_global = 1, .port_num = 1 };
-                if (api.ibv_modify_qp(qp, &a, m.state | m.av | m.path_mtu | m.dest_qpn | m.rq_psn | m.max_dest_rd_atomic | m.min_rnr_timer) != 0) return error.VerbsFailed;
-                a = .{ .qp_state = vabi.qps_rts, .timeout = 14, .retry_cnt = 7, .rnr_retry = 7, .sq_psn = n.psns[p], .max_rd_atomic = 1 };
-                if (api.ibv_modify_qp(qp, &a, m.state | m.timeout | m.retry_cnt | m.rnr_retry | m.sq_psn | m.max_qp_rd_atomic) != 0) return error.VerbsFailed;
+                for (0..r.qpKinds()) |kind| {
+                    const i = d + kind * r.nd;
+                    const qp = n.qps[kind][p].?;
+                    var a: vabi.QpAttr = .{ .qp_state = vabi.qps_rtr, .path_mtu = mtu_4096, .dest_qp_num = ri.qpn[i], .rq_psn = ri.psn[i], .max_dest_rd_atomic = 1, .min_rnr_timer = 12 };
+                    a.ah_attr = .{ .grh = .{ .dgid = .{ .raw = ri.gid[d] }, .sgid_index = r.s.gid_index, .hop_limit = 64 }, .is_global = 1, .port_num = 1 };
+                    if (api.ibv_modify_qp(qp, &a, m.state | m.av | m.path_mtu | m.dest_qpn | m.rq_psn | m.max_dest_rd_atomic | m.min_rnr_timer) != 0) return error.VerbsFailed;
+                    a = .{ .qp_state = vabi.qps_rts, .timeout = 14, .retry_cnt = 7, .rnr_retry = 7, .sq_psn = n.psns[kind][p], .max_rd_atomic = 1 };
+                    if (api.ibv_modify_qp(qp, &a, m.state | m.timeout | m.retry_cnt | m.rnr_retry | m.sq_psn | m.max_qp_rd_atomic) != 0) return error.VerbsFailed;
+                }
             }
         }
     }
@@ -333,9 +395,8 @@ pub const Ring = struct {
 
     fn proxyLoop(r: *Ring) void {
         const nd = r.nd;
-        const need: u32 = (r.world - 1) * nd;
-        var sends: seqs.Sends = .{ .need = need, .slots = r.s.slots };
-        var arrivals: seqs.Arrivals = .{ .nd = nd };
+        var sends: seqs.Sends = .{ .slots = r.s.slots };
+        var arrivals: seqs.Arrivals = .{ .nd = nd, .slots = r.s.slots };
         var posted: u64 = 0;
         var wc: [64]vabi.Wc = undefined;
         while (r.running.load(.monotonic)) {
@@ -343,16 +404,23 @@ pub const Ring = struct {
             while (posted < ring) {
                 const q = posted + 1;
                 const slot: usize = @intCast(q % r.s.slots);
-                const n = @atomicLoad(u64, &r.sizes()[slot], .acquire);
-                for (r.nics[0..nd], 0..) |nic, d| {
-                    const pt = seqs.part(n, nd, @intCast(d));
+                const size = @atomicLoad(u64, &r.sizes()[slot], .acquire);
+                const n = size & ~seqs.force_stripe;
+                const single = seqs.singleRail(size, r.s.single_rail_max, nd, q);
+                const rail_count: u32 = if (single != null) 1 else nd;
+                const first = single orelse 0;
+                const qp_kind = @intFromBool(single != null);
+                sends.post(q, (r.world - 1) * rail_count);
+                for (r.nics[first..][0..rail_count], 0..) |nic, i| {
+                    const d = first + i;
+                    const pt = seqs.part(n, rail_count, @intCast(i));
                     const off: usize = @intCast(pt.off);
                     const len: usize = @intCast(pt.len);
                     for (0..r.world) |p| {
                         if (p == r.rank) continue;
                         const local = r.send.mem[slot * r.s.max_bytes + off ..][0..len];
                         const at: u64 = @intCast((slot * r.world + r.rank) * r.s.max_bytes + off);
-                        postWrite(nic.ctx, nic.qps[p].?, local, nic.mr_send.lkey, r.peers[p].recv + at, r.peers[p].rkey[d], q) catch {
+                        postWrite(nic.ctx, nic.qps[qp_kind][p].?, local, nic.mr_send.lkey, r.peers[p].recv + at, r.peers[p].rkey[d], q) catch {
                             r.fail("ibv_post_send failed");
                             return;
                         };
@@ -360,7 +428,7 @@ pub const Ring = struct {
                 }
                 posted = q;
             }
-            for (r.nics[0..nd], 0..) |nic, d| {
+            for (r.nics[0..nd], 0..) |*nic, d| {
                 const k = nic.ctx.ops.poll_cq(nic.cq, wc.len, &wc);
                 if (k < 0) {
                     r.fail("ibv_poll_cq failed");
@@ -372,14 +440,17 @@ pub const Ring = struct {
                         return;
                     }
                     if (w.opcode == wc_recv_rdma_with_imm) {
-                        const p = r.peerOf(nic, w.qp_num) orelse {
+                        const lane = r.peerQp(nic, w.qp_num) orelse {
                             r.fail("receive completion on an unknown QP");
                             return;
                         };
-                        const got = arrivals.arrive(p, d, w.imm_data);
+                        const got = arrivals.arrive(lane.peer, d, w.imm_data, lane.single) orelse {
+                            r.fail("unexpected RDMA sequence or rail");
+                            return;
+                        };
                         var q = got.from;
-                        while (q <= got.to) : (q += 1) @atomicStore(u64, r.flagAt(q, p), q, .release);
-                        postRecv(nic.ctx, nic.qps[p].?) catch {
+                        while (q <= got.to) : (q += 1) @atomicStore(u64, r.flagAt(q, lane.peer), q, .release);
+                        postRecv(nic.ctx, lane.qp) catch {
                             r.fail("ibv_post_recv failed");
                             return;
                         };
@@ -396,8 +467,14 @@ pub const Ring = struct {
         return &r.flags()[slot * r.world + p];
     }
 
-    fn peerOf(r: *const Ring, nic: Nic, qpn: u32) ?usize {
-        for (0..r.world) |p| if (nic.qps[p]) |qp| if (qp.qp_num == qpn) return p;
+    fn peerQp(r: *const Ring, nic: *const Nic, qpn: u32) ?struct { peer: usize, qp: *vabi.Qp, single: bool } {
+        for (0..r.qpKinds()) |kind| {
+            for (nic.qps[kind][0..r.world], 0..) |entry, p| {
+                if (entry) |qp| {
+                    if (qp.qp_num == qpn) return .{ .peer = p, .qp = qp, .single = kind == 1 };
+                }
+            }
+        }
         return null;
     }
 
@@ -418,10 +495,26 @@ pub const Ring = struct {
 
     fn gatherPacked(r: *Ring, stream: cuda.Stream, send: DevicePtr, vectors: u32, recv: DevicePtr, bf16: bool) Error!void {
         if (r.failure() != null) return error.Failed;
-        if (@as(usize, vectors) * 16 > r.s.max_bytes) return error.TooLarge;
-        const own_bytes = @as(u64, vectors) * (if (bf16) @as(u64, 32) else 16);
+        const wire_bytes = @as(usize, vectors) * 16;
+        if (wire_bytes > r.s.max_bytes) return error.TooLarge;
+        const vector_bytes: u64 = if (bf16) 32 else 16;
+        const own_bytes = @as(u64, vectors) * vector_bytes;
         const own: DevicePtr = if (r.s.own_early) recv + r.rank * own_bytes else 0;
-        try r.stage(stream, send, vectors, own, vectors, vectors, bf16);
+        if (r.chunk_min != 0 and wire_bytes >= r.chunk_min) {
+            // Keep the second chunk's start 32-byte aligned when the input/output is aligned.
+            const first = std.mem.alignForward(u32, vectors / 2, 2);
+            const next = @as(u64, first) * vector_bytes;
+            try r.stage(stream, send, first, own, first, first, bf16, true);
+            try r.stage(stream, send + next, vectors - first, if (own != 0) own + next else 0, vectors - first, vectors - first, bf16, true);
+            try r.collectPacked(stream, send, recv, first, vectors, bf16, true, 1);
+            try r.collectPacked(stream, send + next, recv + next, vectors - first, vectors, bf16, true, 0);
+        } else {
+            try r.stage(stream, send, vectors, own, vectors, vectors, bf16, false);
+            try r.collectPacked(stream, send, recv, vectors, vectors, bf16, false, 0);
+        }
+    }
+
+    fn collectPacked(r: *Ring, stream: cuda.Stream, send: DevicePtr, recv: DevicePtr, vectors: u32, rank_vectors: u32, bf16: bool, chunk: bool, seq_back: c_int) Error!void {
         var a: cuda.Args = .{};
         a.add(send);
         a.add(recv);
@@ -438,9 +531,13 @@ pub const Ring = struct {
         a.add(@as(c_int, @intFromBool(r.s.own_early)));
         a.add(@as(c_int, @intFromBool(r.s.unroll)));
         a.add(@as(c_int, @intFromBool(r.s.pdl)));
-        const per = collect_threads * r.s.collect_grain;
-        const blocks = std.math.clamp((@as(u64, vectors) * r.world + per - 1) / per, 1, r.s.collect_blocks);
-        const kernel = if (bf16) r.k.collect_into_bf16 else r.k.collect;
+        const kernel = if (chunk) blk: {
+            a.add(@as(c_int, @intCast(rank_vectors)));
+            a.add(seq_back);
+            const k = r.k.chunks.?;
+            break :blk if (bf16) k.collect_bf16 else k.collect;
+        } else if (bf16) r.k.collect_into_bf16 else r.k.collect;
+        const blocks = r.collectBlocks(@as(u64, vectors) * r.world);
         try cuda.launch.launch(kernel, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = collect_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
     }
 
@@ -466,7 +563,7 @@ pub const Ring = struct {
             if (p != r.rank) copy4 += @as(u64, rows) * t.row4;
         }
         const mine = dsts[r.rank];
-        try r.stage(stream, send, n4, mine.ptr, if (mine.ptr != 0) mine.row4 else n4, if (mine.ptr != 0) mine.stride4 else n4, false);
+        try r.stage(stream, send, n4, mine.ptr, if (mine.ptr != 0) mine.row4 else n4, if (mine.ptr != 0) mine.stride4 else n4, false, false);
         var a: cuda.Args = .{};
         a.add(dd);
         a.add(@as(c_int, @intCast(rows)));
@@ -480,8 +577,7 @@ pub const Ring = struct {
         a.add(r.probe());
         a.add(r.metaDev(r.abortWord()));
         a.add(@as(c_int, @intFromBool(r.s.pdl)));
-        const per = collect_threads * r.s.collect_grain;
-        const blocks = std.math.clamp((copy4 + per - 1) / per, 1, r.s.collect_blocks);
+        const blocks = r.collectBlocks(copy4);
         try cuda.launch.launch(r.k.collect_into, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = collect_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
     }
 
@@ -489,7 +585,12 @@ pub const Ring = struct {
         return if (r.s.probing) r.scalar(16) else 0;
     }
 
-    fn stage(r: *Ring, stream: cuda.Stream, send: DevicePtr, n4: u32, own: DevicePtr, own_row4: u32, own_stride4: u64, bf16: bool) Error!void {
+    fn collectBlocks(r: *const Ring, vectors: u64) u32 {
+        const per = collect_threads * (if (r.gb300) @max(1, r.s.collect_grain / 2) else r.s.collect_grain);
+        return @intCast(std.math.clamp((vectors + per - 1) / per, 1, r.s.collect_blocks));
+    }
+
+    fn stage(r: *Ring, stream: cuda.Stream, send: DevicePtr, n4: u32, own: DevicePtr, own_row4: u32, own_stride4: u64, bf16: bool, chunk: bool) Error!void {
         var a: cuda.Args = .{};
         a.add(send);
         a.add(@as(c_int, @intCast(n4)));
@@ -510,12 +611,15 @@ pub const Ring = struct {
             a.add(@as(c_longlong, @intCast(own_stride4)));
         }
         a.add(@as(c_int, @intFromBool(r.s.pdl)));
-        const blocks = std.math.clamp((@as(u64, n4) + 1023) / 1024, 1, r.s.stage_blocks);
-        const kernel = if (bf16) r.k.stage_bf16 else r.k.stage;
+        const stage_threads: u32 = if (r.gb300) 256 else 512;
+        const stage_grain: u32 = if (r.gb300 and n4 <= 256 * 1024 / 16) 1 else 2;
+        const per = stage_grain * stage_threads;
+        const blocks = std.math.clamp((@as(u64, n4) + per - 1) / per, 1, r.s.stage_blocks);
+        const kernel = if (chunk) (if (bf16) r.k.chunks.?.stage_bf16 else r.k.chunks.?.stage) else if (bf16) r.k.stage_bf16 else r.k.stage;
         try cuda.launch.launch(kernel, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = stage_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
     }
 
-    /// (stage, doorbell to every flag, copy-out) mean ns over the probed gathers and their count; resets the sums.
+    /// Mean ns for stage, doorbell to every flag and copy-out, followed by count. Each chunk counts as a sample.
     pub fn probes(r: *Ring) Error![4]f64 {
         var host: [8]u64 = undefined;
         try r.scalars.download(16, std.mem.sliceAsBytes(&host));
@@ -524,6 +628,11 @@ pub const Ring = struct {
         return .{ @as(f64, @floatFromInt(host[0])) / n, @as(f64, @floatFromInt(host[1])) / n, @as(f64, @floatFromInt(host[2])) / n, @floatFromInt(host[3]) };
     }
 };
+
+fn envInt(name: [:0]const u8, fallback: u32) Error!u32 {
+    const value = std.c.getenv(name) orelse return fallback;
+    return std.fmt.parseInt(u32, std.mem.span(value), 10) catch error.BadInfo;
+}
 
 fn postRecv(ctx: *vabi.Context, qp: *vabi.Qp) Error!void {
     var wr: vabi.RecvWr = .{};
