@@ -132,7 +132,7 @@ pub fn Engine(comptime G: type) type {
             const use_st_experts = e.c.experts > 0 and !use_tfp6 and e.reader.stats.routed != .external;
             const expert_bytes = packed_expert_bytes orelse if (use_st_experts) blk: {
                 if (!@hasDecl(G, "safetensorsExpertsBytes")) return error.Qwen4RoutedLayer;
-                break :blk try G.safetensorsExpertsBytes(&e.c, e.reader.stats.routed, try admission.maxBatchRows(o), e.reader.stats.has_mtp);
+                break :blk try G.safetensorsExpertsBytes(&e.c, e.reader.stats.routed, try admission.maxBatchRowsFor(G.kind, o), e.reader.stats.has_mtp);
             } else try @import("moe_quant.zig").bytes(a, io, dir, &e.c, p);
             const total = try std.math.add(usize, bytes, expert_bytes);
             e.plan = if (@hasDecl(G, "planFor"))
@@ -147,6 +147,7 @@ pub fn Engine(comptime G: type) type {
             e.gpu = try loader.load(a, b, &e.c, p);
             e.stage = .gpu;
             if (comptime @hasDecl(G, "loadGpuEmbed")) e.gpu.loadGpuEmbed(&e.weights, &e.model, p);
+            if (comptime @hasDecl(G, "loadFusedWeights")) e.gpu.loadFusedWeights(&e.model);
             if (e.c.experts > 0) {
                 if (use_st_experts) {
                     if (!@hasDecl(G, "loadSafetensorsExperts")) return error.Qwen4RoutedLayer;
@@ -433,16 +434,17 @@ pub fn Engine(comptime G: type) type {
             if (!e.hasMtp()) return;
             const ml = e.mtp_layout.?;
             const mkv = slot.mtp_kv orelse return;
+            if (start > 0 and slot.mtp_len + 1 == start) {
+                _ = try e.mtpRunRows(slot, mkv, ml.last_off, prompt[start..][0..1], true, false, false, p);
+            }
             const head_to = @min(end, prompt.len - 1);
             if (head_to > start) {
                 const m = head_to - start;
                 _ = try e.mtpRunRows(slot, mkv, ml.hid_off, prompt[start + 1 ..][0..m], true, false, false, p);
             }
-            if (end == prompt.len) {
-                const last_row = end - start - 1;
-                try e.backend.copy(mkv, ml.last_off, mkv, ml.hid_off + last_row * e.c.wide() * 2, ml.last_len);
-                slot.mtp_ready = true;
-            }
+            const last_row = end - start - 1;
+            try e.backend.copy(mkv, ml.last_off, mkv, ml.hid_off + last_row * e.c.wide() * 2, ml.last_len);
+            if (end == prompt.len) slot.mtp_ready = true;
         }
         pub fn mtpRunRows(
             e: *Self,
@@ -640,7 +642,10 @@ pub fn Engine(comptime G: type) type {
             // 3. Attention HC + QSA over mtp_kv
             const attn_hc = try mtpHyper(&ops, c, mtp.layer.attention, h, true);
             const w_idx = mtp.layer.mixer.indexed;
-            const qkv_in = try ops.pack(attn_hc.mixed, &.{ w_idx.q, w_idx.k, w_idx.v, w_idx.index });
+            const qkv_in = if (@hasDecl(G, "fusedMtpIndexedMatrix")) blk: {
+                if (e.gpu.fusedMtpIndexedMatrix()) |fm| break :blk try ops.project(fm, attn_hc.mixed);
+                break :blk try ops.pack(attn_hc.mixed, &.{ w_idx.q, w_idx.k, w_idx.v, w_idx.index });
+            } else try ops.pack(attn_hc.mixed, &.{ w_idx.q, w_idx.k, w_idx.v, w_idx.index });
             const attn_out = try e.scratch.take(m, c.heads * c.head_dim, .bf16);
             try e.gpu.indexedMtpAtPos(
                 &e.scratch,
@@ -672,7 +677,18 @@ pub fn Engine(comptime G: type) type {
             const sums = try ops.scratch.take(h.rows, h.width / 256, .f32);
             const normed = try ops.scratch.take(h.rows, h.width, .bf16);
             try ops.gpu.hcNorm(hcw.norm, h, sums, normed, c.eps);
+            var pre_inj: ?Tensor = null;
             const low = blk: {
+                if (inject and @hasDecl(G, "projectHcDownInject")) {
+                    if (hcw.inject) |inj| {
+                        const y_down = try ops.scratch.take(normed.rows, @intCast(hcw.down.params.n), .bf16);
+                        const y_inj = try ops.scratch.take(normed.rows, @intCast(inj.params.n), .bf16);
+                        if (try ops.gpu.projectHcDownInject(hcw.down, inj, normed, y_down, y_inj, c.streams)) {
+                            pre_inj = y_inj;
+                            break :blk y_down;
+                        }
+                    }
+                }
                 if (@hasDecl(G, "projectHcDown")) {
                     const y = try ops.scratch.take(normed.rows, @intCast(hcw.down.params.n), .bf16);
                     if (try ops.gpu.projectHcDown(hcw.down, normed, y, c.streams)) break :blk y;
@@ -683,7 +699,7 @@ pub fn Engine(comptime G: type) type {
             const up = try ops.project(hcw.up, low);
             const mixed = try ops.hcMix(up, normed, c.streams);
             const injection = if (inject) blk: {
-                const raw = try ops.project(hcw.inject orelse return error.Qwen4InjectionMissing, normed);
+                const raw = pre_inj orelse try ops.project(hcw.inject orelse return error.Qwen4InjectionMissing, normed);
                 break :blk try ops.hcInjection(raw, c.streams);
             } else null;
             return .{ .mixed = mixed, .injection = injection };
@@ -696,6 +712,14 @@ pub fn Engine(comptime G: type) type {
                 if (comptime @hasDecl(G, "denseGateUpSwiglu")) {
                     const dst = try ops.scratch.take(x.rows, @intCast(dense.gate.params.n), .bf16);
                     if (try ops.gpu.denseGateUpSwiglu(dense.gate, dense.up, x, dst)) break :blk dst;
+                }
+                if (@hasDecl(G, "fusedMtpDenseGuMatrix")) {
+                    if (ops.gpu.fusedMtpDenseGuMatrix()) |fgu| {
+                        const gu_cat = try ops.project(fgu, x);
+                        const dst = try ops.scratch.take(x.rows, @intCast(dense.gate.params.n), .bf16);
+                        try ops.gpu.denseActSplit(gu_cat, dst);
+                        break :blk dst;
+                    }
                 }
                 break :blk try ops.swiglu(try ops.project(dense.gate, x), try ops.project(dense.up, x));
             };

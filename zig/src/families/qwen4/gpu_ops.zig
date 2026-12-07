@@ -22,6 +22,9 @@ pub fn Ops(comptime G: type) type {
         pre_readout: ?Tensor = null,
         down_preactivated: bool = false,
         inject_raw: bool = false,
+        cached_inject: ?Tensor = null,
+        cached_inject_layer: usize = 0,
+        cached_inject_b: graph.Boundary = .readout,
         trace: ?@import("node_trace.zig").Sink(B) = null,
         trace_layer: ?usize = null,
         trace_scope: []const u8 = "",
@@ -93,7 +96,28 @@ pub fn Ops(comptime G: type) type {
         }
         pub fn hcProject(o: *Self, layer: usize, b: graph.Boundary, p: graph.Projection, x: Tensor) !Tensor {
             const h = o.hc(layer, b);
+            if (p == .inject) {
+                if (o.cached_inject) |ci| {
+                    if (o.cached_inject_layer == layer and o.cached_inject_b == b) {
+                        o.cached_inject = null;
+                        return ci;
+                    }
+                }
+            }
             if (p == .down and o.trace == null) {
+                if (@hasDecl(G, "projectHcDownInject")) {
+                    if (h.inject) |inj| {
+                        const y = try o.take(x.rows, @intCast(h.down.params.n));
+                        const y_inj = try o.take(x.rows, @intCast(inj.params.n));
+                        if (try o.gpu.projectHcDownInject(h.down, inj, x, y, y_inj, o.model.c.streams)) {
+                            o.down_preactivated = true;
+                            o.cached_inject = y_inj;
+                            o.cached_inject_layer = layer;
+                            o.cached_inject_b = b;
+                            return y;
+                        }
+                    }
+                }
                 if (@hasDecl(G, "projectHcDown")) {
                     const y = try o.take(x.rows, @intCast(h.down.params.n));
                     if (try o.gpu.projectHcDown(h.down, x, y, o.model.c.streams)) {
@@ -213,7 +237,10 @@ pub fn Ops(comptime G: type) type {
                 .linear => |w| w,
                 else => return error.Qwen4LayerKind,
             };
-            const input = try o.pack(x, &.{ w.qkv, w.z, w.b, w.a });
+            const input = if (o.trace == null and @hasDecl(G, "fusedLinearMatrix")) blk: {
+                if (o.gpu.fusedLinearMatrix(layer)) |fm| break :blk try o.project(fm, x);
+                break :blk try o.pack(x, &.{ w.qkv, w.z, w.b, w.a });
+            } else try o.pack(x, &.{ w.qkv, w.z, w.b, w.a });
             try o.note(layer, "linear_attn", "projections", input);
             const out = try o.take(x.rows, o.model.c.valueWidth());
             const sums = try o.scratch.take(x.rows, o.model.c.valueWidth() / 32, .f32);
@@ -239,7 +266,10 @@ pub fn Ops(comptime G: type) type {
                 .indexed => |w| w,
                 else => return error.Qwen4LayerKind,
             };
-            const input = try o.pack(x, &.{ w.q, w.k, w.v, w.index });
+            const input = if (o.trace == null and @hasDecl(G, "fusedIndexedMatrix")) blk: {
+                if (o.gpu.fusedIndexedMatrix(layer)) |fm| break :blk try o.project(fm, x);
+                break :blk try o.pack(x, &.{ w.q, w.k, w.v, w.index });
+            } else try o.pack(x, &.{ w.q, w.k, w.v, w.index });
             try o.note(layer, "self_attn", "projections", input);
             const out = try o.take(x.rows, o.model.c.heads * o.model.c.head_dim);
             if (@hasDecl(@TypeOf(state.*), "segments")) {
@@ -339,6 +369,14 @@ pub fn Ops(comptime G: type) type {
                         const dst = try o.take(x.rows, @intCast(dense.gate.params.n));
                         if (try o.gpu.denseGateUpSwiglu(dense.gate, dense.up, x, dst)) break :gu_blk dst;
                     }
+                    if (o.trace == null and @hasDecl(G, "fusedDenseGuMatrix")) {
+                        if (o.gpu.fusedDenseGuMatrix(layer)) |fgu| {
+                            const gu_cat = try o.project(fgu, x);
+                            const dst = try o.take(x.rows, @intCast(dense.gate.params.n));
+                            try o.gpu.denseActSplit(gu_cat, dst);
+                            break :gu_blk dst;
+                        }
+                    }
                     break :gu_blk try o.swiglu(try o.project(dense.gate, x), try o.project(dense.up, x));
                 };
                 break :blk try o.project(dense.down, gu);
@@ -366,6 +404,7 @@ pub fn Ops(comptime G: type) type {
         }
         /// Every boundary writes the persistent residual in place before temporary ranges can be reused.
         pub fn finishLayer(o: *Self, h: Tensor) !void {
+            o.cached_inject = null;
             const live = o.hidden orelse return error.Qwen4ResidualMissing;
             if (h.offset != live.offset or h.width != live.width or h.rows != live.rows) return error.Qwen4ResidualMoved;
             try o.scratch.rewind(o.layer_mark);

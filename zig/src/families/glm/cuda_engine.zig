@@ -175,7 +175,7 @@ pub const Engine = struct {
         errdefer gpa.free(spans);
         for (spans, 0..) |*sp, q| sp.* = (try shard.Share.of(&c, q, held.total)).vocab;
         const block32 = if (is_tfq3 or exl3.isExl3(gpa, text)) null else try @import("cuda_experts.zig").wantsBlock32(gpa, text);
-        var m = try fw.Modules.load(d, ctx, block32, c.rope != 0, is_tfq3);
+        var m = try fw.Modules.load(gpa, d, ctx, block32, c.rope != 0, is_tfq3);
         errdefer m.deinit();
         if (o.settings.layers > c.layers) return error.BadLayers;
         const total_layers: u32 = if (o.settings.layers > 0) o.settings.layers else c.layers;

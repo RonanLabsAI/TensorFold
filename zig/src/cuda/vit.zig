@@ -231,6 +231,7 @@ pub const Gemms = struct {
     lt: cublaslt.Library,
     workspace: memory.DeviceBuffer,
     plans: std.AutoHashMapUnmanaged([3]u64, Linear) = .empty,
+    strided_plans: std.AutoHashMapUnmanaged([4]u64, Linear) = .empty,
     fp8_plans: std.AutoHashMapUnmanaged([3]u64, Linear) = .empty,
 
     pub fn init(gpa: Allocator, d: *const Driver) !Gemms {
@@ -243,6 +244,9 @@ pub const Gemms = struct {
         var it = g.plans.valueIterator();
         while (it.next()) |l| l.deinit();
         g.plans.deinit(g.gpa);
+        var sit = g.strided_plans.valueIterator();
+        while (sit.next()) |l| l.deinit();
+        g.strided_plans.deinit(g.gpa);
         var fit = g.fp8_plans.valueIterator();
         while (fit.next()) |l| l.deinit();
         g.fp8_plans.deinit(g.gpa);
@@ -253,6 +257,31 @@ pub const Gemms = struct {
     /// y [rows, n] = x [rows, k] . w [n, k]^T, f32 accumulation, `out` rows.
     pub fn run(g: *Gemms, s: Stream, x: u64, w: u64, y: u64, rows: usize, n: usize, k: usize, out: cublaslt.DataType) !void {
         try (try g.plan(rows, n, k, out, .none)).run(x, w, y, g.workspace.ptr, workspace_bytes, s.handle);
+    }
+
+    /// y [rows, n] = x [rows, k] (row stride `ldx >= k`) . w [n, k]^T, f32 accumulation, `out` rows.
+    pub fn runStrided(g: *Gemms, s: Stream, x: u64, ldx: usize, w: u64, y: u64, rows: usize, n: usize, k: usize, out: cublaslt.DataType) !void {
+        if (ldx == k) return g.run(s, x, w, y, rows, n, k, out);
+        const key = [4]u64{ rows, n, k | @as(u64, @intCast(@backingInt(out))) << 40, ldx };
+        const got = try g.strided_plans.getOrPut(g.gpa, key);
+        if (!got.found_existing) got.value_ptr.* = Linear.initTypedStrided(&g.lt, rows, n, k, ldx, .bf16, out, workspace_bytes, .none) catch |e| {
+            g.strided_plans.removeByPtr(got.key_ptr);
+            return e;
+        };
+        try got.value_ptr.run(x, w, y, g.workspace.ptr, workspace_bytes, s.handle);
+    }
+
+    /// Row-invariant strided GEMM: for `rows <= pin_max_rows`, pins the `m_ref` algorithm across all row counts
+    /// so Plain (`rows == 1`) and speculative verify windows (`rows == 2..pin_max_rows`) stay bit-identical.
+    pub fn runStridedPinned(g: *Gemms, s: Stream, x: u64, ldx: usize, w: u64, y: u64, rows: usize, n: usize, k: usize, out: cublaslt.DataType, pin_max_rows: usize, m_ref: usize) !void {
+        if (rows > pin_max_rows) return g.runStrided(s, x, ldx, w, y, rows, n, k, out);
+        const key = [4]u64{ rows, n, k | (@as(u64, @intCast(@backingInt(out))) << 40) | (@as(u64, 1) << 56), ldx };
+        const got = try g.strided_plans.getOrPut(g.gpa, key);
+        if (!got.found_existing) got.value_ptr.* = Linear.initTypedStridedPinned(&g.lt, rows, n, k, ldx, m_ref, .bf16, out, workspace_bytes) catch |e| {
+            g.strided_plans.removeByPtr(got.key_ptr);
+            return e;
+        };
+        try got.value_ptr.run(x, w, y, g.workspace.ptr, workspace_bytes, s.handle);
     }
 
     /// y [rows, n] = (w_scale * x_scale) * x_fp8 [rows, k] . w_fp8 [n, k]^T, FP8 E4M3 tcgen05 Tensor Cores.

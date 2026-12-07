@@ -31,6 +31,15 @@ pub const Options = struct { capacity: usize, window: usize = 16, streams: usize
 pub fn maxBatchRows(o: Options) !usize {
     return @min(@as(usize, 128), try std.math.mul(usize, o.window, o.streams));
 }
+pub fn maxBatchRowsFor(backend: Backend, o: Options) !usize {
+    const base = try maxBatchRows(o);
+    if (backend != .cuda) return base;
+    const cap: usize = if (std.c.getenv("TF_QWEN4_PREFILL_CHUNK")) |v|
+        @max(@as(usize, 16), @min(@as(usize, 512), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 512))
+    else
+        512;
+    return @max(base, @min(cap, o.capacity));
+}
 pub const Plan = struct {
     rows: usize,
     scratch: usize,
@@ -44,7 +53,18 @@ pub const Plan = struct {
         if (o.capacity == 0 or o.capacity > c.context or o.capacity > std.math.maxInt(i32)) return p.reject("--context");
         if (o.window == 0 or o.window > 16) return p.reject("--window");
         if (o.streams == 0 or o.streams > 128) return p.reject("--parallel");
-        const rows = try maxBatchRows(o);
+        var rows = try maxBatchRowsFor(backend, o);
+        const min_rows = try maxBatchRows(o);
+        while (true) {
+            if (try makeForRows(c, backend, g, weights, o, rows)) |plan| return plan;
+            if (rows > min_rows) {
+                rows = @max(min_rows, rows / 2);
+                continue;
+            }
+            return error.Qwen4PathDoesNotFit;
+        }
+    }
+    fn makeForRows(c: *const cfg.Config, backend: Backend, g: qsa.Geometry, weights: u64, o: Options, rows: usize) !?Plan {
         // Temporary tensors are bounded for one layer; finishLayer reuses them only after its residual write.
         var columns = try std.math.mul(usize, c.wide(), 64);
         for ([_]usize{ c.intermediate, c.lowrank, c.ple_dim, c.valueWidth(), c.convWidth(), g.projectionWidth() }) |n| columns = try std.math.add(usize, columns, try std.math.mul(usize, n, 8));
@@ -83,7 +103,7 @@ pub const Plan = struct {
         } else false;
         const auxiliary: usize = if (indexed) try std.math.mul(usize, 3 + c.rotary / 2, 4) else 0;
         const total = try std.math.add(u64, auxiliary, try std.math.add(u64, weights, try std.math.add(u64, scratch, slots)));
-        if (total > o.budget) return error.Qwen4PathDoesNotFit;
+        if (total > o.budget) return null;
         return .{ .rows = rows, .scratch = scratch, .state = state, .last_logits = logits, .auxiliary = auxiliary, .weights = weights, .device = total };
     }
 };

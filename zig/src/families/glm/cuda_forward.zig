@@ -44,7 +44,9 @@ pub const Modules = struct {
     prompt: cuda.nvfp4.Prompt, // and their prompt rows
     experts: experts.Kernels,
     exl3: exl3.Kernels, // an EXL3 checkpoint's routed experts
-    mm: mm_mod.Kernels, // glm_mm: the bf16 linears on tiled weights
+    mm: mm_mod.Kernels, // glm_mm: the bf16 linears on tiled weights (or cuBLASLt on sm_100/sm_103)
+    gemms_gpa: ?std.mem.Allocator = null,
+    gemms: ?*cuda.vit.Gemms = null,
     index: ?index_mod.Kernels, // TF_GLM_INDEX_CUDA: a prompt chunk's indexer scores and pools (glm_index)
     dsel: bool, // TF_GLM_DSEL (default on): a decode window's DSA select on many CTAs (cuda_sparse.decodeSelect)
     dscore: ?index_mod.Kernels, // TF_GLM_DSCORES (default on): a decode window's index scores on glm_index_scores
@@ -63,7 +65,7 @@ pub const Modules = struct {
     expert_rec: ?*@import("cuda_host_experts.zig").Recorder = null, // TF_GLM_EXPERT_RECORD: router histogram recorder (Engine-owned)
 
     /// `block32`: a csf0_v1 checkpoint's block 32 experts' image too, for its codes' values (experts.wantsBlock32).
-    pub fn load(d: *const cuda.Driver, ctx: *const cuda.Context, block32: ?cuda.experts32.Values, roped: bool, with_tfq3: bool) !Modules {
+    pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, ctx: *const cuda.Context, block32: ?cuda.experts32.Values, roped: bool, with_tfq3: bool) !Modules {
         try cuda_pdl.bind(ctx);
         const k = cuda.kernels;
         var m: Modules = undefined;
@@ -91,6 +93,30 @@ pub const Modules = struct {
         m.exl3 = try exl3.Kernels.load(d);
         errdefer m.exl3.unload();
         m.mm = try mm_mod.Kernels.load(m.mods[7]);
+        m.mm.driver = d;
+        m.gemms_gpa = null;
+        m.gemms = null;
+        errdefer if (m.gemms) |g| {
+            g.deinit();
+            m.gemms_gpa.?.destroy(g);
+        };
+        const cap = try ctx.capability();
+        const want_cublaslt = if (std.c.getenv("TF_GLM_CUBLASLT")) |v|
+            !std.mem.eql(u8, std.mem.span(v), "0")
+        else
+            (cap >= 100 and cap < 120);
+        if (want_cublaslt) {
+            if (cuda.vit.Gemms.init(gpa, d)) |gemms_val| {
+                const g = try gpa.create(cuda.vit.Gemms);
+                g.* = gemms_val;
+                m.gemms_gpa = gpa;
+                m.gemms = g;
+                m.mm.gemms = g;
+                std.log.info("glm: BF16 linears using cuBLASLt (sm_{d})", .{cap});
+            } else |err| {
+                std.log.warn("glm: cuBLASLt unavailable ({t}); keeping glm_mm tiled BF16 kernels", .{err});
+            }
+        }
         m.mla = if (roped) try cuda.mla.Mla.load(d) else null;
         errdefer if (m.mla) |*x| x.unload();
         m.tfq3 = null;
@@ -144,6 +170,10 @@ pub const Modules = struct {
     }
 
     pub fn deinit(m: *Modules) void {
+        if (m.gemms) |g| {
+            g.deinit();
+            m.gemms_gpa.?.destroy(g);
+        }
         if (m.index) |*x| x.unload();
         if (m.dscore) |*x| x.unload();
         if (m.mla) |*x| x.unload();

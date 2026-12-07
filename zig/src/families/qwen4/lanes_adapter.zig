@@ -104,9 +104,12 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         }
         pub fn restore(l: *Self, lane: *Lane, snap: *Snap) !void {
             const mtp_on = l.mtp_drafts > 0 and @hasDecl(E, "hasMtp") and l.e.hasMtp();
-            if (mtp_on and l.activeCount() <= 1) return error.Qwen4SnapshotPrefix;
+            const want_mtp = mtp_on and l.activeCount() <= 1;
+            if (want_mtp and !snap.hasMtp()) return error.Qwen4SnapshotPrefix;
             const slot = lane.slot.?;
             slot.mtp_ready = false;
+            slot.mtp_len = 0;
+            slot.mtp_drafted = 0;
             const s = lane.stream.?;
             try snap.admitRestore(&slot.state, l.key);
             if (!snap.last_valid or snap.at != s.reuse.at or snap.at > s.prompt_len or !std.mem.eql(u32, snap.tokens, s.prompt()[0..snap.at])) return error.Qwen4SnapshotPrefix;
@@ -117,6 +120,11 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 l.e.gpu.discard();
             }
             try snap.restoreWithLogits(&slot.state, l.key, l.last(lane));
+            if (want_mtp) {
+                try snap.restoreMtp(slot.mtp_kv.?, l.e.mtp_layout.?);
+                slot.mtp_len = snap.at -| 1;
+                slot.mtp_ready = (snap.at == s.prompt_len);
+            }
             try l.e.gpu.submit();
             slot.has_logits = true;
         }
@@ -132,7 +140,11 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 return error.Cancelled;
             }
             if (lane.filled == s.prompt_len) return true;
-            const prefill_chunk = @min(@as(usize, 128), l.e.plan.rows);
+            const prefill_limit: usize = if (std.c.getenv("TF_QWEN4_PREFILL_CHUNK")) |v|
+                @max(@as(usize, 16), @min(@as(usize, 512), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 512))
+            else
+                512;
+            const prefill_chunk = @min(prefill_limit, l.e.plan.rows);
             var end = @min(s.prompt_len, lane.filled + prefill_chunk);
             for (s.chunks) |cut| if (cut > lane.filled) {
                 end = @min(end, cut);

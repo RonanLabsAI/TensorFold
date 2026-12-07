@@ -176,7 +176,7 @@ pub fn weightBytesWith(io: std.Io, dir: []const u8, drafts: bool) u64 {
         if (Config.read(arena.allocator(), io, dir)) |cfg| {
             if (cfg.quant == .fp8_mxfp4) {
                 const hp = weights.hostPlan(world, .fp8_mxfp4, cfg.layers, cfg.experts, drafts);
-                return total -| hp.overflowBytesW1(cfg.layers, cfg.experts);
+                return total -| hp.overflowBytesW1WithDraft(cfg.layers, cfg.experts, if (drafts and cfg.dspark_block > 0) cfg.draft_layers else 0);
             }
         } else |_| {}
     }

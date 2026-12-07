@@ -97,7 +97,7 @@ pub fn State(comptime B: type) type {
         }
         pub fn canBegin(s: *const Self, rows: usize) !void {
             if (s.phase != .ready) return error.Qwen4StatePhase;
-            if (rows == 0 or rows > @max(s.window, @as(usize, 128)) or rows > s.layout.capacity - s.pos) return error.Qwen4StateCapacity;
+            if (rows == 0 or rows > @max(s.window, @as(usize, 512)) or rows > s.layout.capacity - s.pos) return error.Qwen4StateCapacity;
         }
         pub fn begin(s: *Self, rows: usize) !void {
             try s.canBegin(rows);

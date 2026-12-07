@@ -324,6 +324,7 @@ const Lane = struct {
     held: [draft.max_block]u32 = undefined,
     confs: [draft.max_block]f32 = undefined,
     nheld: usize = 0,
+    dspark_skipped: bool = false,
 };
 
 extern "c" fn exp(x: f64) f64;
@@ -852,6 +853,13 @@ pub const Lanes = struct {
         return self.drawn[handle % ring];
     }
 
+    fn skipAbsorbPlain(self: *const Lanes) bool {
+        if (!self.m.drafting() or self.m.world != 1) return false;
+        if (std.c.getenv("TF_DS_PLAIN_GUARD")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) return false;
+        if (std.c.getenv("TF_DS_SKIP_ABSORB_PLAIN")) |v| return !std.mem.eql(u8, std.mem.span(v), "0");
+        return true;
+    }
+
     /// Every window as one round at its stream's cache length: the pending token, the held drafts (or the host's), each
     /// row drawn at its keyed position.
     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
@@ -863,6 +871,12 @@ pub const Lanes = struct {
         var wins: [max_streams]Win = undefined;
         const words = maskWords(m.vocab);
         var masked = false;
+        var all_plain = true;
+        for (windows) |w| if (w.rows() > 1) {
+            all_plain = false;
+            break;
+        };
+        const skip_plain = self.skipAbsorbPlain() and windows.len >= 8 and all_plain;
         for (windows, 0..) |w, k| {
             if (w.parents != null) return error.TreesNotBuilt;
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
@@ -876,7 +890,8 @@ pub const Lanes = struct {
             ids[k][0] = @intCast(w.pending);
             for (l.held[0..w.held], 0..) |t, j| ids[k][1 + j] = @intCast(t);
             for (w.tokens, 0..) |t, j| ids[k][1 + w.held + j] = @intCast(t);
-            wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
+            if (skip_plain) l.dspark_skipped = true;
+            wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts and !l.dspark_skipped, .ids = ids[k][0..rows] };
         }
         // every row greedy and none masked: enable TP=2 local-argmax head gather shortcut (16 B/row vs 258 KB/row)
         var greedy = !masked;
@@ -958,6 +973,13 @@ pub const Lanes = struct {
             const l = self.streams.getPtr(r.stream) orelse return error.UnknownStream;
             l.nheld = 0;
             if (r.depth == 0) continue;
+            if (l.dspark_skipped) {
+                const k = @min(r.depth, block);
+                @memset(l.held[0..k], 0);
+                @memset(l.confs[0..k], -100.0);
+                l.nheld = k;
+                continue;
+            }
             if (n == max_streams) return error.TooManyStreams;
             if (r.position != r.stream.cache_len + 1) return error.PositionMismatch;
             const token: u32 = if (r.rows == null) self.value(r.first orelse return error.NoFirstToken) else (if (r.follow.len > 0) r.follow[r.follow.len - 1] else return error.NoFollowToken);
@@ -1012,6 +1034,10 @@ pub const Lanes = struct {
     fn probabilitiesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
         const self = of(ptr);
         const l = self.streams.getPtr(s) orelse return false;
+        if (l.dspark_skipped) {
+            @memset(out, 0.0);
+            return true;
+        }
         if (out.len > l.nheld) return false;
         if (self.fix_k) |k| {
             for (out, 0..) |*o, j| o.* = if (j < k) 1.0 else 0.0;

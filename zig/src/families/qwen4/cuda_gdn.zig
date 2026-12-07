@@ -10,7 +10,7 @@ pub fn weightFlags(conv_bf16: bool, norm_bf16: bool) u4 {
 }
 pub const Sizes = struct { projection: usize, conv_state: usize, snapshots: usize, conv_weight: usize, state: usize, scalar: usize, norm: usize, output: usize, sums: usize };
 pub fn sizes(p: Params) !Sizes {
-    if (p.rows == 0 or p.rows > 128 or p.keys == 0 or p.values == 0 or p.keys > p.values or p.values % p.keys != 0 or !std.math.isFinite(p.eps) or p.eps <= 0) return error.Qwen4GdnShape;
+    if (p.rows == 0 or p.rows > 512 or p.keys == 0 or p.values == 0 or p.keys > p.values or p.values % p.keys != 0 or !std.math.isFinite(p.eps) or p.eps <= 0) return error.Qwen4GdnShape;
     if (p.weight_flags & 4 != 0 and p.weight_flags & 2 == 0) return error.Qwen4GdnShape;
     const channels = try std.math.add(usize, try std.math.mul(usize, p.keys, 256), try std.math.mul(usize, p.values, 128));
     const width = try std.math.add(usize, channels, try std.math.mul(usize, p.values, 130));
@@ -97,9 +97,6 @@ pub fn Kernels(comptime cuda: type) type {
             var out: Self = .{
                 .module = module,
                 .function = function,
-                .prep_chunk = module.function("qwen4_gdn_prep_chunk") catch null,
-                .recur_chunk = module.function("qwen4_gdn_recur_chunk") catch null,
-                .post_chunk = module.function("qwen4_gdn_post_chunk") catch null,
             };
             if (controls) {
                 var fns: [4]cuda.Function = undefined;
@@ -116,6 +113,13 @@ pub fn Kernels(comptime cuda: type) type {
         }
         pub fn chunkWorkBytes(rows: usize, values: usize) usize {
             return rows * values * (388 + 128) * 4;
+        }
+        pub fn wyWorkBytes(rows: usize, values: usize) usize {
+            const base = chunkWorkBytes(rows, values);
+            const chunks = (rows + 63) / 64;
+            // Per (chunk, hv): W[64,128] + U0[64,128] + Kt[64,128] + Qt[64,128] + M[64,64] + gend[1] (rounded to 16)
+            const wy_mats = chunks * values * (4 * 64 * 128 + 64 * 64 + 16) * 4;
+            return base + wy_mats;
         }
         pub fn encodeChunk(self: *const Self, stream: cuda.Stream, p: Params, ranges: [10]wo.Range, work_ptr: u64) !void {
             if (stream.d != self.module.d) return error.Qwen4GdnContext;

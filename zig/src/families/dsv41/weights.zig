@@ -36,6 +36,7 @@ pub const default_profile_experts: usize = 384;
 pub const HostPlan = struct {
     whole_layers: usize = 0,
     per_layer: usize = 0,
+    host_draft_experts: usize = 0,
     host_embed: bool = false,
 
     pub fn hostExpertsForLayer(p: HostPlan, layer_idx: usize, total_layers: usize, n_experts: usize) usize {
@@ -44,35 +45,49 @@ pub const HostPlan = struct {
     }
 
     pub fn overflowBytesW1(p: HostPlan, total_layers: usize, n_experts: usize) u64 {
+        return p.overflowBytesW1WithDraft(total_layers, n_experts, 0);
+    }
+
+    pub fn overflowBytesW1WithDraft(p: HostPlan, total_layers: usize, n_experts: usize, draft_layers: usize) u64 {
         const exp_bytes: u64 = if (p.whole_layers > 0)
             @as(u64, @min(p.whole_layers, total_layers)) * mxfp4_layer_bytes_w1
         else
             @as(u64, total_layers) * @as(u64, @min(p.per_layer, n_experts)) * mxfp4_expert_bytes_w1;
-        return exp_bytes + (if (p.host_embed) embed_bytes_w1 else 0);
+        const draft_bytes: u64 = @as(u64, draft_layers) * @as(u64, p.host_draft_experts) * mxfp4_expert_bytes_w1;
+        return exp_bytes + draft_bytes + (if (p.host_embed) embed_bytes_w1 else 0);
     }
 };
 
 /// Grace NVLink-C2C pinned zero-copy overflow plan for single-station TP=1 (`fp8-mxfp4`).
-/// Defaults to per-expert split (70 host experts/layer with DSpark drafts or 60 without drafts, plus `embed.weight` in Grace),
-/// tunable via `TF_DS_HOST_EXPERTS_PER_LAYER=N` (per-layer split), `TF_DS_HOST_EXPERT_LAYERS=H` (whole-layer),
-/// and `TF_DS_HOST_EMBED=0|1`.
+/// Defaults to per-expert split (61 host target experts/layer + 128/128 DSpark draft experts in Grace with drafts,
+/// or 60 host target experts/layer without drafts, plus `embed.weight` in Grace), tunable via
+/// `TF_DS_HOST_EXPERTS_PER_LAYER=N`, `TF_DS_HOST_EXPERT_LAYERS=H`, `TF_DS_HOST_DRAFT_EXPERTS=D`, and `TF_DS_HOST_EMBED=0|1`.
 pub fn hostPlan(world: u32, quant: @import("config.zig").QuantFormat, layers: usize, n_experts: usize, drafts: bool) HostPlan {
     if (quant != .fp8_mxfp4) return .{};
     const host_embed = if (std.c.getenv("TF_DS_HOST_EMBED")) |v| blk: {
         const s = std.mem.span(v);
         break :blk if (s.len > 0) !std.mem.eql(u8, s, "0") else (world == 1);
     } else (world == 1);
+    const default_draft_host: usize = if (world == 1 and drafts) 64 else 0;
+    const host_draft_experts: usize = if (drafts) (if (std.c.getenv("TF_DS_HOST_DRAFT_EXPERTS")) |v| blk: {
+        const s = std.mem.span(v);
+        break :blk if (s.len > 0) @min(std.fmt.parseInt(usize, s, 10) catch default_draft_host, 128) else default_draft_host;
+    } else default_draft_host) else 0;
     if (std.c.getenv("TF_DS_HOST_EXPERT_LAYERS")) |v| {
         const s = std.mem.span(v);
-        if (s.len > 0) return .{ .whole_layers = @min(std.fmt.parseInt(usize, s, 10) catch 0, layers), .per_layer = 0, .host_embed = host_embed };
+        if (s.len > 0) return .{ .whole_layers = @min(std.fmt.parseInt(usize, s, 10) catch 0, layers), .per_layer = 0, .host_draft_experts = host_draft_experts, .host_embed = host_embed };
     }
     if (std.c.getenv("TF_DS_HOST_EXPERTS_PER_LAYER")) |v| {
         const s = std.mem.span(v);
-        if (s.len > 0) return .{ .whole_layers = 0, .per_layer = @min(std.fmt.parseInt(usize, s, 10) catch 0, n_experts), .host_embed = host_embed };
+        if (s.len > 0) return .{ .whole_layers = 0, .per_layer = @min(std.fmt.parseInt(usize, s, 10) catch 0, n_experts), .host_draft_experts = host_draft_experts, .host_embed = host_embed };
     }
-    const default_per_layer: usize = if (drafts) 70 else 60;
-    if (world == 1) return .{ .whole_layers = 0, .per_layer = @min(default_per_layer, n_experts), .host_embed = host_embed };
-    return .{ .host_embed = host_embed };
+    const default_per_layer: usize = if (!drafts) 60 else blk: {
+        // Each 128/128 DSpark layer shifted to Grace frees ~3*128/40 = 9.6 target experts/layer of HBM.
+        const saved: usize = (host_draft_experts * 3) / @max(layers, 1);
+        break :blk @as(usize, 70) -| @min(saved, @as(usize, 9));
+    };
+    if (world == 1) return .{ .whole_layers = 0, .per_layer = @min(default_per_layer, n_experts), .host_draft_experts = host_draft_experts, .host_embed = host_embed };
+    return .{ .host_draft_experts = host_draft_experts, .host_embed = host_embed };
 }
 
 /// Single-station 1x GB300 TP=1 (fp8-mxfp4) lane core round costs by rows (TF_DS_ROUND_MS unset): forward ms of a
@@ -1367,7 +1382,8 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
         errdefer gpa.free(blocks);
         // DSpark stays TP2 inside the pair on a 2D node (weights.py _load_2d)
         const tp2: plan.Split = .{ .rank = s.rank, .world = s.world };
-        for (0..c.draft_layers) |j| blocks[j] = try L.block(c, tp2, try std.fmt.bufPrint(&nb, "mtp.{d}", .{j}), c.layers + j, c.draft_experts, 0, .tail);
+        const draft_host_e = @min(hp.host_draft_experts, c.draft_experts);
+        for (0..c.draft_layers) |j| blocks[j] = try L.block(c, tp2, try std.fmt.bufPrint(&nb, "mtp.{d}", .{j}), c.layers + j, c.draft_experts, draft_host_e, .bias_hi);
         var lb: [64]u8 = undefined;
         const last = try std.fmt.bufPrint(&lb, "mtp.{d}", .{c.draft_layers - 1});
         var tb: [128]u8 = undefined;
@@ -1385,7 +1401,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
         if (hp.whole_layers > 0) {
             std.log.info("dsv41: placed {d} trailing MXFP4 expert layers{s} ({d:.1} GiB) in Grace pinned zero-copy host memory; {d:.1} GiB in GPU HBM", .{ hp.whole_layers, if (hp.host_embed) " + embed" else "", @as(f64, @floatFromInt(w.host_bytes)) / (1 << 30), @as(f64, @floatFromInt(w.bytes)) / (1 << 30) });
         } else {
-            std.log.info("dsv41: per-expert split ({d}/{d} MXFP4 experts/layer, policy={s}{s}; {d:.1} GiB Grace NVLink-C2C, {d:.1} GiB GPU HBM)", .{ hp.per_layer, c.experts, @tagName(policy), if (hp.host_embed) ", host_embed=1" else "", @as(f64, @floatFromInt(w.host_bytes)) / (1 << 30), @as(f64, @floatFromInt(w.bytes)) / (1 << 30) });
+            std.log.info("dsv41: per-expert split ({d}/{d} MXFP4 experts/layer, draft_host={d}/{d}, policy={s}{s}; {d:.1} GiB Grace NVLink-C2C, {d:.1} GiB GPU HBM)", .{ hp.per_layer, c.experts, @min(hp.host_draft_experts, c.draft_experts), c.draft_experts, @tagName(policy), if (hp.host_embed) ", host_embed=1" else "", @as(f64, @floatFromInt(w.host_bytes)) / (1 << 30), @as(f64, @floatFromInt(w.bytes)) / (1 << 30) });
         }
     }
     if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });

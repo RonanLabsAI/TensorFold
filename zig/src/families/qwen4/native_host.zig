@@ -114,7 +114,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 break;
             }
             const e = h.e orelse return error.Qwen4PathDoesNotFit;
-            h.d = try platform.drawer(a, e.c.vocab, e.plan.rows, e.o.streams);
+            h.d = try platform.drawer(a, e.c.vocab, @min(@as(usize, 128), e.plan.rows), e.o.streams);
             h.drawer_ready = true;
             h.adapter = try A.init(a, e, &h.d);
             h.adapter_ready = true;
@@ -138,7 +138,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             h.core_ready = true;
             var state = e.slots[0].state;
             state.pos = 1;
-            const prefill_step: u32 = @intCast(@min(@as(usize, 128), e.plan.rows));
+            const prefill_step: u32 = @intCast(@min(@as(usize, 512), e.plan.rows));
             h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = prefill_step, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .draft_sources = .{ .mtp = has_mtp }, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.reader.stats.routed == .safetensors_bf16 or e.reader.stats.routed == .safetensors_bf16_fused) "Qwen4 MoE, native BF16 routed and dense weights" else if (e.reader.stats.routed == .safetensors_fp8) "Qwen4 MoE, native 128x128 FP8 routed experts with BF16 dense weights" else if (e.reader.stats.shared_expert == .tfp6) "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8" else if (c.experts > 0) "Qwen4 MoE, TFQ5 routed weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
             h.host.health = .{ .ctx = h, .read = healthy };
             h.host.explain = .{ .ctx = h, .text = explain };

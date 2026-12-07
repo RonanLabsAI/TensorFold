@@ -47,6 +47,8 @@ pub const Kernels = struct {
     tile_packed: [3]cuda.Function, // glm_mm_tile4/6/8: packed rows and their scales into the tiles
     prompt_fixed_k: bool = false, // opt-in prompt experiment; never selected from the number of batched rows
     pdl: bool, // dependent launches: a matmul's weights stream in while the kernel before it finishes
+    gemms: ?*cuda.vit.Gemms = null, // TF_GLM_CUBLASLT (default on sm_100/sm_103): cuBLASLt nvjet for row-major BF16 weights
+    driver: ?*const cuda.Driver = null,
 
     pub fn load(m: cuda.Module) !Kernels {
         var k: Kernels = .{ .by_rows = undefined, .packed_rows = undefined, .tile_packed = undefined, .prompt = try m.function("glm_mm16_rows"), .reduce = try m.function("glm_mm_reduce"), .tile = try m.function("glm_mm_tile16"), .pdl = true };
@@ -101,6 +103,10 @@ pub fn partBytes(m: usize, w: Tiled) usize {
 /// x [m][k] (`ldx` apart) by `w` -> out [m][n] (`wide`: fp32); `one`: prompt blocks at any rows, sums per row alike.
 pub fn matmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, out: u64, part: u64, m: usize, wide: bool, one: bool) !void {
     if (w.k % 64 != 0 or w.n % 8 != 0 or x % 16 != 0 or ldx % 8 != 0) return error.BadShape;
+    if (m == 0) return;
+    if (w.bits == 16) if (k.gemms) |g| {
+        return g.runStridedPinned(s, x, ldx, w.w, out, m, w.n, w.k, if (wide) .f32 else .bf16, 64, 16);
+    };
     var done: usize = 0;
     const wi = try widthIndex(w.bits);
     while (done < m) { // windows to 64 rows a launch with K slices; prompts in one launch of 128-row blocks, one slice
@@ -162,6 +168,11 @@ pub fn tilePacked(k: *const Kernels, s: cuda.Stream, bits: u8, src: u64, ss: u64
 
 /// A row-major bf16 [n][k] linear at `src` tiled into `dst` (as many bytes).
 pub fn tile(k: *const Kernels, s: cuda.Stream, src: u64, dst: u64, n: usize, kk: usize) !void {
+    if (k.gemms != null) {
+        const d = k.driver orelse return error.Invalid;
+        try d.check(d.api.cuMemcpyDtoDAsync_v2(dst, src, n * kk * 2, s.handle), "cuMemcpyDtoDAsync");
+        return;
+    }
     const chunks = n / 8 * (kk / 64) * 32;
     var a: cuda.Args = .{};
     a.add(src);

@@ -47,7 +47,7 @@ pub fn Kernels(comptime cuda: type) type {
             const wide = c.wide();
             const functions = if (control == .production) k.f else (k.controls orelse return error.Qwen4PleControls)[(@backingInt(control) - 1) * 2 ..][0..2].*;
             const tail_rows = (c.ple_conv - 1) * c.ngram;
-            if (rows == 0 or rows > 128 or rows * wide > std.math.maxInt(c_int) or tail_stride % 16 != 0) return error.Qwen4PleGeometry;
+            if (rows == 0 or rows > 512 or rows * wide > std.math.maxInt(c_int) or tail_stride % 16 != 0) return error.Qwen4PleGeometry;
             const tail = try std.math.mul(usize, tail_rows, wide * 2);
             const kept = try std.math.add(usize, try std.math.mul(usize, rows - 1, tail_stride), tail);
             const needs = [_]usize{ rows * (wide + c.hidden) * 2, rows * wide * 2, wide * 4, wide * 4, wide * 4, rows * wide * 2, rows * wide * 2, rows * c.streams * 4, wide * c.ple_conv * 4, tail, tail + rows * wide * 2, kept };

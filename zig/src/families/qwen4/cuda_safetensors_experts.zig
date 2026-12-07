@@ -42,14 +42,19 @@ pub fn Experts(comptime C: type) type {
         members: C.DeviceBuffer,
         items: C.DeviceBuffer,
         counts: C.DeviceBuffer,
+        rank: C.DeviceBuffer,
+        hist: C.DeviceBuffer,
         layers: []LayerBufs,
         rows: usize,
 
         fn scratchBytes(rows: usize) !usize {
             const pairs = try std.math.mul(usize, rows, moe.top);
             const max_items = C.grouped.maxItems(pairs, moe.experts, 16);
-            var total = try std.math.mul(usize, pairs, 4);
+            const nblk = (pairs + C.grouped.small - 1) / C.grouped.small;
+            const hist_bytes = try std.math.mul(usize, nblk * (moe.experts + 1), 4);
+            var total = try std.math.mul(usize, pairs, 8); // members + rank
             total = try std.math.add(usize, total, try std.math.mul(usize, max_items, 12));
+            total = try std.math.add(usize, total, hist_bytes);
             return std.math.add(usize, total, 64);
         }
 
@@ -86,7 +91,7 @@ pub fn Experts(comptime C: type) type {
             const c = g.c;
             const routed = reader.stats.routed;
             try moe.geometry(c);
-            if (rows == 0 or rows > 128 or c.hidden % 128 != 0 or c.intermediate % 128 != 0)
+            if (rows == 0 or rows > 512 or c.hidden % 128 != 0 or c.intermediate % 128 != 0)
                 return p.reject("Qwen4 safetensors expert launch geometry");
             try g.backend.enter();
             const d = g.backend.driver;
@@ -109,12 +114,17 @@ pub fn Experts(comptime C: type) type {
 
             const pairs = rows * moe.top;
             const max_items = C.grouped.maxItems(pairs, moe.experts, 16);
+            const nblk = (pairs + C.grouped.small - 1) / C.grouped.small;
             var members = try C.DeviceBuffer.alloc(d, pairs * 4);
             errdefer members.free();
             var items = try C.DeviceBuffer.alloc(d, max_items * 12);
             errdefer items.free();
             var counts = try C.DeviceBuffer.alloc(d, 16);
             errdefer counts.free();
+            var rank = try C.DeviceBuffer.alloc(d, @max(@as(usize, 1), pairs) * 4);
+            errdefer rank.free();
+            var hist = try C.DeviceBuffer.alloc(d, @max(@as(usize, 1), nblk * (moe.experts + 1)) * 4);
+            errdefer hist.free();
 
             const total_layers = c.layers + @as(usize, @intFromBool(reader.stats.has_mtp));
             const layers = try a.alloc(LayerBufs, total_layers);
@@ -180,6 +190,8 @@ pub fn Experts(comptime C: type) type {
                 .members = members,
                 .items = items,
                 .counts = counts,
+                .rank = rank,
+                .hist = hist,
                 .layers = layers,
                 .rows = rows,
             };
@@ -188,6 +200,8 @@ pub fn Experts(comptime C: type) type {
         pub fn deinit(self: *Self) void {
             for (self.layers) |*l| l.deinit();
             self.a.free(self.layers);
+            self.hist.free();
+            self.rank.free();
             self.counts.free();
             self.items.free();
             self.members.free();
@@ -214,9 +228,13 @@ pub fn Experts(comptime C: type) type {
 
             try native.dispatchRoute(C, self.route, stream, scores, ids, w, rows);
             const pairs = rows * top;
-            // With 256 routed experts (top-8), rows <= 128 averages <= 4 tokens/expert: tile=16 fast kernel
-            // avoids 94% empty-slot waste of the tile=64 prompt kernel (2.5-3x faster MoE prefill!).
-            const is_prompt = rows > 128;
+            // With 256 routed experts (top-8), rows <= 512 averages <= 16 tokens/expert: tile=16 fast kernel
+            // fills tiles cleanly with minimal padding waste vs tile=64 prompt kernel.
+            const prompt_from: usize = if (std.c.getenv("TF_QWEN4_MOE_PROMPT_ROWS")) |v|
+                std.fmt.parseInt(usize, std.mem.span(v), 10) catch 512
+            else
+                512;
+            const is_prompt = rows > prompt_from;
             const tile: usize = if (is_prompt) 64 else 16;
             const use_sk4 = g.fast_bf16 and rows <= 32;
             const max_it = C.grouped.maxItems(pairs, moe.experts, tile);
@@ -224,8 +242,8 @@ pub fn Experts(comptime C: type) type {
                 .members = self.members.ptr,
                 .items = self.items.ptr,
                 .counts = self.counts.ptr,
-                .rank = 0,
-                .hist = 0,
+                .rank = self.rank.ptr,
+                .hist = self.hist.ptr,
             };
             try self.router.route(stream, ids.addr, pairs, moe.experts, tile, plan);
 

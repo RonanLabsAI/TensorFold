@@ -87,9 +87,20 @@ pub fn Gpu(comptime C: type) type {
         bf16_gemv_small: ?C.Function = null,
         bf16_gemv_small_hc: ?C.Function = null,
         dense_gate_up_swiglu_fn: ?C.Function = null,
+        dense_act_split_fn: ?C.Function = null,
+        hc_down_inject_fn: ?C.Function = null,
+        fused_linear: [cfg.max_layers]?Model.Matrix = @splat(null),
+        fused_indexed: [cfg.max_layers]?Model.Matrix = @splat(null),
+        fused_dense_gu: [cfg.max_layers]?Model.Matrix = @splat(null),
+        fused_mtp_indexed: ?Model.Matrix = null,
+        fused_mtp_gu: ?Model.Matrix = null,
+        fused_bufs: std.ArrayListUnmanaged(C.DeviceBuffer) = .empty,
         gdn_prep_chunk_fn: ?C.Function = null,
         gdn_recur_chunk_fn: ?C.Function = null,
         gdn_post_chunk_fn: ?C.Function = null,
+        gdn_wy_prep_fn: ?C.Function = null,
+        gdn_wy_recur_fn: ?C.Function = null,
+        wy_gdn_enabled: bool = true,
         hc_norm_fused: ?C.Function = null,
         hc_writeback_fused: ?C.Function = null,
         rmsnorm_fn: ?C.Function = null,
@@ -157,7 +168,11 @@ pub fn Gpu(comptime C: type) type {
                 const v = std.c.getenv("TF_TCGEN05_FP8") orelse break :blk false;
                 break :blk std.mem.eql(u8, std.mem.span(v), "1");
             };
-            var out: Self = .{ .gpa = a, .backend = b, .c = c, .rounding = rounding, .fast_bf16 = fastBf16Enabled(), .tcgen05_fp8 = tcgen05_on, .graphs_enabled = graphsEnabled() };
+            const wy_on = blk: {
+                const v = std.c.getenv("TF_QWEN4_WY_GDN") orelse break :blk true;
+                break :blk !std.mem.eql(u8, std.mem.span(v), "0");
+            };
+            var out: Self = .{ .gpa = a, .backend = b, .c = c, .rounding = rounding, .fast_bf16 = fastBf16Enabled(), .tcgen05_fp8 = tcgen05_on, .graphs_enabled = graphsEnabled(), .wy_gdn_enabled = wy_on };
             errdefer out.drop();
             out.projection = try Projection.Kernels.load(b.driver, images.projection, false);
             if (out.fast_bf16) {
@@ -180,9 +195,13 @@ pub fn Gpu(comptime C: type) type {
                 out.bf16_gemv_small = mod.function("tf_qwen4_bf16_gemv_small") catch null;
                 out.bf16_gemv_small_hc = mod.function("tf_qwen4_bf16_gemv_small_hc") catch null;
                 out.dense_gate_up_swiglu_fn = mod.function("tf_qwen4_dense_gate_up_swiglu") catch null;
+                out.dense_act_split_fn = mod.function("tf_qwen4_dense_act_split") catch null;
+                out.hc_down_inject_fn = mod.function("tf_qwen4_hc_down_inject") catch null;
                 out.gdn_prep_chunk_fn = mod.function("tf_qwen4_gdn_prep_chunk") catch null;
                 out.gdn_recur_chunk_fn = mod.function("tf_qwen4_gdn_recur_chunk") catch null;
                 out.gdn_post_chunk_fn = mod.function("tf_qwen4_gdn_post_chunk") catch null;
+                out.gdn_wy_prep_fn = mod.function("tf_qwen4_gdn_wy_prep") catch null;
+                out.gdn_wy_recur_fn = mod.function("tf_qwen4_gdn_wy_recur") catch null;
                 out.pack_cols = mod.function("tf_qwen4_pack_cols") catch null;
                 out.save_conv_fn = mod.function("tf_qwen4_save_conv") catch null;
                 out.gdn_batch_fn = mod.function("tf_qwen4_gdn_step1_batch") catch null;
@@ -287,6 +306,8 @@ pub fn Gpu(comptime C: type) type {
                 }
             }
             if (g.gdn_chunk_work) |b| g.backend.release(b);
+            for (g.fused_bufs.items) |b| g.backend.release(b);
+            g.fused_bufs.deinit(g.gpa);
             if (g.argmax_scratch) |b| g.backend.release(b);
             if (g.mtp_chain_pos) |b| g.backend.release(b);
             if (g.mtp_chain_toks) |b| g.backend.release(b);
@@ -347,6 +368,113 @@ pub fn Gpu(comptime C: type) type {
         fn gpuEmbedEnabled() bool {
             const v = std.c.getenv("TF_QWEN4_GPU_EMBED") orelse return true;
             return !std.mem.eql(u8, std.mem.span(v), "0");
+        }
+        fn fuseWeightsEnabled() bool {
+            const v = std.c.getenv("TF_QWEN4_FUSE_WEIGHTS") orelse return true;
+            return !std.mem.eql(u8, std.mem.span(v), "0");
+        }
+        fn concatBf16Matrices(g: *Self, mats: []const Model.Matrix) ?Model.Matrix {
+            if (mats.len == 0) return null;
+            const k = mats[0].params.k;
+            var total_n: usize = 0;
+            for (mats) |m| {
+                if (m.params.format != .bf16 or m.params.k != k) return null;
+                total_n += @intCast(m.params.n);
+            }
+            const total_bytes = total_n * @as(usize, @intCast(k)) * 2;
+            const buf = g.backend.allocate(total_bytes) catch return null;
+            var off: usize = 0;
+            for (mats) |m| {
+                const bytes = @as(usize, @intCast(m.params.n)) * @as(usize, @intCast(k)) * 2;
+                g.backend.copy(buf, off, m.weight, 0, bytes) catch {
+                    g.backend.release(buf);
+                    return null;
+                };
+                off += bytes;
+            }
+            g.fused_bufs.append(g.gpa, buf) catch {
+                g.backend.release(buf);
+                return null;
+            };
+            var p = mats[0].params;
+            p.n = @intCast(total_n);
+            return .{ .params = p, .weight = buf, .scales = mats[0].scales, .biases = mats[0].biases };
+        }
+        pub fn loadFusedWeights(g: *Self, model: *const Model) void {
+            if (!g.fast_bf16 or !fuseWeightsEnabled()) return;
+            var count: usize = 0;
+            for (model.layers, 0..) |layer, li| {
+                switch (layer.mixer) {
+                    .linear => |w| {
+                        if (g.concatBf16Matrices(&.{ w.qkv, w.z, w.b, w.a })) |m| {
+                            g.fused_linear[li] = m;
+                            count += 1;
+                        }
+                    },
+                    .indexed => |w| {
+                        if (g.concatBf16Matrices(&.{ w.q, w.k, w.v, w.index })) |m| {
+                            g.fused_indexed[li] = m;
+                            count += 1;
+                        }
+                    },
+                }
+                if (layer.dense) |d| {
+                    if (g.dense_act_split_fn != null) {
+                        if (g.concatBf16Matrices(&.{ d.gate, d.up })) |m| {
+                            g.fused_dense_gu[li] = m;
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            if (model.mtp) |mtp| {
+                switch (mtp.layer.mixer) {
+                    .indexed => |w| {
+                        if (g.concatBf16Matrices(&.{ w.q, w.k, w.v, w.index })) |m| {
+                            g.fused_mtp_indexed = m;
+                            count += 1;
+                        }
+                    },
+                    else => {},
+                }
+                if (mtp.layer.dense) |d| {
+                    if (g.dense_act_split_fn != null) {
+                        if (g.concatBf16Matrices(&.{ d.gate, d.up })) |m| {
+                            g.fused_mtp_gu = m;
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            if (count > 0) {
+                g.backend.drain() catch {};
+                std.log.info("qwen4: fused {d} BF16 projection groups at load", .{count});
+            }
+        }
+        pub fn fusedLinearMatrix(g: *const Self, layer: usize) ?Model.Matrix {
+            return if (layer < g.fused_linear.len) g.fused_linear[layer] else null;
+        }
+        pub fn fusedIndexedMatrix(g: *const Self, layer: usize) ?Model.Matrix {
+            return if (layer < g.fused_indexed.len) g.fused_indexed[layer] else null;
+        }
+        pub fn fusedDenseGuMatrix(g: *const Self, layer: usize) ?Model.Matrix {
+            return if (layer < g.fused_dense_gu.len) g.fused_dense_gu[layer] else null;
+        }
+        pub fn fusedMtpIndexedMatrix(g: *const Self) ?Model.Matrix {
+            return g.fused_mtp_indexed;
+        }
+        pub fn fusedMtpDenseGuMatrix(g: *const Self) ?Model.Matrix {
+            return g.fused_mtp_gu;
+        }
+        pub fn denseActSplit(g: *Self, gu: Tensor, out: Tensor) !void {
+            const f = g.dense_act_split_fn orelse return error.Qwen4HcBuffer;
+            const total = out.rows * out.width;
+            var args: C.Args = .{};
+            args.add(try gu.buffer.at(gu.offset));
+            args.add(try out.buffer.at(out.offset));
+            args.add(@as(i32, @intCast(out.rows)));
+            args.add(@as(i32, @intCast(out.width)));
+            try C.launch.launch(f, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
         }
         pub fn loadGpuEmbed(g: *Self, weights: anytype, model: *const Model, p: *cfg.Problem) void {
             if (!gpuEmbedEnabled() or g.embed_u32_fn == null) return;
@@ -980,6 +1108,28 @@ pub fn Gpu(comptime C: type) type {
             try C.launch.launch(sf, .{ .grid = .{ .x = @intCast(n), .y = @intCast(x.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
             return true;
         }
+        pub fn projectHcDownInject(g: *Self, w_down: Model.Matrix, w_inj: Model.Matrix, x: Tensor, y_down: Tensor, y_inj: Tensor, streams: usize) !bool {
+            if (!g.fast_bf16 or g.trace != null) return false;
+            const f = g.hc_down_inject_fn orelse return false;
+            if (w_down.params.format != .bf16 or w_inj.params.format != .bf16) return false;
+            if (w_down.params.k != w_inj.params.k or (w_down.params.k & 7) != 0) return false;
+            const n_down: usize = @intCast(w_down.params.n);
+            const n_inj: usize = @intCast(w_inj.params.n);
+            const k: usize = @intCast(w_down.params.k);
+            if (x.rows == 0 or x.rows > 7 or n_down > 512 or n_inj > 64) return false;
+            var args: C.Args = .{};
+            args.add(try x.buffer.at(x.offset));
+            args.add(w_down.weight.ptr);
+            args.add(w_inj.weight.ptr);
+            args.add(try y_down.buffer.at(y_down.offset));
+            args.add(try y_inj.buffer.at(y_inj.offset));
+            args.add(@as(i32, @intCast(n_down)));
+            args.add(@as(i32, @intCast(n_inj)));
+            args.add(@as(i32, @intCast(k)));
+            args.add(@as(i32, @intCast(streams)));
+            try C.launch.launch(f, .{ .grid = .{ .x = @intCast(n_down + n_inj), .y = @intCast(x.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+            return true;
+        }
         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
             if (!n.prepared) return error.Qwen4NormNotPrepared;
             if (g.fast_bf16 and g.trace == null and g.hc_norm_fused != null and (g.c.hidden % 256) == 0 and g.c.hidden <= 4096) {
@@ -1049,7 +1199,8 @@ pub fn Gpu(comptime C: type) type {
                 try g.range(sums.buffer, sums.offset, try sums.bytes()), try g.range(out.buffer, out.offset, out.len),
             };
             if (state.final_only and x.rows >= 16 and g.gdn_prep_chunk_fn != null and g.gdn_recur_chunk_fn != null and g.gdn_post_chunk_fn != null) {
-                const need = Gdn.chunkWorkBytes(@max(x.rows, 128), g.c.value_heads);
+                const use_wy = g.wy_gdn_enabled and x.rows >= 32 and g.gdn_wy_prep_fn != null and g.gdn_wy_recur_fn != null;
+                const need = if (use_wy) Gdn.wyWorkBytes(@max(x.rows, 128), g.c.value_heads) else Gdn.chunkWorkBytes(@max(x.rows, 128), g.c.value_heads);
                 if (g.gdn_chunk_work == null or g.gdn_chunk_work.?.len < need) {
                     if (g.gdn_chunk_work) |old| g.backend.release(old);
                     g.gdn_chunk_work = try g.backend.allocate(need);
@@ -1072,7 +1223,45 @@ pub fn Gpu(comptime C: type) type {
                     a.add(@as(c_int, p.weight_flags));
                     try C.launch.launch(g.gdn_prep_chunk_fn.?, .{ .grid = .{ .x = @intCast(p.values), .y = @intCast(p.rows) }, .block = .{ .x = 128 } }, g.backend.stream, &a);
                 }
-                {
+                if (use_wy) {
+                    const chunks = (p.rows + 63) / 64;
+                    const mat_bytes = chunks * p.values * 64 * 128 * 4;
+                    const m_bytes = chunks * p.values * 64 * 64 * 4;
+                    const wy_w_ptr = ys_ptr + p.rows * p.values * 128 * 4;
+                    const wy_u0_ptr = wy_w_ptr + mat_bytes;
+                    const wy_kt_ptr = wy_u0_ptr + mat_bytes;
+                    const wy_qt_ptr = wy_kt_ptr + mat_bytes;
+                    const wy_m_ptr = wy_qt_ptr + mat_bytes;
+                    const wy_gend_ptr = wy_m_ptr + m_bytes;
+                    {
+                        var a: C.Args = .{};
+                        a.add(work_ptr);
+                        a.add(wy_w_ptr);
+                        a.add(wy_u0_ptr);
+                        a.add(wy_kt_ptr);
+                        a.add(wy_qt_ptr);
+                        a.add(wy_m_ptr);
+                        a.add(wy_gend_ptr);
+                        a.add(@as(c_int, @intCast(p.rows)));
+                        a.add(@as(c_int, @intCast(p.values)));
+                        try C.launch.launch(g.gdn_wy_prep_fn.?, .{ .grid = .{ .x = @intCast(p.values), .y = @intCast(chunks) }, .block = .{ .x = 256 } }, g.backend.stream, &a);
+                    }
+                    {
+                        var a: C.Args = .{};
+                        a.add(wy_w_ptr);
+                        a.add(wy_u0_ptr);
+                        a.add(wy_kt_ptr);
+                        a.add(wy_qt_ptr);
+                        a.add(wy_m_ptr);
+                        a.add(wy_gend_ptr);
+                        a.add(@as(u64, @intCast(ranges[3].address)));
+                        a.add(ys_ptr);
+                        a.add(@as(u64, @intCast(ranges[9].address)));
+                        a.add(@as(c_int, @intCast(p.rows)));
+                        a.add(@as(c_int, @intCast(p.values)));
+                        try C.launch.launch(g.gdn_wy_recur_fn.?, .{ .grid = .{ .x = @intCast(p.values), .y = 8 }, .block = .{ .x = 128 } }, g.backend.stream, &a);
+                    }
+                } else {
                     var a: C.Args = .{};
                     a.add(work_ptr);
                     a.add(@as(u64, @intCast(ranges[3].address)));

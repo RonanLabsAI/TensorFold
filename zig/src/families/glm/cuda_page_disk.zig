@@ -76,7 +76,7 @@ pub fn runtime(e: *Engine) ![32]u8 {
     h.update("glm-page-runtime-v2");
     h.update(&e.page_kernel_digest);
     h.update(try ctx.name(&name));
-    const facts = [_]u64{ try ctx.capability(), @intCast(try e.d.version()), e.share.world, e.share.rank, e.pages.?.page, @intFromBool(e.m.tiled), @intFromBool(e.m.mm.prompt_fixed_k), @intFromBool(e.m.index != null), @intFromBool(e.m.dsel), @intFromBool(e.m.dscore != null), @intFromBool(e.m.moe_direct), e.m.experts.fact, @intFromBool(e.m.experts.wide_tile), @backingInt(e.m.tfq5_prefill) };
+    const facts = [_]u64{ try ctx.capability(), @intCast(try e.d.version()), e.share.world, e.share.rank, e.pages.?.page, @intFromBool(e.m.tiled), @intFromBool(e.m.mm.gemms != null), @intFromBool(e.m.mm.prompt_fixed_k), @intFromBool(e.m.index != null), @intFromBool(e.m.dsel), @intFromBool(e.m.dscore != null), @intFromBool(e.m.moe_direct), e.m.experts.fact, @intFromBool(e.m.experts.wide_tile), @backingInt(e.m.tfq5_prefill) };
     h.update(std.mem.sliceAsBytes(&facts));
     const settings = try std.json.Stringify.valueAlloc(e.gpa, e.settings, .{});
     defer e.gpa.free(settings);

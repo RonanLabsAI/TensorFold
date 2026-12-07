@@ -170,9 +170,13 @@ pub fn tileLinears(gpa: std.mem.Allocator, w: *Weights, mk: *const mm_mod.Kernel
     defer list.deinit(w.gpa);
     try linears(w, &list);
     var most: usize = 0;
-    for (list.items) |e| most = @max(most, e.n * e.k * 2);
-    var tmp = try cuda.DeviceBuffer.alloc(d, most);
-    defer tmp.free();
+    for (list.items, 0..) |e, i| {
+        const bits = if (i + 1 == list.items.len and w.head == .bf16) head_bits else dense_bits;
+        if (bits == 16 and mk.gemms != null) continue;
+        most = @max(most, e.n * e.k * 2);
+    }
+    var tmp: ?cuda.DeviceBuffer = if (most > 0) try cuda.DeviceBuffer.alloc(d, most) else null;
+    defer if (tmp) |*t| t.free();
     errdefer @import("cuda_load_owner.zig").drain(s, d);
     var host: std.ArrayList(u16) = .empty; // a packed linear's bf16 rows, then its codes and scales, on the host
     defer host.deinit(gpa);
@@ -191,10 +195,13 @@ pub fn tileLinears(gpa: std.mem.Allocator, w: *Weights, mk: *const mm_mod.Kernel
         const ptr = e.field.*;
         const bits = if (i + 1 == list.items.len and w.head == .bf16) head_bits else dense_bits; // an MXFP8 head stays
         if (bits == 16) {
-            try mm_mod.tile(mk, s, ptr, tmp.ptr, n, k);
-            try d.check(d.api.cuMemcpyDtoDAsync_v2(ptr, tmp.ptr, n * k * 2, s.handle), "cuMemcpyDtoDAsync");
+            if (mk.gemms != null) continue; // cuBLASLt reads row-major BF16 weights directly
+            const tbuf = tmp.?;
+            try mm_mod.tile(mk, s, ptr, tbuf.ptr, n, k);
+            try d.check(d.api.cuMemcpyDtoDAsync_v2(ptr, tbuf.ptr, n * k * 2, s.handle), "cuMemcpyDtoDAsync");
             continue;
         }
+        var tbuf = &tmp.?;
         try host.resize(gpa, n * k);
         try s.synchronize();
         try cuda.memory.download(d, ptr, std.mem.sliceAsBytes(host.items)[0 .. n * k * 2]);
@@ -202,9 +209,9 @@ pub fn tileLinears(gpa: std.mem.Allocator, w: *Weights, mk: *const mm_mod.Kernel
         try scales.resize(gpa, n * (k / 64));
         qpack.quantize(bits, host.items, n, k, words.items, scales.items);
         const sizes = mm_mod.packedBytes(n, k, bits); // codes then scales, inside the bf16 tiles' bytes
-        try tmp.upload(0, std.mem.sliceAsBytes(words.items));
-        try tmp.upload(sizes[0], std.mem.sliceAsBytes(scales.items));
-        try mm_mod.tilePacked(mk, s, bits, tmp.ptr, tmp.ptr + sizes[0], ptr, ptr + sizes[0], n, k);
+        try tbuf.upload(0, std.mem.sliceAsBytes(words.items));
+        try tbuf.upload(sizes[0], std.mem.sliceAsBytes(scales.items));
+        try mm_mod.tilePacked(mk, s, bits, tbuf.ptr, tbuf.ptr + sizes[0], ptr, ptr + sizes[0], n, k);
         try s.synchronize(); // tmp is the next linear's
         freed += try compact(w, d, s, e.field, sizes[0] + sizes[1]); // its bf16 bytes back to the device
         try packed_ptrs.append(gpa, e.field.*);

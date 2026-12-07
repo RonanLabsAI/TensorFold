@@ -596,7 +596,7 @@ fn workerMain(gpa: std.mem.Allocator, io: std.Io) !void {
 
     const exl3_mod = @import("cuda_exl3.zig");
     const block32 = if (exl3_mod.isExl3(gpa, cfg_text)) null else try @import("cuda_experts.zig").wantsBlock32(gpa, cfg_text);
-    var m = try fw.Modules.load(&d, &ctx, block32, c.rope != 0, false);
+    var m = try fw.Modules.load(gpa, &d, &ctx, block32, c.rope != 0, false);
     defer m.deinit();
     m.tiled = req.tiled != 0;
     m.mm.prompt_fixed_k = req.prompt_fixed_k != 0;

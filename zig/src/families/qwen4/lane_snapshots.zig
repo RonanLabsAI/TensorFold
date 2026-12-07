@@ -29,7 +29,12 @@ pub fn Hooks(comptime A: type, comptime PC: type) type {
             if (at == 0 or at > l.e.o.capacity) return std.math.maxInt(u64);
             var state = l.e.slots[0].state;
             state.pos = at;
-            return Snap.charge(&state) catch std.math.maxInt(u64);
+            const base = Snap.charge(&state) catch return std.math.maxInt(u64);
+            if (l.mtp_drafts > 0 and @hasDecl(@TypeOf(l.e.*), "hasMtp") and l.e.hasMtp()) {
+                const extra = Snap.mtpCharge(&l.e.c, at) catch return std.math.maxInt(u64);
+                return std.math.add(u64, base, extra) catch std.math.maxInt(u64);
+            }
+            return base;
         }
         fn save(p: *anyopaque, owner: ?*anyopaque, at: u32) !*anyopaque {
             const l = self(p).adapter;
@@ -47,6 +52,13 @@ pub fn Hooks(comptime A: type, comptime PC: type) type {
             try l.e.gpu.begin();
             errdefer l.e.gpu.discard();
             try snap.captureWithLogits(&slot.state, l.key, l.last(lane));
+            if (l.mtp_drafts > 0 and @hasDecl(@TypeOf(l.e.*), "hasMtp") and l.e.hasMtp()) {
+                if (slot.mtp_kv) |mkv| {
+                    if (slot.mtp_len + 1 >= at) {
+                        try snap.captureMtp(mkv, l.e.mtp_layout.?);
+                    }
+                }
+            }
             try l.e.gpu.submit();
             // The cache publishes only completed states; failures leave the destination with this owner.
             try l.e.backend.drain();

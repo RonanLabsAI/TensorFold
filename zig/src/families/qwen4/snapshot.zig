@@ -18,7 +18,23 @@ pub fn Snapshot(comptime B: type) type {
         charged: u64,
         ready: bool = false,
         last_valid: bool = false,
+        mtp_buf: ?B.Buffer = null,
+        mtp_valid: bool = false,
         retained_next: ?*Self = null,
+        pub fn mtpBytes(c: *const cfg.Config, at: usize) !usize {
+            const n = at -| 1;
+            const kv = try std.math.mul(usize, n, try std.math.mul(usize, c.kv_heads * c.head_dim, 2));
+            const idx = try std.math.mul(usize, n, try std.math.mul(usize, c.index_dim, 2));
+            const pool = try std.math.mul(usize, n / c.index_ratio, try std.math.mul(usize, c.index_dim, 2));
+            const last = try std.math.mul(usize, c.wide(), 2);
+            return try std.math.add(usize, try std.math.add(usize, try std.math.mul(usize, kv, 2), idx), try std.math.add(usize, pool, last));
+        }
+        pub fn mtpCharge(c: *const cfg.Config, at: usize) !u64 {
+            return B.allocationBytes(try mtpBytes(c, at));
+        }
+        pub fn hasMtp(s: *const Self) bool {
+            return s.mtp_valid and s.mtp_buf != null;
+        }
         pub fn deviceBytes(s: *const State) !usize {
             return std.math.add(usize, (try s.layout.savedBytes(s.c, s.pos)) - s.layout.history_bytes, try std.math.mul(usize, s.c.vocab, 2));
         }
@@ -40,6 +56,7 @@ pub fn Snapshot(comptime B: type) type {
             s.deinitDrained();
         }
         pub fn deinitDrained(s: *Self) void {
+            if (s.mtp_buf) |mb| s.backend.release(mb);
             s.backend.release(s.buffer);
             s.a.free(s.tokens);
             s.* = undefined;
@@ -106,6 +123,63 @@ pub fn Snapshot(comptime B: type) type {
             errdefer state.poison();
             try s.restore(state, key);
             try s.backend.copy(last.buffer, last.offset, s.buffer, s.payload_bytes, s.c.vocab * 2);
+        }
+        pub fn captureMtp(s: *Self, mkv: B.Buffer, ml: anytype) !void {
+            const total = try mtpBytes(s.c, s.at);
+            const buf = try s.backend.allocate(total);
+            errdefer s.backend.release(buf);
+            const n = s.at -| 1;
+            const kv = n * s.c.kv_heads * s.c.head_dim * 2;
+            const idx = n * s.c.index_dim * 2;
+            const pool = (n / s.c.index_ratio) * s.c.index_dim * 2;
+            const last = s.c.wide() * 2;
+            var cur: usize = 0;
+            if (kv > 0) {
+                try s.backend.copy(buf, cur, mkv, ml.key_off, kv);
+                cur += kv;
+                try s.backend.copy(buf, cur, mkv, ml.val_off, kv);
+                cur += kv;
+            }
+            if (idx > 0) {
+                try s.backend.copy(buf, cur, mkv, ml.idx_off, idx);
+                cur += idx;
+            }
+            if (pool > 0) {
+                try s.backend.copy(buf, cur, mkv, ml.pool_off, pool);
+                cur += pool;
+            }
+            try s.backend.copy(buf, cur, mkv, ml.last_off, last);
+            cur += last;
+            if (cur != total) return error.Qwen4SnapshotLayout;
+            if (s.mtp_buf) |old| s.backend.release(old);
+            s.mtp_buf = buf;
+            s.mtp_valid = true;
+            s.charged = try std.math.add(u64, s.charged, try B.allocationBytes(total));
+        }
+        pub fn restoreMtp(s: *const Self, mkv: B.Buffer, ml: anytype) !void {
+            if (!s.hasMtp()) return error.Qwen4SnapshotPrefix;
+            const buf = s.mtp_buf.?;
+            const n = s.at -| 1;
+            const kv = n * s.c.kv_heads * s.c.head_dim * 2;
+            const idx = n * s.c.index_dim * 2;
+            const pool = (n / s.c.index_ratio) * s.c.index_dim * 2;
+            const last = s.c.wide() * 2;
+            var cur: usize = 0;
+            if (kv > 0) {
+                try s.backend.copy(mkv, ml.key_off, buf, cur, kv);
+                cur += kv;
+                try s.backend.copy(mkv, ml.val_off, buf, cur, kv);
+                cur += kv;
+            }
+            if (idx > 0) {
+                try s.backend.copy(mkv, ml.idx_off, buf, cur, idx);
+                cur += idx;
+            }
+            if (pool > 0) {
+                try s.backend.copy(mkv, ml.pool_off, buf, cur, pool);
+                cur += pool;
+            }
+            try s.backend.copy(mkv, ml.last_off, buf, cur, last);
         }
     };
 }

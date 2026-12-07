@@ -196,6 +196,12 @@ pub const Linear = struct {
 
     /// `initEpilogue` with X and W of type `in` (bf16, fp16, or fp32 for true fp32 products), fp32 compute.
     pub fn initTyped(lt: *const Library, m: u64, n: u64, k: u64, in: DataType, out: DataType, workspace_limit: usize, epilogue: Epilogue) Error!Linear {
+        return initTypedStrided(lt, m, n, k, k, in, out, workspace_limit, epilogue);
+    }
+
+    /// `initTyped` with a custom input row stride `ldx >= k` (for strided row slices such as GLM KDA `fb`/`gb`).
+    pub fn initTypedStrided(lt: *const Library, m: u64, n: u64, k: u64, ldx: u64, in: DataType, out: DataType, workspace_limit: usize, epilogue: Epilogue) Error!Linear {
+        if (ldx < k) return error.Invalid;
         var self: Linear = undefined;
         self.lt = lt;
         try lt.check(lt.api.cublasLtCreate(&self.handle), "cublasLtCreate");
@@ -206,10 +212,10 @@ pub const Linear = struct {
         const tb: c_int = @backingInt(Op.n);
         try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_transa, &ta, @sizeOf(c_int)), "set transa");
         try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_transb, &tb, @sizeOf(c_int)), "set transb");
-        // column-major view: D^T[n,m] = W[n,k] (stored k x n, transposed) . X^T[k,m]
+        // column-major view: D^T[n,m] = W[n,k] (stored k x n, transposed) . X^T[k,m] (leading dim ldx)
         try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.a, in, k, n, @intCast(k)), "layout W");
         errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.a);
-        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.b, in, k, m, @intCast(k)), "layout X");
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.b, in, k, m, @intCast(ldx)), "layout X");
         errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.b);
         try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.c, out, n, m, @intCast(n)), "layout D");
         errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.c);
@@ -225,6 +231,74 @@ pub const Linear = struct {
         self.workspace_need = found[0].workspace_size;
         self.epilogue = .none;
         if (epilogue != .none) try self.fuse(epilogue, workspace_limit);
+        return self;
+    }
+
+    /// Row-invariant strided plan: picks the first `m_ref` heuristic algorithm that checks cleanly for both
+    /// `m = 1` and `m`, so decode windows of different row counts (e.g. Plain M=1 vs MTP M=2..64) execute the
+    /// exact same cuBLASLt kernel/split-K reduction order and stay bit-identical row-for-row.
+    pub fn initTypedStridedPinned(lt: *const Library, m: u64, n: u64, k: u64, ldx: u64, m_ref: u64, in: DataType, out: DataType, workspace_limit: usize) Error!Linear {
+        if (ldx < k) return error.Invalid;
+        var self: Linear = undefined;
+        self.lt = lt;
+        try lt.check(lt.api.cublasLtCreate(&self.handle), "cublasLtCreate");
+        errdefer _ = lt.api.cublasLtDestroy(self.handle);
+        try lt.check(lt.api.cublasLtMatmulDescCreate(&self.desc, compute_32f, .f32), "cublasLtMatmulDescCreate");
+        errdefer _ = lt.api.cublasLtMatmulDescDestroy(self.desc);
+        const ta: c_int = @backingInt(Op.t);
+        const tb: c_int = @backingInt(Op.n);
+        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_transa, &ta, @sizeOf(c_int)), "set transa");
+        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_transb, &tb, @sizeOf(c_int)), "set transb");
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.a, in, k, n, @intCast(k)), "layout W");
+        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.a);
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.b, in, k, m, @intCast(ldx)), "layout X");
+        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.b);
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.c, out, n, m, @intCast(n)), "layout D");
+        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.c);
+        try lt.check(lt.api.cublasLtMatmulPreferenceCreate(&self.pref), "cublasLtMatmulPreferenceCreate");
+        errdefer _ = lt.api.cublasLtMatmulPreferenceDestroy(self.pref);
+        const limit: u64 = workspace_limit;
+        try lt.check(lt.api.cublasLtMatmulPreferenceSetAttribute(self.pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
+
+        var b_ref: Layout = null;
+        var c_ref: Layout = null;
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&b_ref, in, k, m_ref, @intCast(ldx)), "layout X ref");
+        defer _ = lt.api.cublasLtMatrixLayoutDestroy(b_ref);
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&c_ref, out, n, m_ref, @intCast(n)), "layout D ref");
+        defer _ = lt.api.cublasLtMatrixLayoutDestroy(c_ref);
+
+        var b1: Layout = null;
+        var c1: Layout = null;
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&b1, in, k, 1, @intCast(ldx)), "layout X m1");
+        defer _ = lt.api.cublasLtMatrixLayoutDestroy(b1);
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&c1, out, n, 1, @intCast(n)), "layout D m1");
+        defer _ = lt.api.cublasLtMatrixLayoutDestroy(c1);
+
+        var cands: [8]Heuristic = undefined;
+        var count: c_int = 0;
+        try lt.check(lt.api.cublasLtMatmulAlgoGetHeuristic(self.handle, self.desc, self.a, b_ref, c_ref, c_ref, self.pref, 8, &cands, &count), "cublasLtMatmulAlgoGetHeuristic ref");
+        const n_cands: usize = @intCast(@max(count, 0));
+        for (cands[0..n_cands]) |cand| {
+            if (cand.state != 0) continue;
+            var chk_m: Heuristic = undefined;
+            var chk_1: Heuristic = undefined;
+            if (lt.api.cublasLtMatmulAlgoCheck(self.handle, self.desc, self.a, self.b, self.c, self.c, &cand.algo, &chk_m) != 0) continue;
+            if (chk_m.state != 0 or chk_m.workspace_size > workspace_limit) continue;
+            if (lt.api.cublasLtMatmulAlgoCheck(self.handle, self.desc, self.a, b1, c1, c1, &cand.algo, &chk_1) != 0) continue;
+            if (chk_1.state != 0 or chk_1.workspace_size > workspace_limit) continue;
+            self.algo = cand.algo;
+            self.workspace_need = chk_m.workspace_size;
+            self.epilogue = .none;
+            return self;
+        }
+        // Fallback: native heuristic for `m`
+        var found: [1]Heuristic = undefined;
+        count = 0;
+        try lt.check(lt.api.cublasLtMatmulAlgoGetHeuristic(self.handle, self.desc, self.a, self.b, self.c, self.c, self.pref, 1, &found, &count), "cublasLtMatmulAlgoGetHeuristic");
+        if (count < 1 or found[0].state != 0) return error.NoAlgorithm;
+        self.algo = found[0].algo;
+        self.workspace_need = found[0].workspace_size;
+        self.epilogue = .none;
         return self;
     }
 
