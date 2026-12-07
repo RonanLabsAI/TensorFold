@@ -66,7 +66,7 @@ pub fn backend(o: api.Open) ?[]const u8 {
         if (o.slide or o.learn != null or o.learn_conversations or o.record != null) return "SenseNova Loop does not support learning or training";
         if (o.tp != 1 or o.rank != 0) return "SenseNova Loop does not support pipeline stages or tensor-parallel ranks";
     }
-    if (std.mem.eql(u8, o.model_type, "deepseek_v4") or std.mem.eql(u8, o.model_type, "deepseek_v41"))
+    if (std.mem.eql(u8, o.model_type, "deepseek_v4"))
         return deepseek_release_message;
     const qwen_mtp = std.mem.eql(u8, o.model_type, "qwen3_5") or std.mem.eql(u8, o.model_type, "qwen3_5_moe");
     if (o.mtp_drafts) |n| {

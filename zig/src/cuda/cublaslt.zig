@@ -20,7 +20,7 @@ pub const Heuristic = extern struct {
     reserved: [4]c_int,
 };
 
-pub const DataType = enum(c_int) { f32 = 0, f16 = 2, bf16 = 14 };
+pub const DataType = enum(c_int) { f32 = 0, f16 = 2, bf16 = 14, fp8_e4m3 = 28 };
 pub const compute_32f: c_int = 68;
 pub const Op = enum(c_int) { n = 0, t = 1 };
 pub const Order = enum(c_int) { col = 0, row = 1 };
@@ -29,6 +29,9 @@ pub const desc_transa: c_int = 3;
 pub const desc_transb: c_int = 4;
 pub const desc_epilogue: c_int = 7;
 pub const desc_bias_pointer: c_int = 8;
+pub const desc_a_scale_pointer: c_int = 17;
+pub const desc_b_scale_pointer: c_int = 18;
+pub const desc_fast_accum: c_int = 23;
 pub const layout_order: c_int = 1;
 pub const layout_batch_count: c_int = 5;
 pub const layout_batch_stride: c_int = 6;
@@ -141,6 +144,54 @@ pub const Linear = struct {
     /// `init`'s plan, its algorithm also running `epilogue` when it supports it (`epilogue` says if); see `runBias`.
     pub fn initEpilogue(lt: *const Library, m: u64, n: u64, k: u64, out: DataType, workspace_limit: usize, epilogue: Epilogue) Error!Linear {
         return initTyped(lt, m, n, k, .bf16, out, workspace_limit, epilogue);
+    }
+
+    /// `initTyped` for FP8 E4M3 x FP8 E4M3 -> `out` (BF16/F32) on Hopper/Blackwell (`tcgen05`) Tensor Cores.
+    /// Requires `m`, `n`, `k` multiples of 16; per-tensor FP32 device scales are bound per call via `runFp8`.
+    pub fn initFp8Tensor(lt: *const Library, m: u64, n: u64, k: u64, out: DataType, workspace_limit: usize) Error!Linear {
+        var self: Linear = undefined;
+        self.lt = lt;
+        try lt.check(lt.api.cublasLtCreate(&self.handle), "cublasLtCreate");
+        errdefer _ = lt.api.cublasLtDestroy(self.handle);
+        try lt.check(lt.api.cublasLtMatmulDescCreate(&self.desc, compute_32f, .f32), "cublasLtMatmulDescCreate");
+        errdefer _ = lt.api.cublasLtMatmulDescDestroy(self.desc);
+        const ta: c_int = @backingInt(Op.t);
+        const tb: c_int = @backingInt(Op.n);
+        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_transa, &ta, @sizeOf(c_int)), "set transa");
+        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_transb, &tb, @sizeOf(c_int)), "set transb");
+        const fast_acc: i8 = 1;
+        _ = lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_fast_accum, &fast_acc, @sizeOf(i8));
+        const dummy_scale: abi.DevicePtr = 0x1000;
+        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_a_scale_pointer, &dummy_scale, @sizeOf(abi.DevicePtr)), "set a_scale");
+        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_b_scale_pointer, &dummy_scale, @sizeOf(abi.DevicePtr)), "set b_scale");
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.a, .fp8_e4m3, k, n, @intCast(k)), "layout W fp8");
+        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.a);
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.b, .fp8_e4m3, k, m, @intCast(k)), "layout X fp8");
+        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.b);
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.c, out, n, m, @intCast(n)), "layout D fp8");
+        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.c);
+        try lt.check(lt.api.cublasLtMatmulPreferenceCreate(&self.pref), "cublasLtMatmulPreferenceCreate");
+        errdefer _ = lt.api.cublasLtMatmulPreferenceDestroy(self.pref);
+        const limit: u64 = workspace_limit;
+        try lt.check(lt.api.cublasLtMatmulPreferenceSetAttribute(self.pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
+        var found: [1]Heuristic = undefined;
+        var count: c_int = 0;
+        try lt.check(lt.api.cublasLtMatmulAlgoGetHeuristic(self.handle, self.desc, self.a, self.b, self.c, self.c, self.pref, 1, &found, &count), "cublasLtMatmulAlgoGetHeuristic fp8");
+        if (count < 1 or found[0].state != 0) return error.NoAlgorithm;
+        self.algo = found[0].algo;
+        self.workspace_need = found[0].workspace_size;
+        self.epilogue = .none;
+        return self;
+    }
+
+    /// D = (w_scale * x_scale) * X_fp8 . W_fp8^T on `stream`.
+    pub fn runFp8(self: *const Linear, x: abi.DevicePtr, w: abi.DevicePtr, x_scale: abi.DevicePtr, w_scale: abi.DevicePtr, d: abi.DevicePtr, workspace: abi.DevicePtr, workspace_len: usize, stream: abi.Stream) Error!void {
+        if (workspace_len < self.workspace_need) return error.Invalid;
+        try self.lt.check(self.lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_a_scale_pointer, &w_scale, @sizeOf(abi.DevicePtr)), "set a_scale");
+        try self.lt.check(self.lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_b_scale_pointer, &x_scale, @sizeOf(abi.DevicePtr)), "set b_scale");
+        const one: f32 = 1;
+        const zero: f32 = 0;
+        try self.lt.check(self.lt.api.cublasLtMatmul(self.handle, self.desc, &one, w, self.a, x, self.b, &zero, d, self.c, d, self.c, &self.algo, workspace, workspace_len, stream), "cublasLtMatmul fp8");
     }
 
     /// `initEpilogue` with X and W of type `in` (bf16, fp16, or fp32 for true fp32 products), fp32 compute.

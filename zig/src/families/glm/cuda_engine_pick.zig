@@ -21,19 +21,23 @@ pub fn greedyRows(e: *Engine, logits: u64, rows: usize, out: []u32) !void {
     const world = e.share.world;
     const bytes = rows * pair_bytes;
     const mine = e.pairs.ptr + e.share.rank * bytes;
-    for (0..rows) |r| {
-        var a: cuda.Args = .{};
-        a.add(logits + r * e.share.vocab.len() * 2);
-        a.add(@as(i64, @intCast(e.share.vocab.len())));
-        a.add(@as(u32, @intCast(e.share.vocab.lo)));
-        a.add(mine + r * pair_bytes);
-        try cuda_pdl.launch(e.m.glue.top1, .{ .grid = .{ .x = 1 }, .block = .{ .x = 1024 } }, e.stream, &a);
+    var a: cuda.Args = .{};
+    a.add(logits);
+    a.add(@as(i64, @intCast(e.share.vocab.len())));
+    a.add(@as(u32, @intCast(e.share.vocab.lo)));
+    a.add(mine);
+    try cuda_pdl.launch(e.m.glue.top1, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, e.stream, &a);
+    if (world > 1) {
+        if (e.group) |g| try g.allGather(e.stream, mine, e.pairs.ptr, bytes) else try e.lib.check(e.lib.api.ncclAllGather(mine, e.pairs.ptr, bytes, .u8, e.comm, e.stream.handle), "ncclAllGather");
     }
-    if (e.group) |g| try g.allGather(e.stream, mine, e.pairs.ptr, bytes) else try e.lib.check(e.lib.api.ncclAllGather(mine, e.pairs.ptr, bytes, .u8, e.comm, e.stream.handle), "ncclAllGather");
     try e.stream.synchronize();
     try e.checkGathers();
     var all: [ranks.max_world * pick_rows][4]u32 = undefined;
     try cuda.memory.download(e.d, e.pairs.ptr, std.mem.asBytes(&all)[0 .. world * bytes]);
+    if (world == 1) {
+        for (0..rows) |r| out[r] = all[r][1];
+        return;
+    }
     var row: [ranks.max_world][4]u32 = undefined;
     for (0..rows) |r| {
         for (0..world) |w| row[w] = all[w * rows + r];

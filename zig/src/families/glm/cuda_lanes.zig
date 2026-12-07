@@ -100,16 +100,16 @@ pub const Lanes = struct {
         const drafting = self.x.e.mtp;
         const block = self.x.e.drafter != null;
         const costs = if (block) null else if (self.costs) |*c| c else null;
-        const sharing = drafting and !self.alone;
+        const sharing = !self.alone and self.x.e.bs != null;
         return .{
             .allocate_shared_drafts = drafting and !block, // cut chances would price a block's stream at none
-            .exact_width = if (drafting) max_rows else 1,
+            .exact_width = if (drafting or sharing) max_rows else 1,
             .first_copy_rows = 4, // a first copy starts narrow; it grows as its tokens land
             .mtp = drafting,
             .speculate = drafting,
             .speculate_early = false,
             .drafts = if (block) max_held else engine.max_drafts,
-            .draft_streams = block, // one block pass drafts every stream of the round
+            .draft_streams = block or (sharing and drafting and self.x.e.batch_mtp and self.mtp_confidence == null), // one pass drafts every stream of the round
             .mtp_step_ms = if (costs) |c| c.step_ms else if (block) 1.6 / @as(f64, max_held) else 0, // a block's seven drafts share one pass
             .shared_step_ms = if (costs == null) null else 0,
             .draft_probabilities = block or self.mtp_confidence != null, // chances size each window (DFlash2's by the costs)
@@ -521,6 +521,26 @@ pub const Lanes = struct {
         const self = of(ptr);
         if (self.x.e.drafter != null) return self.draftBlock(requests);
         if (!self.x.e.mtp) return error.NoDraftHead;
+        if (requests.len > 1 and requests.len <= engine.max_shared and self.x.e.batch_mtp and self.mtp_confidence == null) {
+            var all_verify = true;
+            var total_rows: usize = 0;
+            for (requests) |r| {
+                const rows = r.rows orelse {
+                    all_verify = false;
+                    break;
+                };
+                if (r.lanes != null or rows.len == 0 or rows.len > fw.window_rows) {
+                    all_verify = false;
+                    break;
+                }
+                for (rows, 0..) |row, i| if (row != i) {
+                    all_verify = false;
+                    break;
+                };
+                total_rows += rows.len;
+            }
+            if (all_verify and total_rows <= engine.shared_rows) return self.draftShared(requests);
+        }
         for (requests) |r| {
             const l = try self.bind(r.stream, if (r.rows) |rows| rows.len else null);
             if (r.position != self.x.e.pos() + 1) return error.PositionMismatch;
@@ -536,6 +556,19 @@ pub const Lanes = struct {
             }
             l.held_n = depth;
         }
+    }
+
+    /// Batched single-rank MTP across shared lanes (one absorb + one pass per draft depth).
+    fn draftShared(self: *Lanes, requests: []const be.DraftRequest) !void {
+        var parts: [engine.max_shared]engine.DraftPart = undefined;
+        for (requests, parts[0..requests.len]) |r, *p| {
+            const rows = r.rows orelse return error.NoKeptRows;
+            const l = try self.bind(r.stream, rows.len);
+            if (r.position != self.x.e.pos() + 1) return error.PositionMismatch;
+            l.held_n = @min(r.depth, engine.max_drafts);
+            p.* = .{ .slot = l.slot, .follow = r.follow[0..rows.len], .out = l.held[0..l.held_n] };
+        }
+        try self.x.e.draftShared(parts[0..requests.len]);
     }
 
     /// DFlash2: every request's kept rows committed, then one block round for them all (cuda_follow's block step).

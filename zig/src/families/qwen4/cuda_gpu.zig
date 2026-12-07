@@ -59,10 +59,15 @@ pub fn Gpu(comptime C: type) type {
             scratch_used: usize,
             tick: u64,
         } else void;
+        const CachedFp8Weight = struct {
+            buf: C.DeviceBuffer,
+            scale: C.DeviceBuffer,
+        };
         experts: ?Routed = null,
         tfp6: ?Tfp6 = null,
         st_experts: ?SafetensorsRouted = null,
         gemms: ?Gemms = null,
+        gpa: std.mem.Allocator = undefined,
         bf16_gemv: ?[7]C.Function = null,
         bf16_gemv_small: ?C.Function = null,
         bf16_gemv_small_hc: ?C.Function = null,
@@ -73,7 +78,14 @@ pub fn Gpu(comptime C: type) type {
         pack_cols: ?C.Function = null,
         save_conv_fn: ?C.Function = null,
         gdn_batch_fn: ?C.Function = null,
+        absmax_bf16_fn: ?C.Function = null,
+        quant_bf16_to_fp8_fn: ?C.Function = null,
         fast_bf16: bool = true,
+        tcgen05_fp8: bool = false,
+        fp8_weights: std.AutoHashMapUnmanaged(u64, CachedFp8Weight) = .empty,
+        fp8_act_buf: ?C.DeviceBuffer = null,
+        fp8_act_scale: ?C.DeviceBuffer = null,
+        fp8_amax_buf: ?C.DeviceBuffer = null,
         graphs_enabled: bool = true,
         graph_capturing: bool = false,
         graph_pos: ?C.DeviceBuffer = null,
@@ -107,7 +119,11 @@ pub fn Gpu(comptime C: type) type {
             try b.enter();
             if (b.stream.d != b.driver) return error.Qwen4DeviceContext;
             _ = try @import("native_admission.zig").check(c, .cuda, p);
-            var out: Self = .{ .backend = b, .c = c, .rounding = rounding, .fast_bf16 = fastBf16Enabled(), .graphs_enabled = graphsEnabled() };
+            const tcgen05_on = blk: {
+                const v = std.c.getenv("TF_TCGEN05_FP8") orelse break :blk false;
+                break :blk std.mem.eql(u8, std.mem.span(v), "1");
+            };
+            var out: Self = .{ .gpa = a, .backend = b, .c = c, .rounding = rounding, .fast_bf16 = fastBf16Enabled(), .tcgen05_fp8 = tcgen05_on, .graphs_enabled = graphsEnabled() };
             errdefer out.drop();
             out.projection = try Projection.Kernels.load(b.driver, images.projection, false);
             if (out.fast_bf16) {
@@ -132,6 +148,8 @@ pub fn Gpu(comptime C: type) type {
                 out.pack_cols = mod.function("tf_qwen4_pack_cols") catch null;
                 out.save_conv_fn = mod.function("tf_qwen4_save_conv") catch null;
                 out.gdn_batch_fn = mod.function("tf_qwen4_gdn_step1_batch") catch null;
+                out.absmax_bf16_fn = mod.function("tf_qwen4_absmax_bf16") catch null;
+                out.quant_bf16_to_fp8_fn = mod.function("tf_qwen4_quant_bf16_to_fp8") catch null;
                 if (Gemms != void) out.gemms = Gemms.init(a, b.driver) catch null;
             }
             out.activation = try Activation.Kernels.load(b.driver, images.hc_scalar, false);
@@ -220,6 +238,15 @@ pub fn Gpu(comptime C: type) type {
                     }
                 }
             }
+            var fit = g.fp8_weights.valueIterator();
+            while (fit.next()) |cw| {
+                g.backend.release(cw.buf);
+                g.backend.release(cw.scale);
+            }
+            g.fp8_weights.deinit(g.gpa);
+            if (g.fp8_act_buf) |b| g.backend.release(b);
+            if (g.fp8_act_scale) |b| g.backend.release(b);
+            if (g.fp8_amax_buf) |b| g.backend.release(b);
             if (g.mtp_graph_embed) |b| g.backend.release(b);
             if (g.mtp_graph_pos) |b| g.backend.release(b);
             if (g.lanes_tab) |b| g.backend.release(b);
@@ -567,6 +594,60 @@ pub fn Gpu(comptime C: type) type {
             try C.launch.launch(f, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
             return true;
         }
+        fn quantizeBf16ToFp8(g: *Self, src: u64, dst_fp8: u64, scale_dst: u64, total: usize) !void {
+            const af = g.absmax_bf16_fn orelse return error.Qwen4HcBuffer;
+            const qf = g.quant_bf16_to_fp8_fn orelse return error.Qwen4HcBuffer;
+            const amax = g.fp8_amax_buf orelse return error.Qwen4HcBuffer;
+            try g.backend.driver.check(g.backend.driver.api.cuMemsetD32Async(amax.ptr, 0, 1, g.backend.stream.handle), "fp8 amax zero");
+            const n8 = total >> 3;
+            const grid_abs: u32 = @intCast(@min(@as(usize, 256), (n8 + 255) / 256));
+            var a1: C.Args = .{};
+            a1.add(src);
+            a1.add(amax.ptr);
+            a1.add(@as(u64, @intCast(total)));
+            try C.launch.launch(af, .{ .grid = .{ .x = @max(@as(u32, 1), grid_abs) }, .block = .{ .x = 256 } }, g.backend.stream, &a1);
+            const grid_q: u32 = @intCast(@min(@as(usize, 1024), (n8 + 255) / 256));
+            var a2: C.Args = .{};
+            a2.add(src);
+            a2.add(amax.ptr);
+            a2.add(dst_fp8);
+            a2.add(scale_dst);
+            a2.add(@as(u64, @intCast(total)));
+            try C.launch.launch(qf, .{ .grid = .{ .x = @max(@as(u32, 1), grid_q) }, .block = .{ .x = 256 } }, g.backend.stream, &a2);
+        }
+        fn tryProjectFp8(g: *Self, gm: *Gemms, x_addr: u64, w_ptr: u64, y_addr: u64, rows: usize, n: usize, k: usize) !bool {
+            if (!g.tcgen05_fp8 or g.absmax_bf16_fn == null or g.quant_bf16_to_fp8_fn == null) return false;
+            if (rows < 16 or (rows & 15) != 0 or (n & 15) != 0 or (k & 15) != 0 or n < 512 or k < 512) return false;
+            const act_bytes = rows * k;
+            if (g.graph_capturing) {
+                if (g.fp8_amax_buf == null or g.fp8_act_scale == null) return false;
+                if (g.fp8_act_buf == null or g.fp8_act_buf.?.len < act_bytes) return false;
+                const cw = g.fp8_weights.get(w_ptr) orelse return false;
+                try g.quantizeBf16ToFp8(x_addr, g.fp8_act_buf.?.ptr, g.fp8_act_scale.?.ptr, act_bytes);
+                gm.runFp8(g.backend.stream, g.fp8_act_buf.?.ptr, cw.buf.ptr, g.fp8_act_scale.?.ptr, cw.scale.ptr, y_addr, rows, n, k, .bf16) catch return false;
+                return true;
+            }
+            if (g.fp8_amax_buf == null) g.fp8_amax_buf = try g.backend.allocate(16);
+            if (g.fp8_act_scale == null) g.fp8_act_scale = try g.backend.allocate(16);
+            if (g.fp8_act_buf == null or g.fp8_act_buf.?.len < act_bytes) {
+                if (g.fp8_act_buf) |old| g.backend.release(old);
+                g.fp8_act_buf = try g.backend.allocate(@max(act_bytes, 16 * 8192));
+            }
+            const cw = if (g.fp8_weights.get(w_ptr)) |existing| existing else blk: {
+                const w_bytes = n * k;
+                const w_buf = try g.backend.allocate(w_bytes);
+                errdefer g.backend.release(w_buf);
+                const w_sc = try g.backend.allocate(16);
+                errdefer g.backend.release(w_sc);
+                try g.quantizeBf16ToFp8(w_ptr, w_buf.ptr, w_sc.ptr, w_bytes);
+                const entry: CachedFp8Weight = .{ .buf = w_buf, .scale = w_sc };
+                try g.fp8_weights.put(g.gpa, w_ptr, entry);
+                break :blk entry;
+            };
+            try g.quantizeBf16ToFp8(x_addr, g.fp8_act_buf.?.ptr, g.fp8_act_scale.?.ptr, act_bytes);
+            gm.runFp8(g.backend.stream, g.fp8_act_buf.?.ptr, cw.buf.ptr, g.fp8_act_scale.?.ptr, cw.scale.ptr, y_addr, rows, n, k, .bf16) catch return false;
+            return true;
+        }
         pub fn project(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor) !void {
             var p = w.params;
             p.rows = @intCast(x.rows);
@@ -578,6 +659,7 @@ pub fn Gpu(comptime C: type) type {
                 const y_addr = try y.buffer.at(y.offset);
                 if (Gemms != void and x.rows >= 8 and n >= 8) {
                     if (g.gemms) |*gm| {
+                        if (try g.tryProjectFp8(gm, x_addr, w.weight.ptr, y_addr, x.rows, n, k)) return;
                         try gm.run(g.backend.stream, x_addr, w.weight.ptr, y_addr, x.rows, n, k, .bf16);
                         return;
                     }

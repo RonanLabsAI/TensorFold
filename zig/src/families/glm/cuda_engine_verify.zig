@@ -35,11 +35,20 @@ pub fn verifyShared(e: *Engine, parts: []const Part) !void {
     try window_graph.windows(e, &f, @ptrCast(ids[0..rows]), slots[0..parts.len]);
     if (e.drafter) |dr| for (parts, segs[0..parts.len], 0..) |p, g, i| try dr.noteVerify(p.slot, g.row0, g.rows, g.st.pos, i == 0);
     var picks: [shared_rows]u32 = undefined;
-    if (sampled.len == rows) try sampler.drawShared(e, b.logits, &sampled, &picks);
+    var all_greedy = !e.structured and sampled.len == 0;
+    if (all_greedy) for (parts) |p| if (p.bits != 0) {
+        all_greedy = false;
+        break;
+    };
+    if (sampled.len == rows) {
+        try sampler.drawShared(e, b.logits, &sampled, &picks);
+    } else if (all_greedy) {
+        try @import("cuda_engine_pick.zig").greedyRows(e, b.logits, rows, picks[0..rows]);
+    }
     for (parts, segs[0..parts.len]) |p, g| {
         try e.bind(p.slot);
         e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
-        if (sampled.len == rows) {
+        if (sampled.len == rows or all_greedy) {
             @memcpy(p.out[0..g.rows], picks[g.row0..][0..g.rows]);
         } else {
             try e.draw(b.logits + g.row0 * e.share.vocab.len() * 2, g.rows, g.st.pos + 1, p.bits, p.out);

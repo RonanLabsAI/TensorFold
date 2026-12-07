@@ -254,6 +254,8 @@ __device__ __forceinline__ void glm_top1(const unsigned short* logits, int64_t n
   __shared__ float sv[1024];
   __shared__ unsigned si[1024];
   const int t = threadIdx.x;
+  logits += static_cast<int64_t>(blockIdx.x) * n;
+  out += static_cast<int64_t>(blockIdx.x) * 4;
   float top = -__int_as_float(0x7f800000);
   unsigned best = 0xffffffffu;
   for (int64_t i = t; i < n; i += 1024) {
@@ -304,7 +306,7 @@ extern "C" __global__ void __launch_bounds__(1024) tf_glm_top1_sums(const unsign
 
 // The leader's step for the other ranks, written to the link's buffer from launch arguments (cuda_follow's Link.send).
 struct tf_glm_words {
-  unsigned w[96];
+  unsigned w[128];
 };
 extern "C" __global__ void tf_glm_put_words(unsigned* dst, unsigned n, tf_glm_words v) {
   glm_pdl::enter();

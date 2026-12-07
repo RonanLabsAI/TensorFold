@@ -529,35 +529,51 @@ pub const Forward = struct {
         try checkTokenIds(ids, f.ranks[0].w.config.vocab);
         const c = &f.ranks[0].w.config;
         const D: usize = c.hidden;
+        const batched = f.ranks[0].segs.len > 0;
         // every rank shares this buffer and this row count, so every rank takes the same path and the gathers match
-        const last_row = propose and f.ranks[0].b.prefill and n > 1;
+        const last_row = !batched and propose and f.ranks[0].b.prefill and n > 1;
         const tail = if (last_row) (n - 1) * D * 2 else 0; // b.mx's last row, or its front
         const rows: usize = if (last_row) 1 else n; // the pass past the caches works on that row alone
         for (f.ranks, 0..) |r, i| {
-            const h = hidden[if (hidden.len == 1) 0 else i]; // one row set for every in-process share: the same bits
             if (r.w.mtp == null) return error.NoMtpHead;
             if (n == 0 or n > r.b.rows) return error.BadWindow;
-            try r.st.readyMtp(f.stream, n);
-            try cuda.copy_source.enqueue(f.d, r.b.ids, std.mem.sliceAsBytes(ids), f.stream);
-            if (h != r.b.hin) try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(r.b.hin, h, n * D * 2, f.stream.handle), "cuMemcpyDtoDAsync");
             const m = r.w.mtp.?;
             const b = r.b;
+            const solo = [_]Seg{.{ .st = r.st, .row0 = 0, .rows = n }};
+            const segs = if (batched) r.segs else &solo;
+            for (segs, 0..) |g, si| {
+                try g.st.readyMtp(f.stream, g.rows);
+                const h = if (batched) hidden[si] else hidden[if (hidden.len == 1) 0 else i];
+                const at = b.hin + g.row0 * D * 2;
+                if (h != at) try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(at, h, g.rows * D * 2, f.stream.handle), "cuMemcpyDtoDAsync");
+            }
+            try cuda.copy_source.enqueue(f.d, b.ids, std.mem.sliceAsBytes(ids), f.stream);
             try glue.embedB16(f.set(), f.stream, b.ids, r.w.embed, b.me, n, D, 1);
             // the head reads each row's next token: an image's rows one place on
-            if (f.images) |im| try im.v.splice(f.stream, im.slot, r.st.mtp_len + 1, r.st.mtp_len + 1 + n, b.me, 1);
-            if (r.st.mtp_len == 0) try f.d.check(f.d.api.cuMemsetD8Async(b.me, 0, D * 2, f.stream.handle), "cuMemsetD8Async"); // position 0's embedding is zeroed
+            if (!batched) if (f.images) |im| try im.v.splice(f.stream, im.slot, r.st.mtp_len + 1, r.st.mtp_len + 1 + n, b.me, 1);
+            for (segs) |g| {
+                if (g.st.mtp_len == 0) try f.d.check(f.d.api.cuMemsetD8Async(b.me + g.row0 * D * 2, 0, D * 2, f.stream.handle), "cuMemsetD8Async"); // position 0's embedding is zeroed
+            }
             try glue.rmsnorm(f.set(), f.stream, b.me, D, m.enorm, b.mcat, 2 * D, null, c.eps, n, D);
             try glue.rmsnorm(f.set(), f.stream, b.hin, D, m.hnorm, b.mcat + D * 2, 2 * D, null, c.eps, n, D);
             try b16.matmul(f.set(), f.stream, b.mcat, 2 * D, m.eh, b.mx, b.kda.mm_part, n, D, 2 * D, false);
             try glue.rmsnormBy(f.set(), f.stream, b.mx, D, m.layer.in_norm, b.normed, D, b.xs, c.eps, n, D);
-            const nch = @min(latent.chunksFor(r.st.mtp_len + n), b.nch);
             const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops() };
-            if (!propose) {
-                try dsa_block.commit(k, f.stream, m.layer.mixer.mla, r.st.mtp_caches, b.dsa, b.normed, D, n, r.st.mtp_pos_dev, r.st.mtp_len);
-            } else if (last_row) { // all n rows' caches, one row's attention, its partial in the slot's row 0
-                try dsa_block.blockLastRow(k, f.stream, m.layer.mixer.mla, r.st.mtp_caches, b.dsa, b.normed, D, n, r.st.mtp_pos_dev, r.st.mtp_len, nch, slot(r, 1));
+            if (batched) {
+                if (!propose) {
+                    for (segs) |g| try dsa_block.commit(k, f.stream, m.layer.mixer.mla, g.st.mtp_caches, b.dsa, b.normed + g.row0 * D * 2, D, g.rows, g.st.mtp_pos_dev, g.st.mtp_len);
+                } else {
+                    try shared.attention(f, r, m.layer.mixer.mla, n, slot(r, n), true, 0);
+                }
             } else {
-                try dsa_block.block(k, f.stream, m.layer.mixer.mla, r.st.mtp_caches, b.dsa, b.normed, D, n, r.st.mtp_pos_dev, r.st.mtp_len, nch, b.part_rows, slot(r, n));
+                const nch = @min(latent.chunksFor(r.st.mtp_len + n), b.nch);
+                if (!propose) {
+                    try dsa_block.commit(k, f.stream, m.layer.mixer.mla, r.st.mtp_caches, b.dsa, b.normed, D, n, r.st.mtp_pos_dev, r.st.mtp_len);
+                } else if (last_row) { // all n rows' caches, one row's attention, its partial in the slot's row 0
+                    try dsa_block.blockLastRow(k, f.stream, m.layer.mixer.mla, r.st.mtp_caches, b.dsa, b.normed, D, n, r.st.mtp_pos_dev, r.st.mtp_len, nch, slot(r, 1));
+                } else {
+                    try dsa_block.block(k, f.stream, m.layer.mixer.mla, r.st.mtp_caches, b.dsa, b.normed, D, n, r.st.mtp_pos_dev, r.st.mtp_len, nch, b.part_rows, slot(r, n));
+                }
             }
         }
         if (!propose) return;
@@ -574,8 +590,15 @@ pub const Forward = struct {
             const m = r.w.mtp.?;
             const b = r.b;
             try glue.residualAdd(f.set(), f.stream, b.mx + tail, b.mx + tail, b.gathered, rows, D, r.w.share.world);
-            try glue.rmsnorm(f.set(), f.stream, b.mx + (n - 1) * D * 2, D, m.norm, b.fnormed, D, b.fxs, c.eps, 1, D);
-            if (!b.prefill) try m.draft.project(f.set(), &f.m.q4, if (f.m.tfq3) |*x| x else null, f.stream, b.fnormed, b.fxs, b.logits, 1);
+            if (batched) {
+                for (r.segs, 0..) |g, si| {
+                    try glue.rmsnorm(f.set(), f.stream, b.mx + (g.row0 + g.rows - 1) * D * 2, D, m.norm, b.fnormed + si * D * 2, D, b.fxs + si * (D / 64) * 4, c.eps, 1, D);
+                }
+                if (!b.prefill) try m.draft.project(f.set(), &f.m.q4, if (f.m.tfq3) |*x| x else null, f.stream, b.fnormed, b.fxs, b.logits, r.segs.len);
+            } else {
+                try glue.rmsnorm(f.set(), f.stream, b.mx + (n - 1) * D * 2, D, m.norm, b.fnormed, D, b.fxs, c.eps, 1, D);
+                if (!b.prefill) try m.draft.project(f.set(), &f.m.q4, if (f.m.tfq3) |*x| x else null, f.stream, b.fnormed, b.fxs, b.logits, 1);
+            }
         }
     }
 

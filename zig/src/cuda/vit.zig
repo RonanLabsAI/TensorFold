@@ -231,6 +231,7 @@ pub const Gemms = struct {
     lt: cublaslt.Library,
     workspace: memory.DeviceBuffer,
     plans: std.AutoHashMapUnmanaged([3]u64, Linear) = .empty,
+    fp8_plans: std.AutoHashMapUnmanaged([3]u64, Linear) = .empty,
 
     pub fn init(gpa: Allocator, d: *const Driver) !Gemms {
         var lt = try cublaslt.Library.open();
@@ -242,6 +243,9 @@ pub const Gemms = struct {
         var it = g.plans.valueIterator();
         while (it.next()) |l| l.deinit();
         g.plans.deinit(g.gpa);
+        var fit = g.fp8_plans.valueIterator();
+        while (fit.next()) |l| l.deinit();
+        g.fp8_plans.deinit(g.gpa);
         g.workspace.free();
         g.lt.close();
     }
@@ -249,6 +253,17 @@ pub const Gemms = struct {
     /// y [rows, n] = x [rows, k] . w [n, k]^T, f32 accumulation, `out` rows.
     pub fn run(g: *Gemms, s: Stream, x: u64, w: u64, y: u64, rows: usize, n: usize, k: usize, out: cublaslt.DataType) !void {
         try (try g.plan(rows, n, k, out, .none)).run(x, w, y, g.workspace.ptr, workspace_bytes, s.handle);
+    }
+
+    /// y [rows, n] = (w_scale * x_scale) * x_fp8 [rows, k] . w_fp8 [n, k]^T, FP8 E4M3 tcgen05 Tensor Cores.
+    pub fn runFp8(g: *Gemms, s: Stream, x: u64, w: u64, x_scale: u64, w_scale: u64, y: u64, rows: usize, n: usize, k: usize, out: cublaslt.DataType) !void {
+        const key = [3]u64{ rows, n, k | @as(u64, @intCast(@backingInt(out))) << 40 };
+        const got = try g.fp8_plans.getOrPut(g.gpa, key);
+        if (!got.found_existing) got.value_ptr.* = Linear.initFp8Tensor(&g.lt, rows, n, k, out, workspace_bytes) catch |e| {
+            g.fp8_plans.removeByPtr(got.key_ptr);
+            return e;
+        };
+        try got.value_ptr.runFp8(x, w, x_scale, w_scale, y, g.workspace.ptr, workspace_bytes, s.handle);
     }
 
     /// Whether the shape's own algorithm carries the bias in cuBLASLt's epilogue; else `linear` sums through f32.

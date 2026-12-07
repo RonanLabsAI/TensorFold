@@ -1,6 +1,7 @@
 // BF16-activation projections over raw BF16, MLX4/8, FP8 and NVFP4 checkpoint layouts.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include "common/glue_math.cuh"
@@ -407,5 +408,72 @@ extern "C" __global__ void __launch_bounds__(1024) tf_qwen4_gdn_step1_batch(
     for (int j = 0; j < 4; ++j) {
         *reinterpret_cast<float4*>(state_out + sbase + (size_t)(warp * 4 + j) * DK + lane * 4) =
             make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+    }
+}
+
+// Dynamic per-tensor BF16 -> FP8 E4M3 quantization for sm_103a tcgen05 cuBLASLt FP8xFP8 GEMMs (opt-in TF_TCGEN05_FP8=1).
+// Pass 1: reduce absmax over `total` BF16 elements (multiple of 8) into a single uint32-bitcast float slot.
+extern "C" __global__ void __launch_bounds__(256) tf_qwen4_absmax_bf16(
+    const __nv_bfloat16* __restrict__ x, unsigned int* __restrict__ absmax_bits, unsigned long long total) {
+    const unsigned long long n8 = total >> 3;
+    const uint4* xv = reinterpret_cast<const uint4*>(x);
+    float m = 0.0f;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n8; i += (unsigned long long)gridDim.x * blockDim.x) {
+        const uint4 v = __ldg(xv + i);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+        const float2 f0 = __bfloat1622float2(b2[0]);
+        const float2 f1 = __bfloat1622float2(b2[1]);
+        const float2 f2 = __bfloat1622float2(b2[2]);
+        const float2 f3 = __bfloat1622float2(b2[3]);
+        m = fmaxf(m, fmaxf(fabsf(f0.x), fabsf(f0.y)));
+        m = fmaxf(m, fmaxf(fabsf(f1.x), fabsf(f1.y)));
+        m = fmaxf(m, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+        m = fmaxf(m, fmaxf(fabsf(f3.x), fabsf(f3.y)));
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    __shared__ float sm[8];
+    if (lane == 0) sm[warp] = m;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bm = sm[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) bm = fmaxf(bm, sm[w]);
+        if (bm > 0.0f) atomicMax(absmax_bits, __float_as_uint(bm));
+    }
+}
+
+// Pass 2: finalize scale = max(absmax / 448.0f, 1e-12f) and quantize BF16 -> FP8 E4M3 (8 elems/thread).
+extern "C" __global__ void __launch_bounds__(256) tf_qwen4_quant_bf16_to_fp8(
+    const __nv_bfloat16* __restrict__ x, const unsigned int* __restrict__ absmax_bits,
+    unsigned char* __restrict__ out_fp8, float* __restrict__ scale_out, unsigned long long total) {
+    const float amax = __uint_as_float(*absmax_bits);
+    const float sc = fmaxf(amax * (1.0f / 448.0f), 1.0e-12f);
+    if (blockIdx.x == 0 && threadIdx.x == 0) *scale_out = sc;
+    const float inv = 1.0f / sc;
+    const unsigned long long n8 = total >> 3;
+    const uint4* xv = reinterpret_cast<const uint4*>(x);
+    uint2* ov = reinterpret_cast<uint2*>(out_fp8);
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n8; i += (unsigned long long)gridDim.x * blockDim.x) {
+        const uint4 v = __ldg(xv + i);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+        const float2 f0 = __bfloat1622float2(b2[0]);
+        const float2 f1 = __bfloat1622float2(b2[1]);
+        const float2 f2 = __bfloat1622float2(b2[2]);
+        const float2 f3 = __bfloat1622float2(b2[3]);
+        unsigned char q[8];
+        q[0] = __nv_cvt_float_to_fp8(f0.x * inv, __NV_SATFINITE, __NV_E4M3);
+        q[1] = __nv_cvt_float_to_fp8(f0.y * inv, __NV_SATFINITE, __NV_E4M3);
+        q[2] = __nv_cvt_float_to_fp8(f1.x * inv, __NV_SATFINITE, __NV_E4M3);
+        q[3] = __nv_cvt_float_to_fp8(f1.y * inv, __NV_SATFINITE, __NV_E4M3);
+        q[4] = __nv_cvt_float_to_fp8(f2.x * inv, __NV_SATFINITE, __NV_E4M3);
+        q[5] = __nv_cvt_float_to_fp8(f2.y * inv, __NV_SATFINITE, __NV_E4M3);
+        q[6] = __nv_cvt_float_to_fp8(f3.x * inv, __NV_SATFINITE, __NV_E4M3);
+        q[7] = __nv_cvt_float_to_fp8(f3.y * inv, __NV_SATFINITE, __NV_E4M3);
+        ov[i] = *reinterpret_cast<const uint2*>(q);
     }
 }

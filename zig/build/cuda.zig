@@ -111,6 +111,22 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const cli_exe = b.addExecutable(.{ .name = "tensorfold", .root_module = cli });
     b.installArtifact(cli_exe);
     b.step("compile-cuda-cli", "Compile the CUDA tensorfold CLI without executing a GPU").dependOn(&cli_exe.step);
+    const ds_lanes_mod = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/dsv41/lanes_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "dsv41", .module = native.engines.import_table.get("dsv41").? },
+            .{ .name = "cuda", .module = cuda },
+            .{ .name = "lanes", .module = mods.lanes },
+            .{ .name = "core", .module = mods.core },
+        },
+    });
+    const ds_lanes_exe = b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = ds_lanes_mod });
+    const ds_lanes_install = b.addInstallArtifact(ds_lanes_exe, .{});
+    b.step("dsv41-lanes", "Build tf-dsv41-lanes follower binary for 2x/4x DeepSeek-V4.1 TP").dependOn(&ds_lanes_install.step);
     const runner = b.createModule(.{ .root_source_file = b.path("zig/tests/cuda/main.zig"), .target = target, .optimize = optimize, .link_libc = true, .strip = strip });
     const dump_options = b.addOptions();
     dump_options.addOption(bool, "enabled", opts.test_dump);

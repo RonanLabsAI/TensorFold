@@ -147,6 +147,8 @@ pub const DeviceBuffer = struct {
     owner: ?Hook = null, // captured at allocation; changing the installed hook cannot transfer ownership
     borrowed: bool = false, // a span of memory another value owns (a carveout's): free leaves it alone
     slot: u8 = 0, // device accounting slot captured at allocation (0 = primary, 1+ = secondary)
+    host_mapped: bool = false, // pinned zero-copy host memory mapped into the device address space (NVLink-C2C)
+    host_ptr: ?*anyopaque = null,
 
     /// `len` bytes, 256-byte aligned (512 from an installed arena); zero bytes allocate nothing and hold address 0.
     pub fn alloc(d: *const Driver, len: usize) Error!DeviceBuffer {
@@ -178,6 +180,19 @@ pub const DeviceBuffer = struct {
         return .{ .d = d, .ptr = p, .len = len, .owner = owner, .slot = slot };
     }
 
+    /// Pinned host memory mapped into the GPU address space (`CU_MEMHOSTALLOC_DEVICEMAP`).
+    /// Does not count toward `device_bytes` so `usage()` reports true GPU HBM usage.
+    pub fn allocHostMapped(d: *const Driver, len: usize) Error!DeviceBuffer {
+        if (len == 0) return .{ .d = d, .ptr = 0, .len = 0, .host_mapped = true, .host_ptr = null };
+        var hp: ?*anyopaque = null;
+        try d.check(d.api.cuMemHostAlloc(&hp, len, abi.host_alloc_devicemap), "cuMemHostAlloc");
+        errdefer _ = d.api.cuMemFreeHost(hp.?);
+        var dp: abi.DevicePtr = 0;
+        try d.check(d.api.cuMemHostGetDevicePointer_v2(&dp, hp.?, 0), "cuMemHostGetDevicePointer");
+        held(&host_bytes, len);
+        return .{ .d = d, .ptr = dp, .len = len, .host_mapped = true, .host_ptr = hp.? };
+    }
+
     /// Allocates and fills from host bytes in one call.
     pub fn fromHost(d: *const Driver, bytes: []const u8) Error!DeviceBuffer {
         var b = try alloc(d, bytes.len);
@@ -191,15 +206,20 @@ pub const DeviceBuffer = struct {
 
     pub fn free(self: *DeviceBuffer) void {
         if (!self.borrowed) {
-            if (self.ptr != 0) {
-                if (self.owner) |h| {
-                    std.debug.assert(h.free(h.ctx, self.ptr));
-                } else {
-                    _ = self.d.api.cuMemFree_v2(self.ptr);
-                    _ = driver_allocs.fetchSub(1, .monotonic);
+            if (self.host_mapped) {
+                if (self.host_ptr) |hp| _ = self.d.api.cuMemFreeHost(hp);
+                freed(&host_bytes, self.len);
+            } else {
+                if (self.ptr != 0) {
+                    if (self.owner) |h| {
+                        std.debug.assert(h.free(h.ctx, self.ptr));
+                    } else {
+                        _ = self.d.api.cuMemFree_v2(self.ptr);
+                        _ = driver_allocs.fetchSub(1, .monotonic);
+                    }
                 }
+                freed(if (self.slot == 0) &device_bytes else &secondary_device_bytes, self.len);
             }
-            freed(if (self.slot == 0) &device_bytes else &secondary_device_bytes, self.len);
         }
         self.* = undefined;
     }
@@ -219,6 +239,11 @@ pub const DeviceBuffer = struct {
     pub fn upload(self: DeviceBuffer, offset: usize, bytes: []const u8) Error!void {
         const dst = try self.span(offset, bytes.len);
         if (bytes.len == 0) return;
+        if (self.host_mapped) {
+            const hp: [*]u8 = @ptrCast(self.host_ptr.?);
+            @memcpy(hp[offset..][0..bytes.len], bytes);
+            return;
+        }
         try @import("copy_source.zig").synchronousCopy(self.d, dst, bytes, std.heap.page_allocator);
     }
 
@@ -226,6 +251,11 @@ pub const DeviceBuffer = struct {
     pub fn download(self: DeviceBuffer, offset: usize, out: []u8) Error!void {
         const src = try self.span(offset, out.len);
         if (out.len == 0) return;
+        if (self.host_mapped) {
+            const hp: [*]const u8 = @ptrCast(self.host_ptr.?);
+            @memcpy(out, hp[offset..][0..out.len]);
+            return;
+        }
         const stage = @import("download_stage.zig");
         if (!try stage.integrated(self.d)) {
             try self.d.check(self.d.api.cuMemcpyDtoH_v2(out.ptr, src, out.len), "cuMemcpyDtoH");

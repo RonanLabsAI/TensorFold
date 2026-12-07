@@ -9,6 +9,9 @@ const Error = driver.Error;
 
 pub const Dim3 = abi.Dim3;
 
+/// Kernel launch counter (for optional round profiling).
+pub var count: u64 = 0;
+
 /// Rows a row kernel's call takes as decode-sized: one row spread over small blocks, as Triton's tuned glue does.
 pub const few_rows = 16;
 
@@ -84,6 +87,7 @@ pub const Config = struct {
 
 /// cuLaunchKernel for plain launches, cuLaunchKernelEx when a cluster, PDL or cooperative attribute is set.
 pub fn launch(f: Function, cfg: Config, stream: Stream, args: *Args) Error!void {
+    count +%= 1;
     try cfg.validate();
     const d = f.d;
     const g = cfg.grid;

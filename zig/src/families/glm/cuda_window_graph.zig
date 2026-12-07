@@ -9,7 +9,7 @@ const dsa_block = @import("cuda_dsa_block.zig");
 const kg = cuda.keyed_graph;
 
 /// Graphs a cache holds at most: four streams' windows of 1 to 8 rows on either KDA half fit.
-pub const max_graphs = 128;
+pub const max_graphs = 256;
 
 /// The engine's caches: one stream's windows (Engine.verify) and several streams' in one pass (Engine.verifyShared).
 pub const Graphs = struct {

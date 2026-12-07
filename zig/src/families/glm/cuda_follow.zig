@@ -38,11 +38,11 @@ pub const Header = extern struct {
 };
 
 /// tf_glm_put_words' argument: a step's header (16 words) and up to `put_ids` ids.
-pub const Words = extern struct { w: [96]u32 };
+pub const Words = extern struct { w: [128]u32 };
 /// Ids the first broadcast of a step carries beside its header: a window's, or a block's reqs, in one message.
 const inline_ids = 48;
 const first_bytes = 64 + inline_ids * 4;
-pub const put_ids = 96 - 16;
+pub const put_ids = 128 - 16;
 
 /// The most ids one step carries (a prompt at the engine's capacity).
 pub const Link = struct {

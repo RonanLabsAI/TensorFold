@@ -248,6 +248,12 @@ pub const kernels = [_]Kernel{
     .{ .name = "drama3_fp8", .flags = &.{"-O3"} },
     .{ .name = "drama3_codec", .flags = &.{"-O3"} },
     .{ .name = "zonos3", .flags = glue }, // ours: ZONOS3 Mini's fp32 row kernels over bf16 weights
+    .{ .name = "dsv41_ops", .flags = torch_ops }, // ours: DeepSeek-V4.1 casts torch_ops/ lacks
+    .{ .name = "dsv41_torch", .flags = torch_ops }, // ours: DeepSeek-V4.1 torch arithmetic at torch's rounding points
+    .{ .name = "dsv41_rdma", .src = "dsv41/rdma_gather", .flags = &.{"-O3"} }, // ours: decode gathers' RDMA kernel pair
+    .{ .name = "dsv41_experts_par", .src = "dsv41/experts_par", .flags = &.{ "-O3", "-lineinfo" } }, // ours: EXL3 experts parity split
+    .{ .name = "dsv41_fp8", .flags = &.{"-O3"}, .native_fp = true }, // official FP8 (32x32 UE8M0) + BF16 dense linears
+    .{ .name = "dsv41_mxfp4_experts", .flags = &.{"-O3"}, .native_fp = true }, // official MXFP4 routed experts + FP8 shared expert
     .{ .name = "zonos3_codec", .flags = glue }, // ours: ZONOS3's codec decoder in fp32
     .{ .name = "zonos3_encoder", .flags = glue }, // ours: ZONOS3's codec encoder front end in fp32
     .{ .name = "zonos3_teacher", .flags = glue }, // ours: ZONOS3's SSL teacher's attention and convolution in fp32

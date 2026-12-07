@@ -39,9 +39,12 @@ pub const solo_rows = fw.solo_rows;
 pub const max_together = @import("cuda_state.zig").prompt_heads;
 pub const Prompt = struct { slot: u32, ids: []const u32 };
 
-/// A shared verify's max rows and streams: under hc_pre's 64-row block change; 16 streams take 2 rows each.
-pub const shared_rows = 32;
+/// A shared verify's max rows and streams: 16 streams x 4 rows fit in one GB300 round.
+pub const shared_rows = 64;
 pub const max_shared = 16;
+
+/// Kept target rows' following tokens and room for the next draft chain (batched single-rank MTP).
+pub const DraftPart = struct { slot: u32, follow: []const u32, out: []u32 };
 
 const types = @import("cuda_engine_types.zig");
 const snapshots = @import("cuda_snapshots.zig");
@@ -93,6 +96,7 @@ pub const Engine = struct {
     slot: u32 = 0,
     capacity: usize,
     mtp: bool,
+    batch_mtp: bool = false, // single-rank batched MTP across shared lanes (TF_GLM_BATCH_MTP=0 opts out)
     graphs: ?window_graph.Graphs = null, // TF_GLM_GRAPHS=1: verify windows as CUDA graphs (cuda_window_graph)
     heat_gate: heat.Gate, // upstream's bands (off unless set), read before each prompt chunk on the gathered maximum
     shared_buf: cuda.DeviceBuffer, // one f64 every rank all-reduces to its maximum
@@ -262,7 +266,9 @@ pub const Engine = struct {
         errdefer e.bd.deinit();
         e.bm = try fw.Buffers.init(d, &e.w, fw.window_rows, false, o.capacity);
         errdefer e.bm.deinit();
-        if (o.mtp) e.bs = try fw.Buffers.initShared(d, &e.w, shared_rows, o.capacity);
+        const single_rank = world == 1 and held.count == 1 and tail_spec == null;
+        e.batch_mtp = single_rank and o.mtp and !@import("std").mem.eql(u8, ranks.environment("TF_GLM_BATCH_MTP") orelse "1", "0");
+        if (o.mtp or single_rank) e.bs = try fw.Buffers.initShared(d, &e.w, shared_rows, o.capacity);
         errdefer if (e.bs) |*b| b.deinit();
         e.pairs = try cuda.DeviceBuffer.alloc(d, pair_bytes * held.total * pick_rows);
         errdefer e.pairs.free();
@@ -514,6 +520,87 @@ pub const Engine = struct {
         var one: [1]fw.Rank = undefined;
         const f = e.view(&e.bd, &one);
         try f.commit(n);
+    }
+
+    /// Batched MTP across multiple single-rank streams in e.bs: one absorb pass + one pass per draft depth.
+    pub fn draftShared(e: *Engine, parts: []const DraftPart) !void {
+        if (!e.mtp) return error.NoDraftHead;
+        const b = if (e.bs) |*x| x else return error.NoSharedWindows;
+        if (e.local.len > 0 or e.tail != null or e.share.world != 1) return error.SharesOneRankEach;
+        if (parts.len == 0 or parts.len > max_shared) return error.WindowTooWide;
+        const D = e.c.hidden;
+        var segs: [max_shared]fw.Seg = undefined;
+        var ids: [shared_rows]u32 = undefined;
+        var hids: [max_shared]u64 = undefined;
+        var rows: usize = 0;
+        var max_depth: usize = 0;
+        var all_greedy = !e.structured;
+        for (parts, 0..) |p, i| {
+            if (p.follow.len == 0 or p.follow.len > fw.window_rows or rows + p.follow.len > shared_rows) return error.WindowTooWide;
+            if (p.out.len > max_drafts) return error.TooDeep;
+            try e.bind(p.slot);
+            try held_shares.setMtpLen(e, e.cur.st.mtp_len - e.cur.in_head);
+            e.cur.in_head = 0;
+            segs[i] = .{ .st = &e.cur.st, .row0 = rows, .rows = p.follow.len };
+            @memcpy(ids[rows..][0..p.follow.len], p.follow);
+            hids[i] = e.cur.rows_at;
+            rows += p.follow.len;
+            max_depth = @max(max_depth, p.out.len);
+            if (e.cur.sampling != null) all_greedy = false;
+        }
+        var one: [1]fw.Rank = .{.{ .w = &e.w, .st = segs[0].st, .b = b, .segs = segs[0..parts.len] }};
+        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .shared_side = if (e.shared_side) |*side| side else null, .l2pf = if (e.l2pf) |*p| p else null };
+        try f.mtpMode(@ptrCast(ids[0..rows]), hids[0..parts.len], max_depth > 0);
+        for (parts, segs[0..parts.len]) |p, g| {
+            try e.bind(p.slot);
+            try held_shares.setMtpLen(e, g.st.mtp_len + g.rows);
+        }
+        if (max_depth == 0) return;
+        var active: [max_shared]usize = undefined;
+        var n_act: usize = parts.len;
+        for (0..parts.len) |i| active[i] = i;
+        var picks: [max_shared]u32 = undefined;
+        for (0..max_depth) |j| {
+            if (all_greedy) {
+                try @import("cuda_engine_pick.zig").greedyRows(e, b.logits, n_act, picks[0..n_act]);
+            } else {
+                for (0..n_act) |k| {
+                    const p = parts[active[k]];
+                    try e.bind(p.slot);
+                    try e.draw(b.logits + k * e.share.vocab.len() * 2, 1, e.cur.st.pos + 1 + j, 0, picks[k..][0..1]);
+                }
+            }
+            var next_act: [max_shared]usize = undefined;
+            var next_n: usize = 0;
+            var next_segs: [max_shared]fw.Seg = undefined;
+            var next_ids: [max_shared]u32 = undefined;
+            var next_hids: [max_shared]u64 = undefined;
+            for (0..n_act) |k| {
+                const pi = active[k];
+                const p = parts[pi];
+                if (j < p.out.len) p.out[j] = picks[k];
+                if (j + 1 < p.out.len) {
+                    try e.bind(p.slot);
+                    next_act[next_n] = pi;
+                    next_segs[next_n] = .{ .st = &e.cur.st, .row0 = next_n, .rows = 1 };
+                    next_ids[next_n] = picks[k];
+                    next_hids[next_n] = b.fnormed + k * D * 2;
+                    next_n += 1;
+                }
+            }
+            if (next_n == 0) break;
+            one[0].segs = next_segs[0..next_n];
+            one[0].st = next_segs[0].st;
+            try f.mtpMode(@ptrCast(next_ids[0..next_n]), next_hids[0..next_n], true);
+            for (0..next_n) |k| {
+                const p = parts[next_act[k]];
+                try e.bind(p.slot);
+                try held_shares.setMtpLen(e, e.cur.st.mtp_len + 1);
+                e.cur.in_head += 1;
+            }
+            active = next_act;
+            n_act = next_n;
+        }
     }
 
     /// decode.draft: the MTP head absorbs the kept rows (committed first) with `follow`, then chains `depth` drafts.
