@@ -66,7 +66,7 @@ pub const Plan = struct {
             const count = try std.math.mul(usize, try std.math.mul(usize, @min(o.streams, rows), tail), c.wide());
             scratch = try std.math.add(usize, scratch, try std.math.mul(usize, count, 2));
         }
-        const call: qsa.Call = .{ .rows = @min(o.window, o.capacity), .start = 0, .capacity = o.capacity, .eps = c.eps };
+        const call: qsa.Call = .{ .rows = @min(rows, o.capacity), .start = 0, .capacity = o.capacity, .eps = c.eps };
         if (backend != .cuda) {
             const z = try @import("metal_attention.zig").sizes(g, call);
             for ([_]usize{ 6, 7, 10, 13, 14, 15, 16, 17 }) |i| scratch = try std.math.add(usize, scratch, try std.math.add(usize, z.bytes[i], 15));

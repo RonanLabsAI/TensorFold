@@ -15,10 +15,12 @@ pub const max_graphs = 256;
 pub const Graphs = struct {
     one: kg.Cache(Key, max_graphs) = .{},
     shared: kg.Cache(SharedKey, max_graphs) = .{},
+    mtp_shared: kg.Cache(MtpKey, max_graphs) = .{},
 
     pub fn clear(g: *Graphs, gpa: std.mem.Allocator) void {
         g.one.clear(gpa);
         g.shared.clear(gpa);
+        g.mtp_shared.clear(gpa);
     }
 };
 
@@ -99,12 +101,65 @@ pub fn window(e: anytype, f: *const fw.Forward, ids: []const i32) !void {
     try g.one.run(e.gpa, e.stream, Key.init(f, e.slot, ids.len), Body{ .f = f, .rows = ids.len });
 }
 
+/// Batched MTP forward across shared lanes: keyed on every segment's MTP cache and bucketed length.
+pub const MtpKey = struct {
+    lanes: u32,
+    rows: u32,
+    propose: u32,
+    shape: u64,
+    moving: u64,
+
+    pub fn init(f: *const fw.Forward, slots: []const u32, rows: usize, propose: bool) MtpKey {
+        const r = f.ranks[0];
+        const a = r.w.mtp.?.layer.mixer.mla;
+        var h = pass(f);
+        h.fixed(@intFromBool(propose));
+        for (r.segs, slots) |g, slot| {
+            const st = g.st;
+            const c = st.mtp_caches;
+            h.fixed(slot);
+            h.fixed(g.row0);
+            h.fixed(g.rows);
+            h.values(&[_]u64{ @intFromPtr(st), st.mtp_pos_dev, c.lc, c.ls, c.ik, c.ig, c.pk, c.pk_rows, c.pt, c.ps, c.pks });
+            h.fixed(@intFromBool(st.mtp_len == 0));
+            h.values(&[_]u64{@min(latent.chunksFor(st.mtp_len + g.rows), r.b.nch)});
+            h.fixed(@intFromBool(st.mtp_len < a.dense_limit));
+            const scored = dsa_block.sparseRows(a, st.mtp_len, g.rows);
+            h.fixed(@intFromBool(scored));
+            if (scored) {
+                const gm = a.index.geom;
+                const np_max = sparse.poolBucket(st.mtp_len, g.rows, c.pk_rows - 2, gm);
+                h.fixed(np_max);
+                h.values(&[_]u64{(sparse.scoreColumns(st.mtp_len, g.rows, np_max, gm) + 63) / 64});
+            }
+        }
+        return .{ .lanes = @intCast(slots.len), .rows = @intCast(rows), .propose = @intFromBool(propose), .shape = h.shape.final(), .moving = h.moving.final() };
+    }
+};
+
 /// Engine.verifyShared's forward, as `window`: `slots` the parts' streams in segment order.
 pub fn windows(e: anytype, f: *const fw.Forward, ids: []const i32, slots: []const u32) !void {
     const g = graphed(e, f) orelse return f.run(ids);
     try f.stage(ids);
     try g.shared.run(e.gpa, e.stream, SharedKey.init(f, slots, ids.len), Body{ .f = f, .rows = ids.len });
 }
+
+/// Engine.draftShared's batched MTP pass as a CUDA graph when TF_GLM_GRAPHS is active.
+pub fn mtpShared(e: anytype, f: *const fw.Forward, ids: []const i32, hidden: []const u64, slots: []const u32, propose: bool) !void {
+    const g = graphed(e, f) orelse return f.mtpMode(ids, hidden, propose);
+    try f.stageMtp(ids, hidden);
+    try g.mtp_shared.run(e.gpa, e.stream, MtpKey.init(f, slots, ids.len, propose), MtpBody{ .f = f, .rows = ids.len, .propose = propose });
+}
+
+pub const MtpBody = struct {
+    f: *const fw.Forward,
+    rows: usize,
+    propose: bool,
+
+    pub fn run(b: MtpBody) !void {
+        return b.f.mtpKernels(b.rows, b.propose);
+    }
+};
 
 fn graphed(e: anytype, f: *const fw.Forward) ?*Graphs {
     const g = if (e.graphs) |*x| x else return null;

@@ -23,13 +23,17 @@ pub const Kernels = struct {
     replay_layers: cuda.Function,
     prep: cuda.Function,
     step: cuda.Function,
+    step_decode: ?cuda.Function = null,
     out: cuda.Function,
     pdl: bool, // dependent launches (each entry opens with glm_pdl::enter()); the loader's caller opts in
+    fast_step: bool = true, // barrier-free DIRECT KDA decode step for small windows (TF_GLM_FAST_KDA=0 opts out)
 
     pub fn load(m: cuda.Module) !Kernels {
         var k: Kernels = undefined;
         inline for (.{ "chain", "replay", "replay_layers", "prep", "step", "out" }) |name| @field(k, name) = try m.function("tf_glm_kda_" ++ name);
+        k.step_decode = m.function("tf_glm_kda_step_decode") catch null;
         k.pdl = false;
+        k.fast_step = if (std.c.getenv("TF_GLM_FAST_KDA")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         return k;
     }
 };
@@ -84,7 +88,8 @@ pub fn chain(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: 
         b.add(@as(c_int, @intCast(rows)));
         b.add(w.y);
         b.add(s.state_out);
-        try cuda.launch.launch(ks.step, .{ .grid = .{ .x = @intCast(c.heads), .y = dv / 4 / 8 }, .block = .{ .x = 8 * 32 }, .pdl = pdl }, stream, &b);
+        const step_fn = if (ks.fast_step and rows <= 4) (ks.step_decode orelse ks.step) else ks.step;
+        try cuda.launch.launch(step_fn, .{ .grid = .{ .x = @intCast(c.heads), .y = dv / 4 / 8 }, .block = .{ .x = 8 * 32 }, .pdl = pdl }, stream, &b);
         var o: cuda.Args = .{};
         o.add(h);
         o.add(w.y);

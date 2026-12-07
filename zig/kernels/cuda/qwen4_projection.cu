@@ -46,11 +46,12 @@ TF_WO_KERNEL(tf_qwen4_projection_bad_repeat, 2)
 TF_WO_KERNEL(tf_qwen4_projection_bad_tail, 3)
 TF_WO_KERNEL(tf_qwen4_projection_bad_sums, 4)
 
-// Fast vectorized BF16 GEMV for 1..4 rows (4 warps/block, 1 output col/warp, 8 BF16s/uint4 load).
+// Fast vectorized BF16 GEMV for 1..7 rows (4 warps/block, 1 output col/warp, 8 BF16s/uint4 load).
+// Supports arbitrary output row stride `out_ld` to write directly into packed buffers without pack_cols.
 template<int R>
 __device__ __forceinline__ void qwen4_bf16_gemv_body(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
-    __nv_bfloat16* __restrict__ out, int n, int k) {
+    __nv_bfloat16* __restrict__ out, int n, int k, int out_ld) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int col = blockIdx.x * 4 + warp;
@@ -90,14 +91,14 @@ __device__ __forceinline__ void qwen4_bf16_gemv_body(
         float s = acc[r];
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
-        if (lane == 0) out[(size_t)r * n + col] = __float2bfloat16_rn(s);
+        if (lane == 0) out[(size_t)r * out_ld + col] = __float2bfloat16_rn(s);
     }
 }
 
 #define QWEN4_BF16_GEMV(NAME, R) \
 extern "C" __global__ void __launch_bounds__(128) NAME( \
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, \
-    __nv_bfloat16* __restrict__ out, int n, int k) { qwen4_bf16_gemv_body<R>(x, w, out, n, k); }
+    __nv_bfloat16* __restrict__ out, int n, int k, int out_ld) { qwen4_bf16_gemv_body<R>(x, w, out, n, k, out_ld); }
 QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r1, 1)
 QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r2, 2)
 QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r3, 3)
@@ -110,7 +111,7 @@ QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r7, 7)
 // Launches grid=(n, rows), block=256: fills SMs across (col, row) and cuts serial K-loop 8x vs single-warp GEMV.
 extern "C" __global__ void __launch_bounds__(256) tf_qwen4_bf16_gemv_small(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
-    __nv_bfloat16* __restrict__ out, int n, int k) {
+    __nv_bfloat16* __restrict__ out, int n, int k, int out_ld) {
     const int col = blockIdx.x;
     const int r = blockIdx.y;
     if (col >= n) return;
@@ -147,7 +148,72 @@ extern "C" __global__ void __launch_bounds__(256) tf_qwen4_bf16_gemv_small(
         float s = lane < 8 ? ws[lane] : 0.0f;
 #pragma unroll
         for (int off = 4; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
-        if (lane == 0) out[(size_t)r * n + col] = __float2bfloat16_rn(s);
+        if (lane == 0) out[(size_t)r * out_ld + col] = __float2bfloat16_rn(s);
+    }
+}
+
+// Fused shared-expert gate + up + SwiGLU for small rows (reads x once, eliminates 2 extra launches & 2 intermediates).
+// Grid: (n, rows), Block: 256. Bit-exact with gate -> up -> qwen4_dense_act.
+extern "C" __global__ void __launch_bounds__(256) tf_qwen4_dense_gate_up_swiglu(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ wg,
+    const __nv_bfloat16* __restrict__ wu,
+    unsigned short* __restrict__ out, int n, int k) {
+    const int col = blockIdx.x;
+    const int r = blockIdx.y;
+    if (col >= n) return;
+    const int k8 = k >> 3;
+    const uint4* xv = reinterpret_cast<const uint4*>(x + (size_t)r * k);
+    const uint4* wgv = reinterpret_cast<const uint4*>(wg + (size_t)col * k);
+    const uint4* wuv = reinterpret_cast<const uint4*>(wu + (size_t)col * k);
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (int i = threadIdx.x; i < k8; i += 256) {
+        const uint4 xx = __ldg(xv + i);
+        const uint4 gg = __ldg(wgv + i);
+        const uint4 uu = __ldg(wuv + i);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xx);
+        const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gg);
+        const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uu);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 xf = __bfloat1622float2(x2[p]);
+            const float2 gf = __bfloat1622float2(g2[p]);
+            const float2 uf = __bfloat1622float2(u2[p]);
+            acc_g = __fmaf_rn(xf.x, gf.x, acc_g);
+            acc_g = __fmaf_rn(xf.y, gf.y, acc_g);
+            acc_u = __fmaf_rn(xf.x, uf.x, acc_u);
+            acc_u = __fmaf_rn(xf.y, uf.y, acc_u);
+        }
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc_g += __shfl_xor_sync(0xffffffffu, acc_g, off);
+        acc_u += __shfl_xor_sync(0xffffffffu, acc_u, off);
+    }
+    __shared__ float sg[8], su[8];
+    if (lane == 0) {
+        sg[warp] = acc_g;
+        su[warp] = acc_u;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float vg = lane < 8 ? sg[lane] : 0.0f;
+        float vu = lane < 8 ? su[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            vg += __shfl_xor_sync(0xffffffffu, vg, off);
+            vu += __shfl_xor_sync(0xffffffffu, vu, off);
+        }
+        if (lane == 0) {
+            const float gb = __bfloat162float(__float2bfloat16_rn(vg));
+            const float ub = __bfloat162float(__float2bfloat16_rn(vu));
+            const float e = tf_glue::tf_exp(-fabsf(gb));
+            const float silu = __fdiv_rn(gb < 0 ? __fmul_rn(gb, e) : gb, __fadd_rn(1.0f, e));
+            const float silu_b = __bfloat162float(__float2bfloat16_rn(silu));
+            out[(size_t)r * n + col] = __bfloat16_as_ushort(__float2bfloat16_rn(silu_b * ub));
+        }
     }
 }
 
@@ -476,4 +542,186 @@ extern "C" __global__ void __launch_bounds__(256) tf_qwen4_quant_bf16_to_fp8(
         q[7] = __nv_cvt_float_to_fp8(f3.y * inv, __NV_SATFINITE, __NV_E4M3);
         ov[i] = *reinterpret_cast<const uint2*>(q);
     }
+}
+
+// ============================================================================
+// 3-Stage Parallel Barrier-Free Chunk GDN (for final_only prefill, rows >= 16)
+// Hosted in qwen4_projection.cu (compiled directly into qwen4_projection.fatbin).
+// Bit-exact with qwen4_gdn_chain: 256 CTAs (vs 32) and ZERO barriers in recurrence!
+// ============================================================================
+namespace q4_gdn_chunk {
+constexpr int DK = 128, DV = 128, TAPS = 4, PREP_STRIDE = 388;
+static __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+static __device__ __forceinline__ float sigm(float x) { const float e = expf(-fabsf(x)); return (x < 0 ? e : 1.0f) / (1.0f + e); }
+static __device__ __forceinline__ float silu(float x) { const float e = expf(-fabsf(x)); return (x < 0 ? x * e : x) / (1.0f + e); }
+static __device__ __forceinline__ float conv_ch(
+        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
+        const void* __restrict__ cw, int r, int c, int C, int PW, int weight_flags) {
+    float acc = 0.0f;
+#pragma unroll
+    for (int tap = 0; tap < TAPS; ++tap) {
+        const int at = r + tap;
+        const float x = at < TAPS - 1 ? __bfloat162float(cs[at * C + c])
+                                      : __bfloat162float(P[(size_t)(at - (TAPS - 1)) * PW + c]);
+        acc = acc + ((weight_flags & 1) ? static_cast<const float*>(cw)[c * TAPS + tap]
+                                        : __bfloat162float(static_cast<const __nv_bfloat16*>(cw)[c * TAPS + tap])) * x;
+    }
+    const float conv = (weight_flags & 8) ? bf(acc) : acc;
+    return bf(silu(conv));
+}
+}  // namespace q4_gdn_chunk
+
+extern "C" __global__ void __launch_bounds__(128) tf_qwen4_gdn_prep_chunk(
+        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
+        const void* __restrict__ cw, const float* __restrict__ a_log,
+        const float* __restrict__ dt_bias, float* __restrict__ prep_out,
+        int rows, int NK, int NV, int weight_flags) {
+    using namespace q4_gdn_chunk;
+    const int C = 2 * NK * DK + NV * DV;
+    const int PW = C + NV * DV + 2 * NV;
+    const int hv = blockIdx.x;
+    const int r = blockIdx.y;
+    const int hk = hv / (NV / NK);
+    const int t = threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+
+    __shared__ float qs[DK], ks[DK];
+    qs[t] = conv_ch(P, cs, cw, r, hk * DK + t, C, PW, weight_flags);
+    ks[t] = conv_ch(P, cs, cw, r, NK * DK + hk * DK + t, C, PW, weight_flags);
+    const float v_act = conv_ch(P, cs, cw, r, 2 * NK * DK + hv * DV + t, C, PW, weight_flags);
+    __syncthreads();
+
+    float* dst = prep_out + ((size_t)r * NV + hv) * PREP_STRIDE;
+    dst[256 + t] = v_act;
+
+    if (warp < 2) {
+        float* x = warp == 0 ? qs : ks;
+        float v4[4], ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v4[i] = x[lane * 4 + i];
+            ss = ss + v4[i] * v4[i];
+        }
+        ss = tf_common::warp_sum(ss);
+        float inv = 1.0f / sqrtf(ss + 1e-6f);
+        if (warp == 0) inv = inv * (1.0f / sqrtf((float)DK));
+        __syncwarp();
+        float* out_qk = warp == 0 ? dst : (dst + 128);
+        float4 packed;
+        packed.x = v4[0] * inv;
+        packed.y = v4[1] * inv;
+        packed.z = v4[2] * inv;
+        packed.w = v4[3] * inv;
+        reinterpret_cast<float4*>(out_qk)[lane] = packed;
+    } else if (warp == 2 && lane == 0) {
+        const float b = __bfloat162float(P[(size_t)r * PW + C + NV * DV + hv]);
+        const float a = __bfloat162float(P[(size_t)r * PW + C + NV * DV + NV + hv]);
+        dst[384] = expf(-expf(a_log[hv]) * tf_common::softplusf_(a + dt_bias[hv]));
+        dst[385] = bf(sigm(b));
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_qwen4_gdn_recur_chunk(
+        const float* __restrict__ prep_in, const float* __restrict__ state_in,
+        float* __restrict__ ys_out, float* __restrict__ state_out,
+        int rows, int NV) {
+    using namespace q4_gdn_chunk;
+    const int hv = blockIdx.x;
+    const int dv_tile = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int dv0 = dv_tile * 16 + warp * 4;
+    const size_t sbase = (size_t)hv * DV * DK;
+
+    float s[4][4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float4 sv = reinterpret_cast<const float4*>(state_in + sbase + (size_t)(dv0 + j) * DK)[lane];
+        s[j][0] = sv.x; s[j][1] = sv.y; s[j][2] = sv.z; s[j][3] = sv.w;
+    }
+
+    for (int r = 0; r < rows; ++r) {
+        const float* pr = prep_in + ((size_t)r * NV + hv) * PREP_STRIDE;
+        const float4 q4 = __ldg(reinterpret_cast<const float4*>(pr) + lane);
+        const float4 k4 = __ldg(reinterpret_cast<const float4*>(pr + 128) + lane);
+        const float g = __ldg(pr + 384);
+        const float beta = __ldg(pr + 385);
+        const float4 v4 = __ldg(reinterpret_cast<const float4*>(pr + 256 + dv0));
+        const float vv[4] = { v4.x, v4.y, v4.z, v4.w };
+        const float kk[4] = { k4.x, k4.y, k4.z, k4.w };
+        const float qq[4] = { q4.x, q4.y, q4.z, q4.w };
+
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float kv = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                s[j][i] = s[j][i] * g;
+                kv = kv + s[j][i] * kk[i];
+            }
+            kv = tf_common::warp_sum(kv);
+            const float delta = (vv[j] - kv) * beta;
+            float o = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                s[j][i] = s[j][i] + kk[i] * delta;
+                o = o + s[j][i] * qq[i];
+            }
+            o = tf_common::warp_sum(o);
+            if (lane == 0) ys_out[((size_t)r * NV + hv) * DV + dv0 + j] = bf(o);
+        }
+    }
+
+    if (state_out != nullptr) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float4 sv;
+            sv.x = s[j][0]; sv.y = s[j][1]; sv.z = s[j][2]; sv.w = s[j][3];
+            reinterpret_cast<float4*>(state_out + sbase + (size_t)(dv0 + j) * DK)[lane] = sv;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_qwen4_gdn_post_chunk(
+        const __nv_bfloat16* __restrict__ P, const float* __restrict__ ys_in,
+        const void* __restrict__ norm_w, float eps,
+        __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
+        int rows, int NK, int NV, int gate, int weight_flags) {
+    using namespace q4_gdn_chunk;
+    const int C = 2 * NK * DK + NV * DV;
+    const int PW = C + NV * DV + 2 * NV;
+    const int hv = blockIdx.x;
+    const int r = blockIdx.y;
+    const int t = threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+
+    __shared__ float ys[DV];
+    __shared__ float rinv;
+
+    const float yt = ys_in[((size_t)r * NV + hv) * DV + t];
+    ys[t] = yt;
+    __syncthreads();
+
+    if (warp == 0) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float y = ys[lane * 4 + i];
+            ss = ss + y * y;
+        }
+        ss = tf_common::warp_sum(ss);
+        if (lane == 0) rinv = 1.0f / sqrtf(ss / (float)DV + eps);
+    }
+    __syncthreads();
+
+    const float weighted = bf(yt * rinv) * ((weight_flags & 2) ? static_cast<const float*>(norm_w)[t]
+                                                               : __bfloat162float(static_cast<const __nv_bfloat16*>(norm_w)[t]));
+    const float yn = (weight_flags & 4) ? weighted : bf(weighted);
+    const float z = __bfloat162float(P[(size_t)r * PW + C + hv * DV + t]);
+    const float o = bf(yn * (gate ? sigm(z) : silu(z)));
+    out[(size_t)r * NV * DV + hv * DV + t] = __float2bfloat16_rn(o);
+    const float gs = tf_common::warp_sum(o);
+    if (lane == 0) xs[(size_t)r * (NV * DV / 32) + hv * (DV / 32) + warp] = gs;
 }

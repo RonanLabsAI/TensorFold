@@ -294,7 +294,7 @@ __device__ __forceinline__ void update4(float (&s)[4][4], const float (&kk)[4], 
 }
 
 // Block (head, part): a warp owns 4 value rows; TR rows of saved k, q, decay, v, beta staged in smem at a time.
-template <int WARPS, int TR>
+template <int WARPS, int TR, bool DIRECT = false>
 __device__ __forceinline__ void step_kernel_body(
         int H, const float* __restrict__ state_in, const float* __restrict__ q_in, const float* __restrict__ k_save,
         const __nv_bfloat16* __restrict__ v_save, const float* __restrict__ g_save, const float* __restrict__ b_save,
@@ -315,28 +315,43 @@ __device__ __forceinline__ void step_kernel_body(
         for (int i = 0; i < 4; ++i) s[j][i] = state_in[sbase + (size_t)(warp * 4 + j) * DK + lane * 4 + i];
     for (int r0 = 0; r0 < rows; r0 += TR) {
         const int n = rows - r0 < TR ? rows - r0 : TR;
-        __syncthreads();
-        for (int x = threadIdx.x; x < n * DK; x += NT) {
-            const int rr = x / DK, c = x % DK;
-            const size_t base = ((size_t)(r0 + rr) * H + h) * DK + c;
-            kt[rr][c] = k_save[base];
-            qt[rr][c] = q_in[base];
-            gt[rr][c] = g_save[base];
+        if constexpr (!DIRECT) {
+            __syncthreads();
+            for (int x = threadIdx.x; x < n * DK; x += NT) {
+                const int rr = x / DK, c = x % DK;
+                const size_t base = ((size_t)(r0 + rr) * H + h) * DK + c;
+                kt[rr][c] = k_save[base];
+                qt[rr][c] = q_in[base];
+                gt[rr][c] = g_save[base];
+            }
+            for (int x = threadIdx.x; x < n * VR; x += NT) {
+                const int rr = x / VR, c = x % VR;
+                vt[rr][c] = __bfloat162float(v_save[((size_t)(r0 + rr) * H + h) * DV + v0 + c]);
+            }
+            if (threadIdx.x < n) bt[threadIdx.x] = b_save[(r0 + threadIdx.x) * H + h];
+            __syncthreads();
         }
-        for (int x = threadIdx.x; x < n * VR; x += NT) {
-            const int rr = x / VR, c = x % VR;
-            vt[rr][c] = __bfloat162float(v_save[((size_t)(r0 + rr) * H + h) * DV + v0 + c]);
-        }
-        if (threadIdx.x < n) bt[threadIdx.x] = b_save[(r0 + threadIdx.x) * H + h];
-        __syncthreads();
         for (int rr = 0; rr < n; ++rr) {
-            const float4 k4 = reinterpret_cast<const float4*>(kt[rr])[lane];      // one 16-byte load a lane:
-            const float4 q4 = reinterpret_cast<const float4*>(qt[rr])[lane];      // no bank conflicts
-            const float4 g4 = reinterpret_cast<const float4*>(gt[rr])[lane];
-            const float4 v4 = reinterpret_cast<const float4*>(vt[rr])[lw];
+            float4 k4, q4, g4, v4;
+            float beta;
+            if constexpr (DIRECT) {
+                const size_t row = (size_t)(r0 + rr) * H + h;
+                k4 = reinterpret_cast<const float4*>(k_save + row * DK)[lane];
+                q4 = reinterpret_cast<const float4*>(q_in + row * DK)[lane];
+                g4 = reinterpret_cast<const float4*>(g_save + row * DK)[lane];
+                const __nv_bfloat16* v = v_save + row * DV + warp * 4;
+                v4 = make_float4(__bfloat162float(v[0]), __bfloat162float(v[1]), __bfloat162float(v[2]), __bfloat162float(v[3]));
+                beta = b_save[row];
+            } else {
+                k4 = reinterpret_cast<const float4*>(kt[rr])[lane];      // one 16-byte load a lane:
+                q4 = reinterpret_cast<const float4*>(qt[rr])[lane];      // no bank conflicts
+                g4 = reinterpret_cast<const float4*>(gt[rr])[lane];
+                v4 = reinterpret_cast<const float4*>(vt[rr])[lw];
+                beta = bt[rr];
+            }
             float kk[4] = {k4.x, k4.y, k4.z, k4.w}, qq[4] = {q4.x, q4.y, q4.z, q4.w};
             float gg[4] = {g4.x, g4.y, g4.z, g4.w}, vv[4] = {v4.x, v4.y, v4.z, v4.w};
-            update4(s, kk, gg, vv, bt[rr], lane);
+            update4(s, kk, gg, vv, beta, lane);
             float part[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {

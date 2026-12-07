@@ -132,7 +132,8 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 return error.Cancelled;
             }
             if (lane.filled == s.prompt_len) return true;
-            var end = @min(s.prompt_len, lane.filled + l.e.o.window);
+            const prefill_chunk = @min(@as(usize, 128), l.e.plan.rows);
+            var end = @min(s.prompt_len, lane.filled + prefill_chunk);
             for (s.chunks) |cut| if (cut > lane.filled) {
                 end = @min(end, cut);
                 break;
@@ -379,23 +380,34 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                     var problem: cfg.Problem = .{};
                     var first_tok: [1]u32 = undefined;
                     const want_score = r.depth > 0;
-                    const logits0 = if (r.rows == null) blk: {
+                    const from_prompt = r.rows == null;
+                    const follow_slice: []const u32 = if (from_prompt) blk: {
                         if (r.first) |feed| {
                             first_tok[0] = switch (feed) {
                                 .value => |v| v,
                                 .handle => |h| try read(p, h),
                             };
-                            break :blk try l.e.mtpRunRows(slot, mkv, ml.last_off, &first_tok, false, want_score, false, &problem);
+                            break :blk &first_tok;
                         } else if (r.follow.len > 0) {
-                            break :blk try l.e.mtpRunRows(slot, mkv, ml.last_off, r.follow[0..1], false, want_score, false, &problem);
+                            break :blk r.follow[0..1];
                         } else return error.Qwen4VerifyShape;
                     } else blk: {
                         if (r.follow.len == 0) {
                             slot.held_count = 0;
                             continue;
                         }
-                        break :blk try l.e.mtpRunRows(slot, mkv, ml.hid_off, r.follow, false, want_score, false, &problem);
+                        break :blk r.follow;
                     };
+                    if (comptime @hasDecl(E, "mtpDraftChainGpu")) {
+                        if (r.stream.sampling == null and r.depth >= 1 and r.depth <= 8 and follow_slice.len <= 8) {
+                            if (try l.e.mtpDraftChainGpu(slot, from_prompt, follow_slice, r.depth, slot.held_drafts[0..r.depth], &problem)) {
+                                slot.held_count = r.depth;
+                                slot.mtp_drafted = r.depth - 1;
+                                continue;
+                            }
+                        }
+                    }
+                    const logits0 = try l.e.mtpRunRows(slot, mkv, if (from_prompt) ml.last_off else ml.hid_off, follow_slice, false, want_score, false, &problem);
                     if (r.depth == 0) {
                         slot.held_count = 0;
                         continue;

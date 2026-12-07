@@ -132,13 +132,14 @@ pub fn matmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, o
         }
         if (sk > 1) {
             const total = rows * w.n;
+            const work = if ((total & 3) == 0) total / 4 else total;
             var r: cuda.Args = .{};
             r.add(part);
             r.add(o);
             r.add(@as(c_longlong, @intCast(total)));
             r.add(@as(c_int, @intCast(sk)));
             r.add(@as(c_int, @intFromBool(wide)));
-            try cuda.launch.launch(k.reduce, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 }, .pdl = k.pdl }, s, &r);
+            try cuda.launch.launch(k.reduce, .{ .grid = .{ .x = @intCast((work + 255) / 256) }, .block = .{ .x = 256 }, .pdl = k.pdl }, s, &r);
         }
         done += rows;
     }

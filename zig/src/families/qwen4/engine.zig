@@ -146,6 +146,7 @@ pub fn Engine(comptime G: type) type {
             if (G.kind == .cuda and !use_st_experts) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
             e.gpu = try loader.load(a, b, &e.c, p);
             e.stage = .gpu;
+            if (comptime @hasDecl(G, "loadGpuEmbed")) e.gpu.loadGpuEmbed(&e.weights, &e.model, p);
             if (e.c.experts > 0) {
                 if (use_st_experts) {
                     if (!@hasDecl(G, "loadSafetensorsExperts")) return error.Qwen4RoutedLayer;
@@ -161,7 +162,7 @@ pub fn Engine(comptime G: type) type {
             // A backend may round an allocation up to its word (Vulkan: 4 bytes); the budget allows that, nothing more.
             e.scratch = try Scratch.open(b, e.plan.scratch, std.mem.alignForward(u64, e.plan.scratch, 16));
             e.stage = .scratch;
-            if (e.model.mtp != null) e.mtp_layout = MtpLayout.of(&e.c, o.capacity, o.window);
+            if (e.model.mtp != null) e.mtp_layout = MtpLayout.of(&e.c, o.capacity, @max(o.window, e.plan.rows));
             e.slots = try a.alloc(Slot, o.streams);
             e.stage = .slots;
             for (e.slots) |*slot| {
@@ -248,7 +249,20 @@ pub fn Engine(comptime G: type) type {
             try e.gpu.decodeGraphEnsureBuffers(&e.c);
             try e.scratch.rewind(0);
             const h = try e.scratch.take(tokens.len, e.c.wide(), .bf16);
-            {
+            if (comptime @hasDecl(G, "hasGpuEmbed")) {
+                if (e.gpu.hasGpuEmbed()) {
+                    try e.gpu.embedTokens(tokens, h, e.c.streams);
+                } else {
+                    const buf = try e.a.alloc(u16, tokens.len * e.c.wide());
+                    defer e.a.free(buf);
+                    for (tokens, 0..) |token, r| {
+                        const dst0 = buf[r * e.c.wide() ..][0..e.c.hidden];
+                        try e.model.weights.lookup(e.model.embedding, token, dst0, ops.problem);
+                        for (1..e.c.streams) |s| @memcpy(buf[r * e.c.wide() + s * e.c.hidden ..][0..e.c.hidden], dst0);
+                    }
+                    try e.backend.write(h.buffer, h.offset, std.mem.sliceAsBytes(buf));
+                }
+            } else {
                 const buf = try e.a.alloc(u16, tokens.len * e.c.wide());
                 defer e.a.free(buf);
                 for (tokens, 0..) |token, r| {
@@ -473,7 +487,8 @@ pub fn Engine(comptime G: type) type {
                         return hit.logits;
                     }
                     if (e.gpu.decodeGraphBeginCapture()) |_| {
-                        const logits = (try e.mtpBody(slot, mtp, ml, mkv, h_buf, h_off, emb_t, m, false, true, true, p)).?;
+                        try e.scratch.rewind(0);
+                        const logits = (try e.mtpBodyAtPos(slot, mtp, ml, mkv, h_buf, h_off, emb_t, m, false, true, e.gpu.mtp_graph_pos, 0, p)).?;
                         if (try e.gpu.mtpGraphEndCaptureAndLaunch(key, logits, e.scratch.used)) {
                             slot.mtp_len += m;
                             return logits;
@@ -483,7 +498,18 @@ pub fn Engine(comptime G: type) type {
             }
             try e.scratch.rewind(0);
             const emb = try e.scratch.take(m, e.c.hidden, .bf16);
-            {
+            if (comptime @hasDecl(G, "hasGpuEmbed")) {
+                if (e.gpu.hasGpuEmbed()) {
+                    try e.gpu.embedTokens(tokens, emb, 1);
+                } else {
+                    const ebuf = try e.a.alloc(u16, m * e.c.hidden);
+                    defer e.a.free(ebuf);
+                    for (tokens, 0..) |tok, r| {
+                        try e.model.weights.lookup(e.model.embedding, tok, ebuf[r * e.c.hidden ..][0..e.c.hidden], p);
+                    }
+                    try e.backend.write(emb.buffer, emb.offset, std.mem.sliceAsBytes(ebuf));
+                }
+            } else {
                 const ebuf = try e.a.alloc(u16, m * e.c.hidden);
                 defer e.a.free(ebuf);
                 for (tokens, 0..) |tok, r| {
@@ -491,11 +517,97 @@ pub fn Engine(comptime G: type) type {
                 }
                 try e.backend.write(emb.buffer, emb.offset, std.mem.sliceAsBytes(ebuf));
             }
-            const out = try e.mtpBody(slot, mtp, ml, mkv, h_buf, h_off, emb, m, kv_only, score, false, p);
+            const out = try e.mtpBodyAtPos(slot, mtp, ml, mkv, h_buf, h_off, emb, m, kv_only, score, null, 0, p);
             slot.mtp_len += m;
             return out;
         }
-        fn mtpBody(
+        pub fn mtpDraftChainGpu(
+            e: *Self,
+            slot: *Slot,
+            from_prompt: bool,
+            follow: []const u32,
+            depth: usize,
+            out: []u32,
+            p: *cfg.Problem,
+        ) !bool {
+            if (comptime !@hasDecl(G, "hasGpuMtpChain")) return false;
+            if (!e.gpu.hasGpuMtpChain()) return false;
+            const mtp = e.model.mtp orelse return false;
+            const ml = e.mtp_layout orelse return false;
+            const mkv = slot.mtp_kv orelse return false;
+            const m = follow.len;
+            if (m == 0 or m > 8 or depth == 0 or depth > 8 or out.len < depth) return false;
+            if (slot.mtp_len + m + depth - 1 > e.o.capacity) return error.Qwen4StateCapacity;
+            const slot_idx = try e.slotIndex(&slot.state);
+            if (slot_idx >= 16) return false;
+            try e.gpu.begin();
+            try e.gpu.mtpChainEnsureBuffers();
+            var pos_arr: [8]i32 = undefined;
+            pos_arr[0] = @intCast(slot.mtp_len);
+            for (1..depth) |j| pos_arr[j] = @intCast(slot.mtp_len + m + j - 1);
+            try e.gpu.mtpChainWriteInputs(follow, pos_arr[0..depth]);
+
+            const tbuf = e.gpu.mtp_chain_toks.?;
+            const pbuf = e.gpu.mtp_chain_pos.?;
+            const h_off0 = if (from_prompt) ml.last_off else ml.hid_off;
+            const can_graph = e.trace == null and e.gpu.decodeGraphReady(&e.c);
+            const key: G.MtpChainGraphKey = .{
+                .slot = @intCast(slot_idx),
+                .absorb_rows = @intCast(m),
+                .depth = @intCast(depth),
+                .from_prompt = from_prompt,
+            };
+            var executed = false;
+            if (can_graph) {
+                if (try e.gpu.mtpChainGraphReplay(key)) |su| {
+                    e.scratch.used = su;
+                    executed = true;
+                } else if (e.gpu.mtpChainGraphShouldCapture(key)) {
+                    if (e.gpu.decodeGraphBeginCapture()) |_| {
+                        try e.mtpChainSteps(slot, mtp, ml, mkv, h_off0, m, depth, tbuf, pbuf, p);
+                        if (try e.gpu.mtpChainGraphEndCaptureAndLaunch(key, e.scratch.used)) {
+                            executed = true;
+                        }
+                    } else |_| {}
+                }
+            }
+            if (!executed) {
+                try e.mtpChainSteps(slot, mtp, ml, mkv, h_off0, m, depth, tbuf, pbuf, p);
+            }
+            try e.gpu.mtpChainReadDrafts(out[0..depth]);
+            slot.mtp_len += m + depth - 1;
+            return true;
+        }
+        fn mtpChainSteps(
+            e: *Self,
+            slot: *Slot,
+            mtp: Model.Mtp,
+            ml: MtpLayout,
+            mkv: B.Buffer,
+            h_off0: usize,
+            m: usize,
+            depth: usize,
+            tbuf: B.Buffer,
+            pbuf: B.Buffer,
+            p: *cfg.Problem,
+        ) !void {
+            // Step 0: absorb follow[0..m] -> draft[0] at tbuf[8]
+            try e.scratch.rewind(0);
+            const emb0 = try e.scratch.take(m, e.c.hidden, .bf16);
+            try e.gpu.embedFromDevIds(tbuf, 0, emb0, m, 1);
+            const logits0 = (try e.mtpBodyAtPos(slot, mtp, ml, mkv, mkv, h_off0, emb0, m, false, true, pbuf, 0, p)).?;
+            try e.gpu.argmaxBf16(logits0, tbuf, 8 * 4);
+            // Steps 1..depth-1: chain draft[j-1] from tbuf[8+j-1] -> draft[j] at tbuf[8+j]
+            var j: usize = 1;
+            while (j < depth) : (j += 1) {
+                try e.scratch.rewind(0);
+                const emb_j = try e.scratch.take(1, e.c.hidden, .bf16);
+                try e.gpu.embedFromDevIds(tbuf, (8 + j - 1) * 4, emb_j, 1, 1);
+                const logits_j = (try e.mtpBodyAtPos(slot, mtp, ml, mkv, mkv, ml.out_off, emb_j, 1, false, true, pbuf, j * 4, p)).?;
+                try e.gpu.argmaxBf16(logits_j, tbuf, (8 + j) * 4);
+            }
+        }
+        fn mtpBodyAtPos(
             e: *Self,
             slot: *Slot,
             mtp: Model.Mtp,
@@ -507,16 +619,12 @@ pub fn Engine(comptime G: type) type {
             m: usize,
             kv_only: bool,
             score: bool,
-            use_graph_pos: bool,
+            pos_buf: ?B.Buffer,
+            pos_off: usize,
             p: *cfg.Problem,
         ) !?Tensor {
             var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = null };
             const c = &e.c;
-            if (!use_graph_pos) {
-                // Scratch already holds `emb` at offset 0.
-            } else {
-                try e.scratch.rewind(0);
-            }
             // 1. Embedding branch: rmsnorm(norm_e) -> fc_e
             const ne = try e.scratch.take(m, c.hidden, .bf16);
             try e.gpu.rmsnorm(mtp.norm_e, emb, ne, c.eps);
@@ -534,7 +642,7 @@ pub fn Engine(comptime G: type) type {
             const w_idx = mtp.layer.mixer.indexed;
             const qkv_in = try ops.pack(attn_hc.mixed, &.{ w_idx.q, w_idx.k, w_idx.v, w_idx.index });
             const attn_out = try e.scratch.take(m, c.heads * c.head_dim, .bf16);
-            try e.gpu.indexedMtp(
+            try e.gpu.indexedMtpAtPos(
                 &e.scratch,
                 w_idx,
                 mkv,
@@ -544,7 +652,8 @@ pub fn Engine(comptime G: type) type {
                 slot.mtp_len,
                 qkv_in,
                 attn_out,
-                use_graph_pos,
+                pos_buf,
+                pos_off,
             );
             const attn_proj = try ops.project(w_idx.out, attn_out);
             _ = try ops.writeback(h, attn_proj, attn_hc.injection.?);
@@ -583,7 +692,13 @@ pub fn Engine(comptime G: type) type {
             const logits = try ops.project(l.router orelse return error.Qwen4RoutedLayer, x);
             const shared_gate = try ops.project(l.shared_router orelse return error.Qwen4RoutedLayer, x);
             const dense = l.dense orelse return error.Qwen4RoutedLayer;
-            const gu = try ops.swiglu(try ops.project(dense.gate, x), try ops.project(dense.up, x));
+            const gu = blk: {
+                if (comptime @hasDecl(G, "denseGateUpSwiglu")) {
+                    const dst = try ops.scratch.take(x.rows, @intCast(dense.gate.params.n), .bf16);
+                    if (try ops.gpu.denseGateUpSwiglu(dense.gate, dense.up, x, dst)) break :blk dst;
+                }
+                break :blk try ops.swiglu(try ops.project(dense.gate, x), try ops.project(dense.up, x));
+            };
             const shared = try ops.project(dense.down, gu);
             const y = try ops.scratch.take(x.rows, x.width, .bf16);
             const top = c.top_k;

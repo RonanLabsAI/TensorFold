@@ -136,6 +136,15 @@ pub fn Placed(comptime B: type) type {
             _ = try wo.validate(p);
             try self.matrices.put(mem, try mem.dupe(u8, name), .{ .weight = weight, .scales = scale, .biases = biases, .params = p });
         }
+        /// Returns raw mmap'd BF16 embedding table bytes when stored uncompressed in BF16.
+        pub fn bf16TableBytes(self: *Self, name: []const u8, problem: *cfg.Problem) ?[]const u8 {
+            const recipe = self.c.quant.of(name, problem) catch return null;
+            if (recipe.format != .bf16) return null;
+            const w = self.tensor(name, "weight") catch return null;
+            if (w.rank != 2 or w.dtype != .bf16) return null;
+            if (w.shape[0] != self.c.vocab or w.shape[1] != self.c.hidden) return null;
+            return w.bytes;
+        }
         /// The checkpoint's row is a lookup, not a projection: only the selected row is decoded and staged.
         pub fn lookup(self: *Self, name: []const u8, id: usize, out: []u16, problem: *cfg.Problem) !void {
             if (self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding")) {

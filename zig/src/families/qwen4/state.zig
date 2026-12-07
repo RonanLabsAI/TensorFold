@@ -20,6 +20,7 @@ pub fn State(comptime B: type) type {
         rows: usize = 0,
         current_slot: usize = 0,
         write_base: usize = 1,
+        final_only: bool = false,
         phase: Phase = .empty,
         base_valid: bool = false,
         recorded: [cfg.max_layers]bool = @splat(false),
@@ -54,6 +55,7 @@ pub fn State(comptime B: type) type {
             s.rows = 0;
             s.current_slot = 0;
             s.write_base = 1;
+            s.final_only = false;
             s.base_valid = false;
             s.phase = .ready;
         }
@@ -78,10 +80,12 @@ pub fn State(comptime B: type) type {
         }
         pub fn row(s: *const Self, index: usize, range: layout_.Range) !View {
             if ((s.phase != .working and s.phase != .verified) or index >= s.rows) return error.Qwen4StateRow;
+            if (s.final_only) return s.frame(s.write_base, range);
             return s.frame(s.write_base + index, range);
         }
         /// One layer's outputs occupy the same range in each complete kept frame, separated by the frame stride.
         pub fn rowSpan(s: *const Self, range: layout_.Range) !View {
+            if (s.final_only) return s.frame(s.write_base, range);
             var out = try s.row(0, range);
             out.len = try std.math.add(usize, try std.math.mul(usize, s.rows - 1, s.layout.state_bytes), range.bytes);
             if (out.offset > s.bytes or out.len > s.bytes - out.offset) return error.Qwen4StateRange;
@@ -93,24 +97,30 @@ pub fn State(comptime B: type) type {
         }
         pub fn canBegin(s: *const Self, rows: usize) !void {
             if (s.phase != .ready) return error.Qwen4StatePhase;
-            if (rows == 0 or rows > s.window or rows > s.layout.capacity - s.pos) return error.Qwen4StateCapacity;
+            if (rows == 0 or rows > @max(s.window, @as(usize, 128)) or rows > s.layout.capacity - s.pos) return error.Qwen4StateCapacity;
         }
         pub fn begin(s: *Self, rows: usize) !void {
             try s.canBegin(rows);
             s.base_valid = false;
             s.poison();
-            // Ping-pong among the window+2 frames so current_slot is never overwritten: zero state copy in begin/keep/abort.
-            const total_slots = s.window + 2;
-            if (rows == 1) {
+            if (rows > s.window) {
+                s.final_only = true;
                 s.write_base = if (s.current_slot == 0) 1 else 0;
-            } else if (rows <= s.current_slot) {
-                s.write_base = 0;
-            } else if (s.current_slot + 1 + rows <= total_slots) {
-                s.write_base = s.current_slot + 1;
             } else {
-                try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.currentOffset(), s.layout.state_bytes);
-                s.current_slot = 0;
-                s.write_base = 1;
+                s.final_only = false;
+                // Ping-pong among the window+2 frames so current_slot is never overwritten: zero state copy in begin/keep/abort.
+                const total_slots = s.window + 2;
+                if (rows == 1) {
+                    s.write_base = if (s.current_slot == 0) 1 else 0;
+                } else if (rows <= s.current_slot) {
+                    s.write_base = 0;
+                } else if (s.current_slot + 1 + rows <= total_slots) {
+                    s.write_base = s.current_slot + 1;
+                } else {
+                    try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.currentOffset(), s.layout.state_bytes);
+                    s.current_slot = 0;
+                    s.write_base = 1;
+                }
             }
             s.base_pos = s.pos;
             s.rows = rows;
@@ -139,7 +149,22 @@ pub fn State(comptime B: type) type {
         /// The shared lane verifier passes a prefix count; no discarded row's recurrent state is replayed or reused.
         pub fn keep(s: *Self, count: usize) !void {
             if (s.phase != .verified or count > s.rows) return error.Qwen4StatePhase;
-            if (count > 0) s.current_slot = s.write_base + count - 1;
+            const was_spec = !s.final_only and s.rows > 1;
+            if (s.final_only) {
+                if (count != 0 and count != s.rows) return error.Qwen4StatePhase;
+                if (count == s.rows) s.current_slot = s.write_base;
+                s.final_only = false;
+            } else if (count > 0) {
+                const next_slot = s.write_base + count - 1;
+                // Pin speculative verify's committed frame back to slot 0 so CUDA Graphs only need
+                // 6 keys (rows 1..6, cur_slot=0) instead of thrashing 18*6 = 108 ring-position keys.
+                if (was_spec and next_slot != 0) {
+                    try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + next_slot * s.layout.state_bytes, s.layout.state_bytes);
+                    s.current_slot = 0;
+                } else {
+                    s.current_slot = next_slot;
+                }
+            }
             s.pos = s.base_pos + count;
             s.rows = 0;
             s.base_valid = false;
@@ -150,6 +175,7 @@ pub fn State(comptime B: type) type {
             if (!s.base_valid) return error.Qwen4StateMissingBase;
             s.pos = s.base_pos;
             s.rows = 0;
+            s.final_only = false;
             s.base_valid = false;
             s.phase = .ready;
         }

@@ -584,9 +584,9 @@ pub const Lanes = struct {
             .shared_costs = self.sc[0..self.m.eng.round_rows],
             .draft_probabilities = drafting,
             .draft_streams = drafting,
-            // TF_DS_PLAIN_GUARD=1 (opt-in): let plain rounds compete with DSpark at saturation; off by default
-            // so lone-stream and high-throughput 2x GB300 rounds keep full drafting without probe overhead.
-            .plain_guard = drafting and if (std.c.getenv("TF_DS_PLAIN_GUARD")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false,
+            // TF_DS_PLAIN_GUARD: default on for TP=1 (keeps full depth on C1..C8, switches to plain ~907 tok/s at C16
+            // saturation), off for TP>=2 where DSpark wins at C16 (1,575 tok/s). Explicit 0/1 overrides.
+            .plain_guard = drafting and if (std.c.getenv("TF_DS_PLAIN_GUARD")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else (self.m.world == 1),
         };
     }
 
@@ -1605,7 +1605,7 @@ test "passCap: resume_rows below pass_from, then pass_rows" {
     try std.testing.expectEqual(@as(usize, model.chunk_rows), ln.passCap(4 * model.resume_rows));
 }
 
-test "a drafting lane defaults plain_guard off while keeping draft_probabilities and draft_streams" {
+test "a drafting lane defaults plain_guard on for TP=1 and off for TP>=2 while keeping draft_probabilities and draft_streams" {
     var m: Model = undefined;
     var dr = std.mem.zeroes(draft.Drafter);
     dr.n = 5;
@@ -1613,9 +1613,13 @@ test "a drafting lane defaults plain_guard off while keeping draft_probabilities
     m.draft_ms = 0.55;
     m.eng.round_rows = 128;
     m.streams = 16;
+    m.world = 2;
     var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &m, .peer = null };
-    const with = ln.facts();
-    try std.testing.expect(!with.plain_guard and with.draft_probabilities and with.draft_streams and with.drafts == 5);
+    const with_tp2 = ln.facts();
+    try std.testing.expect(!with_tp2.plain_guard and with_tp2.draft_probabilities and with_tp2.draft_streams and with_tp2.drafts == 5);
+    m.world = 1;
+    const with_tp1 = ln.facts();
+    try std.testing.expect(with_tp1.plain_guard and with_tp1.draft_probabilities and with_tp1.draft_streams and with_tp1.drafts == 5);
     m.dr = null;
     const without = ln.facts();
     try std.testing.expect(!without.plain_guard and !without.draft_probabilities and !without.mtp);

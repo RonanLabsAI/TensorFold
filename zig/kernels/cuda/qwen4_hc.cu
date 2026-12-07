@@ -198,3 +198,254 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_writeback_fused(
     const unsigned short gate = tf_hc_activation(raw_inj[row * streams + s], streams, 1);
     out[i] = tf_hc_branch(x[i], branch[row * hidden + d], gate, round_mid);
 }
+
+// GPU-resident BF16 token embedding lookup with stream broadcast.
+// Grid: (rows, streams), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) qwen4_embed_u32(
+    const unsigned int* __restrict__ tok_ids,
+    const __nv_bfloat16* __restrict__ table,
+    __nv_bfloat16* __restrict__ out,
+    int rows, int hidden, int streams) {
+    const int r = blockIdx.x;
+    const int s = blockIdx.y;
+    if (r >= rows || s >= streams) return;
+    const unsigned long long tok = (unsigned long long)tok_ids[r];
+    const unsigned long long src_base = tok * (unsigned long long)hidden;
+    const unsigned long long dst_base = ((unsigned long long)r * (unsigned long long)streams + (unsigned long long)s) * (unsigned long long)hidden;
+    if ((hidden & 7) == 0) {
+        const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(table + src_base);
+        uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(out + dst_base);
+        const int n4 = hidden >> 3;
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) dst4[i] = src4[i];
+    } else {
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) out[dst_base + i] = table[src_base + i];
+    }
+}
+
+// Exact first-max BF16 greedy argmax (NaN never wins, lowest index breaks ties).
+// Grid: (1, 1, 1), Block: 1024.
+extern "C" __global__ void __launch_bounds__(1024) qwen4_argmax_bf16(
+    const __nv_bfloat16* __restrict__ logits,
+    unsigned int* __restrict__ out_tok,
+    int vocab) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    float best_v = -INFINITY;
+    unsigned int best_i = 0u;
+    bool has_any = false;
+    const int n8 = vocab >> 3;
+    const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(logits);
+    for (int v4 = tid; v4 < n8; v4 += 1024) {
+        const uint4 pack = src4[v4];
+        const unsigned int words[4] = { pack.x, pack.y, pack.z, pack.w };
+        const int base_idx = v4 << 3;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&words[k]);
+            const float2 f2 = __bfloat1622float2(b2);
+            const unsigned int i0 = (unsigned int)(base_idx + (k << 1));
+            const unsigned int i1 = i0 + 1u;
+            if (!isnan(f2.x) && (!has_any || f2.x > best_v || (f2.x == best_v && i0 < best_i))) {
+                best_v = f2.x;
+                best_i = i0;
+                has_any = true;
+            }
+            if (!isnan(f2.y) && (!has_any || f2.y > best_v || (f2.y == best_v && i1 < best_i))) {
+                best_v = f2.y;
+                best_i = i1;
+                has_any = true;
+            }
+        }
+    }
+    const int tail_start = n8 << 3;
+    for (int i = tail_start + tid; i < vocab; i += 1024) {
+        const float v = __bfloat162float(logits[i]);
+        if (!isnan(v) && (!has_any || v > best_v || (v == best_v && (unsigned int)i < best_i))) {
+            best_v = v;
+            best_i = (unsigned int)i;
+            has_any = true;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        const unsigned int oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        const int oh = __shfl_xor_sync(0xffffffffu, has_any ? 1 : 0, off);
+        if (oh && (!has_any || ov > best_v || (ov == best_v && oi < best_i))) {
+            best_v = ov;
+            best_i = oi;
+            has_any = true;
+        }
+    }
+    __shared__ float s_val[32];
+    __shared__ unsigned int s_idx[32];
+    __shared__ unsigned int s_has[32];
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_idx[warp] = best_i;
+        s_has[warp] = has_any ? 1u : 0u;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float wv = s_val[lane];
+        unsigned int wi = s_idx[lane];
+        bool wh = s_has[lane] != 0u;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, wv, off);
+            const unsigned int oi = __shfl_xor_sync(0xffffffffu, wi, off);
+            const int oh = __shfl_xor_sync(0xffffffffu, wh ? 1 : 0, off);
+            if (oh && (!wh || ov > wv || (ov == wv && oi < wi))) {
+                wv = ov;
+                wi = oi;
+                wh = true;
+            }
+        }
+        if (lane == 0) out_tok[0] = wh ? wi : 0u;
+    }
+}
+
+// 2-stage multi-CTA exact first-max BF16 greedy argmax (64 blocks -> 1 reduce block, ~4us vs ~28us).
+extern "C" __global__ void __launch_bounds__(256) qwen4_argmax_bf16_part(
+    const __nv_bfloat16* __restrict__ logits,
+    float* __restrict__ part_val,
+    unsigned int* __restrict__ part_idx,
+    unsigned int* __restrict__ part_has,
+    int vocab) {
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int nblocks = gridDim.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = bid * 256 + tid;
+    const int stride = nblocks * 256;
+
+    float best_v = -INFINITY;
+    unsigned int best_i = 0u;
+    bool has_any = false;
+
+    const int n8 = vocab >> 3;
+    const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(logits);
+    for (int v4 = gid; v4 < n8; v4 += stride) {
+        const uint4 pack = src4[v4];
+        const unsigned int words[4] = { pack.x, pack.y, pack.z, pack.w };
+        const int base_idx = v4 << 3;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&words[k]);
+            const float2 f2 = __bfloat1622float2(b2);
+            const unsigned int i0 = (unsigned int)(base_idx + (k << 1));
+            const unsigned int i1 = i0 + 1u;
+            if (!isnan(f2.x) && (!has_any || f2.x > best_v || (f2.x == best_v && i0 < best_i))) {
+                best_v = f2.x;
+                best_i = i0;
+                has_any = true;
+            }
+            if (!isnan(f2.y) && (!has_any || f2.y > best_v || (f2.y == best_v && i1 < best_i))) {
+                best_v = f2.y;
+                best_i = i1;
+                has_any = true;
+            }
+        }
+    }
+    const int tail_start = n8 << 3;
+    for (int i = tail_start + gid; i < vocab; i += stride) {
+        const float v = __bfloat162float(logits[i]);
+        if (!isnan(v) && (!has_any || v > best_v || (v == best_v && (unsigned int)i < best_i))) {
+            best_v = v;
+            best_i = (unsigned int)i;
+            has_any = true;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        const unsigned int oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        const int oh = __shfl_xor_sync(0xffffffffu, has_any ? 1 : 0, off);
+        if (oh && (!has_any || ov > best_v || (ov == best_v && oi < best_i))) {
+            best_v = ov;
+            best_i = oi;
+            has_any = true;
+        }
+    }
+    __shared__ float s_val[8];
+    __shared__ unsigned int s_idx[8];
+    __shared__ unsigned int s_has[8];
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_idx[warp] = best_i;
+        s_has[warp] = has_any ? 1u : 0u;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < 8) {
+        float wv = s_val[lane];
+        unsigned int wi = s_idx[lane];
+        bool wh = s_has[lane] != 0u;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffu, wv, off);
+            const unsigned int oi = __shfl_xor_sync(0xffu, wi, off);
+            const int oh = __shfl_xor_sync(0xffu, wh ? 1 : 0, off);
+            if (oh && (!wh || ov > wv || (ov == wv && oi < wi))) {
+                wv = ov;
+                wi = oi;
+                wh = true;
+            }
+        }
+        if (lane == 0) {
+            part_val[bid] = wv;
+            part_idx[bid] = wi;
+            part_has[bid] = wh ? 1u : 0u;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(64) qwen4_argmax_bf16_reduce(
+    const float* __restrict__ part_val,
+    const unsigned int* __restrict__ part_idx,
+    const unsigned int* __restrict__ part_has,
+    unsigned int* __restrict__ out_tok,
+    int nblocks) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    float best_v = -INFINITY;
+    unsigned int best_i = 0u;
+    bool has_any = false;
+    if (tid < nblocks && part_has[tid]) {
+        best_v = part_val[tid];
+        best_i = part_idx[tid];
+        has_any = true;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        const unsigned int oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        const int oh = __shfl_xor_sync(0xffffffffu, has_any ? 1 : 0, off);
+        if (oh && (!has_any || ov > best_v || (ov == best_v && oi < best_i))) {
+            best_v = ov;
+            best_i = oi;
+            has_any = true;
+        }
+    }
+    __shared__ float s_val[2];
+    __shared__ unsigned int s_idx[2];
+    __shared__ unsigned int s_has[2];
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_idx[warp] = best_i;
+        s_has[warp] = has_any ? 1u : 0u;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float wv = s_val[0];
+        unsigned int wi = s_idx[0];
+        bool wh = s_has[0] != 0u;
+        if (s_has[1] && (!wh || s_val[1] > wv || (s_val[1] == wv && s_idx[1] < wi))) {
+            wi = s_idx[1];
+            wh = true;
+        }
+        out_tok[0] = wh ? wi : 0u;
+    }
+}

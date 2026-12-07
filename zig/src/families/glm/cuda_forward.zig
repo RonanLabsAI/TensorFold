@@ -525,19 +525,18 @@ pub const Forward = struct {
     }
 
     pub fn mtpMode(f: *const Forward, ids: []const i32, hidden: []const u64, propose: bool) !void {
+        try f.stageMtp(ids, hidden);
+        try f.mtpKernels(ids.len, propose);
+    }
+
+    pub fn stageMtp(f: *const Forward, ids: []const i32, hidden: []const u64) !void {
         const n = ids.len;
         try checkTokenIds(ids, f.ranks[0].w.config.vocab);
-        const c = &f.ranks[0].w.config;
-        const D: usize = c.hidden;
+        const D: usize = f.ranks[0].w.config.hidden;
         const batched = f.ranks[0].segs.len > 0;
-        // every rank shares this buffer and this row count, so every rank takes the same path and the gathers match
-        const last_row = !batched and propose and f.ranks[0].b.prefill and n > 1;
-        const tail = if (last_row) (n - 1) * D * 2 else 0; // b.mx's last row, or its front
-        const rows: usize = if (last_row) 1 else n; // the pass past the caches works on that row alone
         for (f.ranks, 0..) |r, i| {
             if (r.w.mtp == null) return error.NoMtpHead;
             if (n == 0 or n > r.b.rows) return error.BadWindow;
-            const m = r.w.mtp.?;
             const b = r.b;
             const solo = [_]Seg{.{ .st = r.st, .row0 = 0, .rows = n }};
             const segs = if (batched) r.segs else &solo;
@@ -548,6 +547,22 @@ pub const Forward = struct {
                 if (h != at) try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(at, h, g.rows * D * 2, f.stream.handle), "cuMemcpyDtoDAsync");
             }
             try cuda.copy_source.enqueue(f.d, b.ids, std.mem.sliceAsBytes(ids), f.stream);
+        }
+    }
+
+    pub fn mtpKernels(f: *const Forward, n: usize, propose: bool) !void {
+        const c = &f.ranks[0].w.config;
+        const D: usize = c.hidden;
+        const batched = f.ranks[0].segs.len > 0;
+        // every rank shares this buffer and this row count, so every rank takes the same path and the gathers match
+        const last_row = !batched and propose and f.ranks[0].b.prefill and n > 1;
+        const tail = if (last_row) (n - 1) * D * 2 else 0; // b.mx's last row, or its front
+        const rows: usize = if (last_row) 1 else n; // the pass past the caches works on that row alone
+        for (f.ranks) |r| {
+            const m = r.w.mtp.?;
+            const b = r.b;
+            const solo = [_]Seg{.{ .st = r.st, .row0 = 0, .rows = n }};
+            const segs = if (batched) r.segs else &solo;
             try glue.embedB16(f.set(), f.stream, b.ids, r.w.embed, b.me, n, D, 1);
             // the head reads each row's next token: an image's rows one place on
             if (!batched) if (f.images) |im| try im.v.splice(f.stream, im.slot, r.st.mtp_len + 1, r.st.mtp_len + 1 + n, b.me, 1);

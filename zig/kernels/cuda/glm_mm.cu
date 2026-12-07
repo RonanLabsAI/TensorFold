@@ -219,9 +219,34 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
 
 }  // namespace
 
-// The K slices' partials added in slice order, then rounded once.
+// The K slices' partials added in slice order, then rounded once (vectorized float4 when total%4==0).
 extern "C" __global__ void glm_mm_reduce(const float* __restrict__ part, void* __restrict__ out, long long total, int SK, int f32) {
     glm_pdl::enter();
+    if ((total & 3LL) == 0) {
+        const long long n4 = total >> 2;
+        const long long i4 = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+        if (i4 >= n4) return;
+        const float4* __restrict__ p4 = reinterpret_cast<const float4*>(part);
+        float4 acc = p4[i4];
+        for (int sl = 1; sl < SK; ++sl) {
+            const float4 v = p4[sl * n4 + i4];
+            acc.x = acc.x + v.x;
+            acc.y = acc.y + v.y;
+            acc.z = acc.z + v.z;
+            acc.w = acc.w + v.w;
+        }
+        if (f32) {
+            reinterpret_cast<float4*>(out)[i4] = acc;
+        } else {
+            const __nv_bfloat162 lo = __floats2bfloat162_rn(acc.x, acc.y);
+            const __nv_bfloat162 hi = __floats2bfloat162_rn(acc.z, acc.w);
+            uint2 pack;
+            pack.x = *reinterpret_cast<const unsigned int*>(&lo);
+            pack.y = *reinterpret_cast<const unsigned int*>(&hi);
+            reinterpret_cast<uint2*>(out)[i4] = pack;
+        }
+        return;
+    }
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     float acc = part[i];

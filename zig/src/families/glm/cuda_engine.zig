@@ -530,6 +530,7 @@ pub const Engine = struct {
         if (parts.len == 0 or parts.len > max_shared) return error.WindowTooWide;
         const D = e.c.hidden;
         var segs: [max_shared]fw.Seg = undefined;
+        var slots: [max_shared]u32 = undefined;
         var ids: [shared_rows]u32 = undefined;
         var hids: [max_shared]u64 = undefined;
         var rows: usize = 0;
@@ -542,6 +543,7 @@ pub const Engine = struct {
             try held_shares.setMtpLen(e, e.cur.st.mtp_len - e.cur.in_head);
             e.cur.in_head = 0;
             segs[i] = .{ .st = &e.cur.st, .row0 = rows, .rows = p.follow.len };
+            slots[i] = p.slot;
             @memcpy(ids[rows..][0..p.follow.len], p.follow);
             hids[i] = e.cur.rows_at;
             rows += p.follow.len;
@@ -550,7 +552,7 @@ pub const Engine = struct {
         }
         var one: [1]fw.Rank = .{.{ .w = &e.w, .st = segs[0].st, .b = b, .segs = segs[0..parts.len] }};
         const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .shared_side = if (e.shared_side) |*side| side else null, .l2pf = if (e.l2pf) |*p| p else null };
-        try f.mtpMode(@ptrCast(ids[0..rows]), hids[0..parts.len], max_depth > 0);
+        try window_graph.mtpShared(e, &f, @ptrCast(ids[0..rows]), hids[0..parts.len], slots[0..parts.len], max_depth > 0);
         for (parts, segs[0..parts.len]) |p, g| {
             try e.bind(p.slot);
             try held_shares.setMtpLen(e, g.st.mtp_len + g.rows);
@@ -573,6 +575,7 @@ pub const Engine = struct {
             var next_act: [max_shared]usize = undefined;
             var next_n: usize = 0;
             var next_segs: [max_shared]fw.Seg = undefined;
+            var next_slots: [max_shared]u32 = undefined;
             var next_ids: [max_shared]u32 = undefined;
             var next_hids: [max_shared]u64 = undefined;
             for (0..n_act) |k| {
@@ -583,6 +586,7 @@ pub const Engine = struct {
                     try e.bind(p.slot);
                     next_act[next_n] = pi;
                     next_segs[next_n] = .{ .st = &e.cur.st, .row0 = next_n, .rows = 1 };
+                    next_slots[next_n] = p.slot;
                     next_ids[next_n] = picks[k];
                     next_hids[next_n] = b.fnormed + k * D * 2;
                     next_n += 1;
@@ -591,7 +595,7 @@ pub const Engine = struct {
             if (next_n == 0) break;
             one[0].segs = next_segs[0..next_n];
             one[0].st = next_segs[0].st;
-            try f.mtpMode(@ptrCast(next_ids[0..next_n]), next_hids[0..next_n], true);
+            try window_graph.mtpShared(e, &f, @ptrCast(next_ids[0..next_n]), next_hids[0..next_n], next_slots[0..next_n], true);
             for (0..next_n) |k| {
                 const p = parts[next_act[k]];
                 try e.bind(p.slot);

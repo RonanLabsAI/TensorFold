@@ -52,6 +52,12 @@ pub fn Ops(comptime G: type) type {
                 break :blk pre;
             } else blk: {
                 const t = try o.take(tokens.len, hidden * streams);
+                if (comptime @hasDecl(G, "hasGpuEmbed")) {
+                    if (o.gpu.hasGpuEmbed()) {
+                        try o.gpu.embedTokens(tokens, t, streams);
+                        break :blk t;
+                    }
+                }
                 const buf = try o.host.alloc(u16, tokens.len * streams * hidden);
                 defer o.host.free(buf);
                 for (tokens, 0..) |token, r| {
@@ -188,12 +194,15 @@ pub fn Ops(comptime G: type) type {
                     };
                     try o.gpu.project(m, x, dst);
                 } else {
-                    const y = try o.project(m, x);
-                    const packed_gpu = if (@hasDecl(G, "packCols")) try o.gpu.packCols(y, out, col) else false;
-                    if (!packed_gpu) {
-                        for (0..x.rows) |r| try o.scratch.backend.copy(out.buffer, out.offset + (r * width + col) * 2, y.buffer, y.offset + r * y.width * 2, y.width * 2);
+                    const direct = if (@hasDecl(G, "projectStrided")) try o.gpu.projectStrided(m, x, out, col) else false;
+                    if (!direct) {
+                        const y = try o.project(m, x);
+                        const packed_gpu = if (@hasDecl(G, "packCols")) try o.gpu.packCols(y, out, col) else false;
+                        if (!packed_gpu) {
+                            for (0..x.rows) |r| try o.scratch.backend.copy(out.buffer, out.offset + (r * width + col) * 2, y.buffer, y.offset + r * y.width * 2, y.width * 2);
+                        }
+                        try o.scratch.rewind(mark);
                     }
-                    try o.scratch.rewind(mark);
                 }
                 col += n;
             }
@@ -325,7 +334,13 @@ pub fn Ops(comptime G: type) type {
             const logits = try o.project(l.router orelse return error.Qwen4RoutedLayer, x);
             const shared_gate = try o.project(l.shared_router orelse return error.Qwen4RoutedLayer, x);
             const shared = if (l.dense) |dense| blk: {
-                const gu = try o.swiglu(try o.project(dense.gate, x), try o.project(dense.up, x));
+                const gu = gu_blk: {
+                    if (comptime @hasDecl(G, "denseGateUpSwiglu")) {
+                        const dst = try o.take(x.rows, @intCast(dense.gate.params.n));
+                        if (try o.gpu.denseGateUpSwiglu(dense.gate, dense.up, x, dst)) break :gu_blk dst;
+                    }
+                    break :gu_blk try o.swiglu(try o.project(dense.gate, x), try o.project(dense.up, x));
+                };
                 break :blk try o.project(dense.down, gu);
             } else blk: {
                 if (!@hasDecl(G, "sharedExpertForward")) return error.Qwen4RoutedLayer;
