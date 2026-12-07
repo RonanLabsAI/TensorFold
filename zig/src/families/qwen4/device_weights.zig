@@ -8,7 +8,7 @@ const st = @import("core").safetensors;
 const quant = @import("core").quant;
 
 pub fn centeredNorm(name: []const u8) bool {
-    for ([_][]const u8{ ".hc_norm.weight", ".q_norm.weight", ".k_norm.weight", ".q_layernorm.weight", ".k_layernorm.weight", ".norm_key.weight", ".norm_query.weight", ".norm_conv.weight" }) |tail|
+    for ([_][]const u8{ ".hc_norm.weight", ".q_norm.weight", ".k_norm.weight", ".q_layernorm.weight", ".k_layernorm.weight", ".norm_key.weight", ".norm_query.weight", ".norm_conv.weight", ".pre_fc_norm_embedding.weight", ".pre_fc_norm_hidden.weight" }) |tail|
         if (std.mem.endsWith(u8, name, tail)) return true;
     return false;
 }
@@ -39,6 +39,7 @@ pub fn Placed(comptime B: type) type {
             defer out.storage.deinit();
             try out.addBytes(4);
             try schema.walkLayout(c, reader.namespace, reader.stats.packed_ple, reader.stats.shared_expert, &out, problem);
+            if (reader.stats.has_mtp) try schema.walkMtp(c, reader.stats.shared_expert, &out, problem);
             return out.bytes;
         }
         pub fn open(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, budget: u64, problem: *cfg.Problem) !Self {
@@ -47,12 +48,14 @@ pub fn Placed(comptime B: type) type {
             // The whole path is counted before the first device allocation, including widened scalar vectors.
             try out.addBytes(4);
             try schema.walkLayout(c, reader.namespace, reader.stats.packed_ple, reader.stats.shared_expert, &out, problem);
+            if (reader.stats.has_mtp) try schema.walkMtp(c, reader.stats.shared_expert, &out, problem);
             if (out.bytes > budget) return error.Qwen4WeightsDoNotFit;
             const expected = out.bytes;
             out.bytes = 0;
             out.dry = false;
             out.dummy = try out.put(&.{ 0, 0, 0, 0 });
             try schema.walkLayout(c, reader.namespace, reader.stats.packed_ple, reader.stats.shared_expert, &out, problem);
+            if (reader.stats.has_mtp) try schema.walkMtp(c, reader.stats.shared_expert, &out, problem);
             if (out.bytes != expected) return error.Qwen4PlacementChanged;
             return out;
         }

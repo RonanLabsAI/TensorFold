@@ -14,6 +14,7 @@ pub fn Model(comptime B: type) type {
         pub const Indexed = struct { q: Matrix, k: Matrix, v: Matrix, out: Matrix, index: Matrix, qn: Norm, kn: Norm, iqn: Norm, ikn: Norm };
         pub const Ple = struct { key: Matrix, value: Matrix, key_norm: Norm, query_norm: Norm, conv_norm: Norm, conv: B.Buffer, table: []const u8, policy: ngram.View };
         pub const Layer = struct { attention: Hc, mlp: Hc, dense: ?Dense, router: ?Matrix = null, shared_router: ?Matrix = null, mixer: union(enum) { linear: Linear, indexed: Indexed }, ple: ?Ple };
+        pub const Mtp = struct { norm_e: Norm, norm_h: Norm, fc_e: Matrix, fc_h: Matrix, mixer: Hc, layer: Layer };
         storage: std.heap.ArenaAllocator,
         weights: *Weights,
         c: *const cfg.Config,
@@ -21,6 +22,7 @@ pub fn Model(comptime B: type) type {
         readout: Hc,
         head: Matrix,
         embedding: []const u8,
+        mtp: ?Mtp = null,
         /// Readers and placed allocations outlive this descriptor; closing it frees no borrowed device buffer.
         pub fn init(a: std.mem.Allocator, w: *Weights, p: *cfg.Problem) !Self {
             var arena: std.heap.ArenaAllocator = .init(a);
@@ -57,8 +59,31 @@ pub fn Model(comptime B: type) type {
             const head = if (c.tie_embeddings) embedding else if (w.reader.namespace == .mlx) "language_model.lm_head" else "lm_head";
             const readout = try loader.hc(try loader.name("{s}hyper_connection_mixer", .{pre}), false);
             const output_head = try loader.matrix(head, "", c.vocab, c.hidden);
+            const mtp: ?Mtp = if (w.reader.stats.has_mtp) blk: {
+                const mstem = "mtp.layers.0";
+                break :blk .{
+                    .norm_e = try loader.norm("mtp", "pre_fc_norm_embedding.weight", true),
+                    .norm_h = try loader.norm("mtp", "pre_fc_norm_hidden.weight", true),
+                    .fc_e = try loader.matrix("mtp", "fc_embedding", c.hidden, c.hidden),
+                    .fc_h = try loader.matrix("mtp", "fc_hidden", c.hidden, c.hidden),
+                    .mixer = try loader.hc("mtp.hyper_connection_mixer", false),
+                    .layer = .{
+                        .attention = try loader.hc("mtp.layers.0.attn_hyper_connection", true),
+                        .mlp = try loader.hc("mtp.layers.0.mlp_hyper_connection", true),
+                        .router = if (c.experts > 0) try loader.matrix(mstem, "mlp.gate", c.experts, c.hidden) else null,
+                        .shared_router = if (c.experts > 0) try loader.matrix(mstem, "mlp.shared_expert_gate", 1, c.hidden) else null,
+                        .dense = if (w.reader.stats.shared_expert == .tfp6) null else if (c.experts > 0) .{
+                            .gate = try loader.matrix(mstem, "mlp.shared_expert.gate_proj", c.intermediate, c.hidden),
+                            .up = try loader.matrix(mstem, "mlp.shared_expert.up_proj", c.intermediate, c.hidden),
+                            .down = try loader.matrix(mstem, "mlp.shared_expert.down_proj", c.hidden, c.intermediate),
+                        } else .{ .gate = try loader.matrix(mstem, "mlp.gate_proj", c.intermediate, c.hidden), .up = try loader.matrix(mstem, "mlp.up_proj", c.intermediate, c.hidden), .down = try loader.matrix(mstem, "mlp.down_proj", c.hidden, c.intermediate) },
+                        .mixer = .{ .indexed = try loader.indexed(mstem) },
+                        .ple = null,
+                    },
+                };
+            } else null;
             // Finish every arena allocation before copying its final ownership state into the result.
-            return .{ .storage = arena, .weights = w, .c = c, .layers = layers, .readout = readout, .head = output_head, .embedding = embedding };
+            return .{ .storage = arena, .weights = w, .c = c, .layers = layers, .readout = readout, .head = output_head, .embedding = embedding, .mtp = mtp };
         }
         pub fn deinit(s: *Self) void {
             s.storage.deinit();

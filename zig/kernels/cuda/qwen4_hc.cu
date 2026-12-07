@@ -1,6 +1,7 @@
 // Shared hyper-connection activation only; the original Flash Next image remains unchanged.
 #include "common/glue_math.cuh"
 #include "qwen4_moe_route.cuh"
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #define TF_INLINE __device__ __forceinline__
 #define TF_DATA
@@ -88,4 +89,112 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_dense_act_bad_repeat(con
 }
 extern "C" __global__ void __launch_bounds__(256) qwen4_dense_act_bad_tail(const unsigned short* gate,const unsigned short* up,unsigned short* out,int width,int repeat) {
     qwen4_dense_run<3>(gate,up,out,width,repeat);
+}
+
+// Fused HC RMSNorm: combines fn_hc_writeback0 + fn_hc_normalize_cols into 1 launch (reads H once, exact same reduction order, 2 barriers total).
+// Grid: (rows, streams), Block: 256. Supports D multiple of 256 up to 4096 (nc <= 16).
+extern "C" __global__ void __launch_bounds__(256) qwen4_hc_norm_fused(
+    const __nv_bfloat16* __restrict__ H, const float* __restrict__ SCALE,
+    __nv_bfloat16* __restrict__ OUT, float eps, int D, int SS) {
+    const int r = blockIdx.x;
+    const int stream = blockIdx.y;
+    const int nc = D >> 8;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long long base = (static_cast<long long>(r) * SS + stream) * D;
+    const int scale_base = stream * D;
+    __shared__ float red[16][8];
+    __shared__ float rinv_s;
+    float hv[16];
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        if (c >= nc) break;
+        const float v = __bfloat162float(H[base + c * 256 + threadIdx.x]);
+        hv[c] = v;
+        float ss = __fmul_rn(v, v);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, off));
+        if (lane == 0) red[c][warp] = ss;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        for (int c = 0; c < nc; ++c) {
+            float t = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) t = __fadd_rn(t, red[c][w]);
+            total = __fadd_rn(total, t);
+        }
+        rinv_s = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(total, static_cast<float>(D)), eps)));
+    }
+    __syncthreads();
+    const float rinv = rinv_s;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        if (c >= nc) break;
+        const int d = c * 256 + threadIdx.x;
+        OUT[base + d] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(hv[c], rinv), SCALE[scale_base + d]));
+    }
+}
+
+// Single-row RMSNorm for Qwen4 MTP pre_fc_norm_embedding (width=2048) and pre_fc_norm_hidden (width=8192).
+// Grid: (rows, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) qwen4_rmsnorm(
+    const __nv_bfloat16* __restrict__ X, const float* __restrict__ SCALE,
+    __nv_bfloat16* __restrict__ OUT, float eps, int width) {
+    const int r = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long long base = static_cast<long long>(r) * width;
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < width; d += 256) {
+        const float v = __bfloat162float(X[base + d]);
+        ss = __fmaf_rn(v, v, ss);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, off));
+    __shared__ float red[8];
+    __shared__ float rinv_s;
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) total = __fadd_rn(total, red[w]);
+        rinv_s = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(total, static_cast<float>(width)), eps)));
+    }
+    __syncthreads();
+    const float rinv = rinv_s;
+    for (int d = threadIdx.x; d < width; d += 256) {
+        const float v = __bfloat162float(X[base + d]);
+        OUT[base + d] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(v, rinv), SCALE[d]));
+    }
+}
+
+// MTP stream combine: out[r, s, d] = bf16(branch[r, d] + h_fc[r, s, d]).
+extern "C" __global__ void __launch_bounds__(256) qwen4_mtp_add_streams(
+    const __nv_bfloat16* __restrict__ branch, const __nv_bfloat16* __restrict__ h_fc,
+    __nv_bfloat16* __restrict__ out, int rows, int hidden, int streams) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned long long count = (unsigned long long)rows * streams * hidden;
+    if (i >= count) return;
+    const unsigned long long row = i / ((unsigned long long)streams * hidden);
+    const unsigned long long d = i % hidden;
+    out[i] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(branch[row * hidden + d]), __bfloat162float(h_fc[i])));
+}
+
+// Fused HC injection activation + residual branch writeback (eliminates separate 4-element hc_activation launch).
+extern "C" __global__ void __launch_bounds__(256) qwen4_hc_writeback_fused(
+    const unsigned short* __restrict__ x, const unsigned short* __restrict__ branch,
+    const unsigned short* __restrict__ raw_inj, unsigned short* __restrict__ out,
+    int rows, int hidden, int streams, int round_mid) {
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned long long count = (unsigned long long)rows * hidden * streams;
+    if (i >= count) return;
+    const unsigned long long row = i / ((unsigned long long)hidden * streams);
+    const unsigned long long rem = i - row * ((unsigned long long)hidden * streams);
+    const unsigned long long s = rem / hidden;
+    const unsigned long long d = rem - s * hidden;
+    const unsigned short gate = tf_hc_activation(raw_inj[row * streams + s], streams, 1);
+    out[i] = tf_hc_branch(x[i], branch[row * hidden + d], gate, round_mid);
 }

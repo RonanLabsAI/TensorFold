@@ -14,6 +14,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         d: *D,
         lanes: []Lane,
         next_handle: u64 = 1,
+        mtp_drafts: u32 = 0,
         key: [32]u8,
         pub fn init(a: std.mem.Allocator, e: *E, d: *D) !Self {
             const lanes = try a.alloc(Lane, e.o.streams);
@@ -27,11 +28,43 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             l.a.free(l.lanes);
             l.* = undefined;
         }
+        const gb300_window_costs = [_]L.config.Cost{
+            .{ .width = 1, .ms = 5.2 },
+            .{ .width = 2, .ms = 5.25 },
+            .{ .width = 3, .ms = 5.3 },
+            .{ .width = 4, .ms = 5.38 },
+            .{ .width = 5, .ms = 5.48 },
+            .{ .width = 6, .ms = 5.60 },
+            .{ .width = 7, .ms = 5.75 },
+        };
+        fn activeCount(l: *const Self) usize {
+            var n: usize = 0;
+            for (l.lanes) |lane| if (lane.stream != null) {
+                n += 1;
+            };
+            return n;
+        }
         pub fn facts(l: *const Self) L.Model {
-            return .{ .exact_width = @intCast(l.e.o.window), .hidden_rows = true, .batch_rows = @intCast(l.e.plan.rows), .max_streams = @intCast(l.lanes.len), .streams_exact = true, .copy_drafts = true };
+            const mtp_on = l.mtp_drafts > 0 and @hasDecl(E, "hasMtp") and l.e.hasMtp();
+            return .{
+                .exact_width = @intCast(l.e.o.window),
+                .hidden_rows = true,
+                .batch_rows = @intCast(l.e.plan.rows),
+                .max_streams = @intCast(l.lanes.len),
+                .streams_exact = true,
+                .copy_drafts = true,
+                .plain_share = true,
+                .mtp = mtp_on,
+                .speculate = mtp_on,
+                .speculate_early = false,
+                .drafts = if (mtp_on) l.mtp_drafts else 1,
+                .window_costs = if (mtp_on) &gb300_window_costs else &.{},
+                .mtp_step_ms = if (mtp_on) 0.25 else 0.0,
+                .plain_streams = if (mtp_on) 2 else 0,
+            };
         }
         pub fn backend(l: *Self) be.Backend {
-            return .{ .ptr = l, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true } };
+            return .{ .ptr = l, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = heldFn, .release = release, .reports_fill = true } };
         }
         fn self(p: *anyopaque) *Self {
             return @ptrCast(@alignCast(p));
@@ -70,7 +103,10 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             return error.Qwen4NoStreamSlot;
         }
         pub fn restore(l: *Self, lane: *Lane, snap: *Snap) !void {
+            const mtp_on = l.mtp_drafts > 0 and @hasDecl(E, "hasMtp") and l.e.hasMtp();
+            if (mtp_on and l.activeCount() <= 1) return error.Qwen4SnapshotPrefix;
             const slot = lane.slot.?;
+            slot.mtp_ready = false;
             const s = lane.stream.?;
             try snap.admitRestore(&slot.state, l.key);
             if (!snap.last_valid or snap.at != s.reuse.at or snap.at > s.prompt_len or !std.mem.eql(u32, snap.tokens, s.prompt()[0..snap.at])) return error.Qwen4SnapshotPrefix;
@@ -108,6 +144,15 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             var problem: cfg.Problem = .{};
             try l.e.forward(&.{.{ .state = &lane.slot.?.state, .tokens = s.prompt()[lane.filled..end] }}, E.NoDraw{}, &problem);
             try l.e.keep(lane.slot.?, end - lane.filled);
+            if (comptime @hasDecl(E, "mtpPrefillChunk")) {
+                if (l.mtp_drafts > 0 and l.e.hasMtp()) {
+                    if (l.activeCount() <= 1) {
+                        try l.e.mtpPrefillChunk(lane.slot.?, s.prompt(), lane.filled, end, &problem);
+                    } else {
+                        lane.slot.?.mtp_ready = false;
+                    }
+                }
+            }
             l.e.backend.drain() catch |err| {
                 l.e.fail();
                 return err;
@@ -212,8 +257,13 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 if (n > state.layout.capacity - state.pos) return error.Qwen4StateCapacity;
                 if (w.pending >= l.e.c.vocab) return error.TokenOutOfRange;
                 for (w.tokens) |token| if (token >= l.e.c.vocab) return error.TokenOutOfRange;
-                if (w.held != 0 or w.early) return error.Qwen4NoDraftHead;
-                if (n > l.e.o.window or n > tokens.len - count or w.positions.len != n or result.sampled.len != n or result.drafts.len != w.tokens.len or result.rows.len != 0) return error.Qwen4VerifyShape;
+                const mtp_on = l.mtp_drafts > 0 and @hasDecl(E, "hasMtp") and l.e.hasMtp();
+                if (w.early) return error.Qwen4NoDraftHead;
+                if (w.held != 0) {
+                    if (!mtp_on or w.tokens.len != 0 or w.held > lane.slot.?.held_count) return error.Qwen4NoDraftHead;
+                }
+                const draft_len: usize = if (w.held > 0) @intCast(w.held) else w.tokens.len;
+                if (n > l.e.o.window or n > tokens.len - count or w.positions.len != n or result.sampled.len != n or result.drafts.len != draft_len or result.rows.len != 0) return error.Qwen4VerifyShape;
                 if (w.parents) |parents| {
                     if (parents.len != n) return error.Qwen4VerifyShape;
                     for (parents, 0..) |parent, r| if (parent != @as(i32, @intCast(r)) - 1) return error.Qwen4TreeUnsupported;
@@ -221,7 +271,11 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 for (w.positions, 0..) |pos, r| if (pos != lane.slot.?.state.pos + r + 1) return error.Qwen4DrawPosition;
                 try @import("draw_inputs.zig").check(l.e.c.vocab, w.positions, w.stream.sampling, w.masks);
                 tokens[count] = w.pending;
-                @memcpy(tokens[count + 1 ..][0..w.tokens.len], w.tokens);
+                if (w.held > 0) {
+                    @memcpy(tokens[count + 1 ..][0..draft_len], lane.slot.?.held_drafts[0..draft_len]);
+                } else {
+                    @memcpy(tokens[count + 1 ..][0..w.tokens.len], w.tokens);
+                }
                 segments[i] = .{ .state = &lane.slot.?.state, .tokens = tokens[count..][0..n] };
                 count += n;
             }
@@ -265,8 +319,14 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             };
             var off: usize = 0;
             for (windows, out) |w, result| {
+                const lane = try l.find(w.stream);
                 @memcpy(result.sampled, sampled[off..][0..w.rows()]);
-                @memcpy(result.drafts, w.tokens);
+                if (w.held > 0) {
+                    const h: usize = @intCast(w.held);
+                    @memcpy(result.drafts, lane.slot.?.held_drafts[0..h]);
+                } else {
+                    @memcpy(result.drafts, w.tokens);
+                }
                 off += w.rows();
             }
         }
@@ -280,8 +340,84 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             }
             for (windows, paths) |w, path| try l.e.keep((try l.find(w.stream)).slot.?, path.len);
         }
-        fn draft(_: *anyopaque, requests: []const be.DraftRequest) !void {
-            for (requests) |r| if (r.depth != 0 or r.lanes != null or r.early) return error.Qwen4NoDraftHead;
+        fn heldFn(p: *anyopaque, s: *L.Stream, out: []u32) !void {
+            const l = self(p);
+            const lane = try l.find(s);
+            const slot = lane.slot.?;
+            if (out.len > slot.held_count) return error.Qwen4VerifyShape;
+            @memcpy(out, slot.held_drafts[0..out.len]);
+        }
+        fn draft(p: *anyopaque, requests: []const be.DraftRequest) !void {
+            const l = self(p);
+            const mtp_on = l.mtp_drafts > 0 and @hasDecl(E, "hasMtp") and l.e.hasMtp();
+            for (requests) |r| {
+                if (r.lanes != null or r.early) return error.Qwen4NoDraftHead;
+                if (!mtp_on) {
+                    if (r.depth != 0) return error.Qwen4NoDraftHead;
+                    continue;
+                }
+                if (comptime @hasDecl(E, "mtpRunRows")) {
+                    const lane = try l.find(r.stream);
+                    const slot = lane.slot.?;
+                    if (r.depth == 0) {
+                        slot.mtp_ready = false;
+                        slot.held_count = 0;
+                        continue;
+                    }
+                    if (!slot.mtp_ready) {
+                        @memset(slot.held_drafts[0..r.depth], 0);
+                        slot.held_count = r.depth;
+                        continue;
+                    }
+                    const ml = l.e.mtp_layout orelse return error.Qwen4NoDraftHead;
+                    const mkv = slot.mtp_kv orelse return error.Qwen4NoDraftHead;
+                    if (r.depth > slot.held_drafts.len) return error.Qwen4VerifyShape;
+                    if (slot.mtp_drafted > 0) {
+                        slot.mtp_len -= slot.mtp_drafted;
+                        slot.mtp_drafted = 0;
+                    }
+                    var problem: cfg.Problem = .{};
+                    var first_tok: [1]u32 = undefined;
+                    const want_score = r.depth > 0;
+                    const logits0 = if (r.rows == null) blk: {
+                        if (r.first) |feed| {
+                            first_tok[0] = switch (feed) {
+                                .value => |v| v,
+                                .handle => |h| try read(p, h),
+                            };
+                            break :blk try l.e.mtpRunRows(slot, mkv, ml.last_off, &first_tok, false, want_score, false, &problem);
+                        } else if (r.follow.len > 0) {
+                            break :blk try l.e.mtpRunRows(slot, mkv, ml.last_off, r.follow[0..1], false, want_score, false, &problem);
+                        } else return error.Qwen4VerifyShape;
+                    } else blk: {
+                        if (r.follow.len == 0) {
+                            slot.held_count = 0;
+                            continue;
+                        }
+                        break :blk try l.e.mtpRunRows(slot, mkv, ml.hid_off, r.follow, false, want_score, false, &problem);
+                    };
+                    if (r.depth == 0) {
+                        slot.held_count = 0;
+                        continue;
+                    }
+                    var tok_buf: [1]u32 = undefined;
+                    try l.d.draw(logits0.?, 0, &.{r.position}, r.stream.sampling, &.{});
+                    try l.e.gpu.submit();
+                    try l.d.read(0, &tok_buf);
+                    slot.held_drafts[0] = tok_buf[0];
+                    var j: usize = 1;
+                    while (j < r.depth) : (j += 1) {
+                        const prev = [_]u32{slot.held_drafts[j - 1]};
+                        const logits_j = (try l.e.mtpRunRows(slot, mkv, ml.out_off, &prev, false, true, true, &problem)).?;
+                        try l.d.draw(logits_j, 0, &.{r.position + j}, r.stream.sampling, &.{});
+                        try l.e.gpu.submit();
+                        try l.d.read(0, &tok_buf);
+                        slot.held_drafts[j] = tok_buf[0];
+                    }
+                    slot.held_count = r.depth;
+                    slot.mtp_drafted = r.depth - 1;
+                }
+            }
         }
         fn release(p: *anyopaque, s: *L.Stream) void {
             const l = self(p);

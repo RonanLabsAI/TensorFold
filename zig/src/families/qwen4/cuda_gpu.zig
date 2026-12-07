@@ -28,15 +28,32 @@ pub fn Gpu(comptime C: type) type {
             count: u8,
             slots: [16]u8 = @splat(0),
             cur_slots: [16]u8 = @splat(0),
+            rows: [16]u8 = @splat(1),
             pub fn eql(a: GraphKey, b: GraphKey) bool {
                 return a.count == b.count and
                     std.mem.eql(u8, a.slots[0..a.count], b.slots[0..a.count]) and
-                    std.mem.eql(u8, a.cur_slots[0..a.count], b.cur_slots[0..a.count]);
+                    std.mem.eql(u8, a.cur_slots[0..a.count], b.cur_slots[0..a.count]) and
+                    std.mem.eql(u8, a.rows[0..a.count], b.rows[0..a.count]);
             }
         };
         pub const GraphHit = struct { logits: Tensor, scratch_used: usize };
+        pub const MtpGraphKey = struct {
+            slot: u8,
+            rows: u8,
+            src_kind: u8,
+            pub fn eql(a: MtpGraphKey, b: MtpGraphKey) bool {
+                return a.slot == b.slot and a.rows == b.rows and a.src_kind == b.src_kind;
+            }
+        };
         const GraphEntry = if (has_graph) struct {
             key: GraphKey,
+            exec: C.graph.Exec,
+            logits: Tensor,
+            scratch_used: usize,
+            tick: u64,
+        } else void;
+        const MtpGraphEntry = if (has_graph) struct {
+            key: MtpGraphKey,
             exec: C.graph.Exec,
             logits: Tensor,
             scratch_used: usize,
@@ -46,8 +63,13 @@ pub fn Gpu(comptime C: type) type {
         tfp6: ?Tfp6 = null,
         st_experts: ?SafetensorsRouted = null,
         gemms: ?Gemms = null,
-        bf16_gemv: ?[4]C.Function = null,
+        bf16_gemv: ?[7]C.Function = null,
         bf16_gemv_small: ?C.Function = null,
+        bf16_gemv_small_hc: ?C.Function = null,
+        hc_norm_fused: ?C.Function = null,
+        hc_writeback_fused: ?C.Function = null,
+        rmsnorm_fn: ?C.Function = null,
+        mtp_add_fn: ?C.Function = null,
         pack_cols: ?C.Function = null,
         save_conv_fn: ?C.Function = null,
         gdn_batch_fn: ?C.Function = null,
@@ -56,10 +78,19 @@ pub fn Gpu(comptime C: type) type {
         graph_capturing: bool = false,
         graph_pos: ?C.DeviceBuffer = null,
         graph_ple: ?C.DeviceBuffer = null,
-        graph_entries: [16]?GraphEntry = @splat(null),
-        graph_seen: [16]?GraphKey = @splat(null),
+        mtp_graph_pos: ?C.DeviceBuffer = null,
+        mtp_graph_embed: ?C.DeviceBuffer = null,
+        lanes_tab: ?C.DeviceBuffer = null,
+        qsa_index: [cfg.max_layers]u8 = @splat(0),
+        qsa_count: usize = 0,
+        graph_entries: [64]?GraphEntry = @splat(null),
+        graph_seen: [64]?GraphKey = @splat(null),
         graph_seen_idx: usize = 0,
         graph_tick: u64 = 0,
+        mtp_graph_entries: [32]?MtpGraphEntry = @splat(null),
+        mtp_graph_seen: [32]?MtpGraphKey = @splat(null),
+        mtp_graph_seen_idx: usize = 0,
+        mtp_graph_tick: u64 = 0,
         backend: *B,
         c: *const cfg.Config,
         rounding: core.hc_pointwise.Rounding,
@@ -85,26 +116,46 @@ pub fn Gpu(comptime C: type) type {
                     if (mod.function("tf_qwen4_bf16_gemv_r2")) |f2| {
                         if (mod.function("tf_qwen4_bf16_gemv_r3")) |f3| {
                             if (mod.function("tf_qwen4_bf16_gemv_r4")) |f4| {
-                                out.bf16_gemv = .{ f1, f2, f3, f4 };
+                                if (mod.function("tf_qwen4_bf16_gemv_r5")) |f5| {
+                                    if (mod.function("tf_qwen4_bf16_gemv_r6")) |f6| {
+                                        if (mod.function("tf_qwen4_bf16_gemv_r7")) |f7| {
+                                            out.bf16_gemv = .{ f1, f2, f3, f4, f5, f6, f7 };
+                                        } else |_| {}
+                                    } else |_| {}
+                                } else |_| {}
                             } else |_| {}
                         } else |_| {}
                     } else |_| {}
                 } else |_| {}
                 out.bf16_gemv_small = mod.function("tf_qwen4_bf16_gemv_small") catch null;
+                out.bf16_gemv_small_hc = mod.function("tf_qwen4_bf16_gemv_small_hc") catch null;
                 out.pack_cols = mod.function("tf_qwen4_pack_cols") catch null;
                 out.save_conv_fn = mod.function("tf_qwen4_save_conv") catch null;
                 out.gdn_batch_fn = mod.function("tf_qwen4_gdn_step1_batch") catch null;
                 if (Gemms != void) out.gemms = Gemms.init(a, b.driver) catch null;
             }
             out.activation = try Activation.Kernels.load(b.driver, images.hc_scalar, false);
+            {
+                const amod = out.activation.?.module;
+                out.rmsnorm_fn = amod.function("qwen4_rmsnorm") catch null;
+                out.mtp_add_fn = amod.function("qwen4_mtp_add_streams") catch null;
+                if (out.fast_bf16) {
+                    out.hc_norm_fused = amod.function("qwen4_hc_norm_fused") catch null;
+                    out.hc_writeback_fused = amod.function("qwen4_hc_writeback_fused") catch null;
+                }
+            }
             out.pointwise = try Pointwise.Kernels.load(b.driver, images.hc_scalar, false);
             out.hc = try Hc.load(b.driver, images.hc, .{ .hidden = c.hidden, .streams = c.streams });
             try out.hc.?.bindDense(try out.activation.?.module.function("qwen4_dense_act"));
             var linear = false;
             var sparse = false;
-            for (c.kinds[0..c.layers]) |layer_kind| {
+            for (c.kinds[0..c.layers], 0..) |layer_kind, li| {
                 linear = linear or layer_kind == .linear_attention;
-                sparse = sparse or layer_kind == .indexed_attention;
+                if (layer_kind == .indexed_attention) {
+                    sparse = true;
+                    out.qsa_index[li] = @intCast(out.qsa_count);
+                    out.qsa_count += 1;
+                }
             }
             if (linear) out.gdn = try Gdn.load(b.driver, images.gdn);
             if (sparse) {
@@ -122,9 +173,9 @@ pub fn Gpu(comptime C: type) type {
             if (Routed == void) return error.Qwen4RoutedLayer;
             g.experts = try Routed.load(a, io, dir, g, rows, p);
         }
-        pub fn safetensorsExpertsBytes(c: *const cfg.Config, routed: @import("weights.zig").RoutedFormat, rows: usize) !usize {
+        pub fn safetensorsExpertsBytes(c: *const cfg.Config, routed: @import("weights.zig").RoutedFormat, rows: usize, has_mtp: bool) !usize {
             if (SafetensorsRouted == void) return error.Qwen4RoutedLayer;
-            return SafetensorsRouted.bytes(c, routed, rows);
+            return SafetensorsRouted.bytes(c, routed, rows, has_mtp);
         }
         pub fn loadSafetensorsExperts(g: *Self, a: std.mem.Allocator, reader: anytype, rows: usize, p: *cfg.Problem) !void {
             if (SafetensorsRouted == void) return error.Qwen4RoutedLayer;
@@ -162,7 +213,16 @@ pub fn Gpu(comptime C: type) type {
                         slot.* = null;
                     }
                 }
+                for (&g.mtp_graph_entries) |*slot| {
+                    if (slot.*) |*entry| {
+                        entry.exec.deinit();
+                        slot.* = null;
+                    }
+                }
             }
+            if (g.mtp_graph_embed) |b| g.backend.release(b);
+            if (g.mtp_graph_pos) |b| g.backend.release(b);
+            if (g.lanes_tab) |b| g.backend.release(b);
             if (g.graph_ple) |b| g.backend.release(b);
             if (g.graph_pos) |b| g.backend.release(b);
             if (Gemms != void) if (g.gemms) |*gm| gm.deinit();
@@ -207,6 +267,143 @@ pub fn Gpu(comptime C: type) type {
             if (comptime !has_graph) return false;
             return g.graphs_enabled and c.ple_count <= 1;
         }
+        pub fn mtpGraphEnsureBuffers(g: *Self, c: *const cfg.Config) !void {
+            if (g.mtp_graph_pos == null) g.mtp_graph_pos = try g.backend.allocate(16);
+            if (g.mtp_graph_embed == null) g.mtp_graph_embed = try g.backend.allocate(16 * c.hidden * 2);
+        }
+        pub fn mtpGraphEmbedTensor(g: *const Self, rows: usize, hidden: usize) ?Tensor {
+            const buf = g.mtp_graph_embed orelse return null;
+            return .{ .buffer = buf, .offset = 0, .rows = rows, .width = hidden, .kind = .bf16, .allocation_bytes = rows * hidden * 2 };
+        }
+        pub fn mtpGraphWritePos(g: *Self, pos: i32) !void {
+            const buf = g.mtp_graph_pos orelse return error.Qwen4StateRange;
+            const padded = [4]i32{ pos, 0, 0, 0 };
+            try g.backend.write(buf, 0, std.mem.sliceAsBytes(&padded));
+        }
+        pub fn mtpGraphHas(g: *const Self, key: MtpGraphKey) bool {
+            if (comptime !has_graph) return false;
+            for (g.mtp_graph_entries) |slot| if (slot) |entry| if (entry.key.eql(key)) return true;
+            return false;
+        }
+        pub fn mtpGraphReplay(g: *Self, key: MtpGraphKey) !?GraphHit {
+            if (comptime !has_graph) return null;
+            for (&g.mtp_graph_entries) |*slot| {
+                if (slot.*) |*entry| {
+                    if (entry.key.eql(key)) {
+                        g.mtp_graph_tick += 1;
+                        entry.tick = g.mtp_graph_tick;
+                        try entry.exec.launchOn(g.backend.stream);
+                        return .{ .logits = entry.logits, .scratch_used = entry.scratch_used };
+                    }
+                }
+            }
+            return null;
+        }
+        pub fn mtpGraphShouldCapture(g: *Self, key: MtpGraphKey) bool {
+            if (comptime !has_graph) return false;
+            for (g.mtp_graph_seen) |seen| if (seen) |k| if (k.eql(key)) return true;
+            g.mtp_graph_seen[g.mtp_graph_seen_idx] = key;
+            g.mtp_graph_seen_idx = (g.mtp_graph_seen_idx + 1) % g.mtp_graph_seen.len;
+            return false;
+        }
+        pub fn mtpGraphEndCaptureAndLaunch(g: *Self, key: MtpGraphKey, logits: Tensor, scratch_used: usize) !bool {
+            if (comptime !has_graph) return false;
+            g.graph_capturing = false;
+            var gr = C.graph.endCapture(g.backend.stream) catch return false;
+            defer gr.deinit();
+            var exec = gr.instantiate() catch return false;
+            errdefer exec.deinit();
+            exec.upload(g.backend.stream) catch {};
+            try exec.launchOn(g.backend.stream);
+            g.mtp_graph_tick += 1;
+            var target: usize = 0;
+            var oldest: u64 = std.math.maxInt(u64);
+            for (g.mtp_graph_entries, 0..) |entry, i| {
+                if (entry == null) {
+                    target = i;
+                    break;
+                }
+                if (entry.?.tick < oldest) {
+                    oldest = entry.?.tick;
+                    target = i;
+                }
+            }
+            if (g.mtp_graph_entries[target]) |*old| old.exec.deinit();
+            g.mtp_graph_entries[target] = .{ .key = key, .exec = exec, .logits = logits, .scratch_used = scratch_used, .tick = g.mtp_graph_tick };
+            return true;
+        }
+        pub fn rmsnorm(g: *Self, n: Model.Norm, x: Tensor, y: Tensor, eps: f32) !void {
+            const f = g.rmsnorm_fn orelse return error.Qwen4HcBuffer;
+            var args: C.Args = .{};
+            args.add(try x.buffer.at(x.offset));
+            args.add(n.buffer.ptr);
+            args.add(try y.buffer.at(y.offset));
+            args.add(eps);
+            args.add(@as(i32, @intCast(x.width)));
+            try C.launch.launch(f, .{ .grid = .{ .x = @intCast(x.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+        }
+        pub fn mtpAddStreams(g: *Self, branch: Tensor, h_fc: Tensor, out: Tensor) !void {
+            const f = g.mtp_add_fn orelse return error.Qwen4HcBuffer;
+            const total = out.rows * g.c.streams * g.c.hidden;
+            var args: C.Args = .{};
+            args.add(try branch.buffer.at(branch.offset));
+            args.add(try h_fc.buffer.at(h_fc.offset));
+            args.add(try out.buffer.at(out.offset));
+            args.add(@as(i32, @intCast(out.rows)));
+            args.add(@as(i32, @intCast(g.c.hidden)));
+            args.add(@as(i32, @intCast(g.c.streams)));
+            try C.launch.launch(f, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+        }
+        pub fn indexedMtp(
+            g: *Self,
+            scratch: *Scratch,
+            w: Model.Indexed,
+            kv_buf: C.DeviceBuffer,
+            kv_offsets: [4]usize,
+            kv_lens: [4]usize,
+            capacity: usize,
+            start_pos: usize,
+            x: Tensor,
+            y: Tensor,
+            use_graph_pos: bool,
+        ) !void {
+            var problem: cfg.Problem = .{};
+            const geometry = try @import("cuda_attention.zig").Geometry.of(g.c, &problem);
+            const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = start_pos, .capacity = capacity, .eps = g.c.eps, .gate = false };
+            const z = try @import("cuda_attention.zig").sizes(geometry, p);
+            const mark = scratch.used;
+            defer scratch.rewind(mark) catch unreachable;
+            var buffers: [23]C.DeviceBuffer = undefined;
+            var views: [23]Attention.View = undefined;
+            for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 }) |i| {
+                if (i == 1 and use_graph_pos and g.mtp_graph_pos != null) {
+                    buffers[1] = g.mtp_graph_pos.?;
+                    views[1] = .{ .buffer = &buffers[1], .offset = 0, .len = 4 };
+                    continue;
+                }
+                const span = try scratch.take(1, (z.bytes[i] + 3) / 4, .f32);
+                buffers[i] = span.buffer;
+                views[i] = .{ .buffer = &buffers[i], .offset = span.offset, .len = try span.bytes() };
+            }
+            buffers[0] = x.buffer;
+            views[0] = try view(Attention.View, &x);
+            buffers[2] = w.qn.buffer;
+            buffers[3] = w.kn.buffer;
+            buffers[4] = w.iqn.buffer;
+            buffers[5] = w.ikn.buffer;
+            buffers[6] = g.rope.?;
+            for (2..7) |i| views[i] = raw(Attention.View, &buffers[i]);
+            for ([_]usize{ 8, 9, 11, 12 }, 0..) |idx, k| {
+                buffers[idx] = kv_buf;
+                views[idx] = .{ .buffer = &buffers[idx], .offset = kv_offsets[k], .len = kv_lens[k] };
+            }
+            if (!(use_graph_pos and g.mtp_graph_pos != null)) {
+                const start: i32 = @intCast(start_pos);
+                try g.backend.driver.check(g.backend.driver.api.cuMemsetD32Async(try buffers[1].at(views[1].offset), @bitCast(start), 1, g.backend.stream.handle), "qwen4 mtp attn pos");
+            }
+            try g.attention.?.encode(g.backend.stream, geometry, p, views);
+            try g.pointwise.?.encode(g.backend.stream, .{ .rows = @intCast(x.rows), .hidden = @intCast(y.width), .streams = 1, .op = .output_gate, .round_mid = g.rounding, .gate_stride = @intCast(x.width), .gate_dim = 256 }, .{ .{ .buffer = views[20].buffer, .offset = views[20].offset, .len = views[20].len }, try view(Pointwise.View, &x), raw(Pointwise.View, &w.qn.buffer), try view(Pointwise.View, &y) });
+        }
         pub fn decodeGraphEnsureBuffers(g: *Self, c: *const cfg.Config) !void {
             if (g.graph_pos == null) g.graph_pos = try g.backend.allocate(16 * 16);
             if (c.ple_count > 0 and g.graph_ple == null) g.graph_ple = try g.backend.allocate(16 * c.ple_dim * 2);
@@ -227,6 +424,50 @@ pub fn Gpu(comptime C: type) type {
             var padded: [16][4]i32 = @splat(.{ 0, 0, 0, 0 });
             for (positions, 0..) |pos, i| padded[i][0] = pos;
             try g.backend.write(buf, 0, std.mem.sliceAsBytes(padded[0..positions.len]));
+        }
+        const lanes_max: usize = 32;
+        const lanes_li_bytes: usize = (4 * lanes_max + 128) * 4;
+        fn lanesTabBytes(g: *const Self) usize {
+            return g.qsa_count * lanes_max * 4 * 8 + lanes_li_bytes;
+        }
+        pub fn stageLanesTab(g: *Self, segments: anytype) !void {
+            if (g.qsa_count == 0 or segments.len == 0 or segments.len > lanes_max) return;
+            const total_bytes = g.lanesTabBytes();
+            if (g.lanes_tab == null) g.lanes_tab = try g.backend.allocate(total_bytes);
+            var stack_buf: [32 * 32 * 4 * 8 + lanes_li_bytes]u8 = undefined;
+            if (total_bytes > stack_buf.len) return;
+            const tab = stack_buf[0..total_bytes];
+            @memset(tab, 0);
+            const ptrs_bytes = g.qsa_count * lanes_max * 4 * 8;
+            const ptrs: []u64 = @alignCast(std.mem.bytesAsSlice(u64, tab[0..ptrs_bytes]));
+            const ints: []i32 = @alignCast(std.mem.bytesAsSlice(i32, tab[ptrs_bytes..]));
+            var row0: usize = 0;
+            for (segments, 0..) |seg, i| {
+                const n = seg.tokens.len;
+                const pos = seg.state.pos;
+                ints[i] = @as(i32, @intCast(pos)) - @as(i32, @intCast(row0));
+                ints[lanes_max + i] = @intCast(pos);
+                ints[2 * lanes_max + i] = @intCast(n);
+                ints[3 * lanes_max + i] = @intCast(row0);
+                for (0..n) |r| ints[4 * lanes_max + row0 + r] = @intCast(i);
+                for (0..g.c.layers) |li| {
+                    if (g.c.kinds[li] != .indexed_attention) continue;
+                    const ai = g.qsa_index[li];
+                    const l = seg.state.layout.layers[li];
+                    const kc = try seg.state.kv(l.key);
+                    const vc = try seg.state.kv(l.value);
+                    const ikc = try seg.state.kv(l.index);
+                    const pooled = try seg.state.kv(l.pooled);
+                    ptrs[(ai * lanes_max + i) * 4 ..][0..4].* = .{
+                        try kc.buffer.at(kc.offset),
+                        try vc.buffer.at(vc.offset),
+                        try ikc.buffer.at(ikc.offset),
+                        try pooled.buffer.at(pooled.offset),
+                    };
+                }
+                row0 += n;
+            }
+            try g.backend.write(g.lanes_tab.?, 0, tab);
         }
         pub fn decodeGraphHas(g: *const Self, key: GraphKey) bool {
             if (comptime !has_graph) return false;
@@ -335,14 +576,14 @@ pub fn Gpu(comptime C: type) type {
                 const k: usize = @intCast(w.params.k);
                 const x_addr = try x.buffer.at(x.offset);
                 const y_addr = try y.buffer.at(y.offset);
-                if (Gemms != void and x.rows >= 2 and n >= 8) {
+                if (Gemms != void and x.rows >= 8 and n >= 8) {
                     if (g.gemms) |*gm| {
                         try gm.run(g.backend.stream, x_addr, w.weight.ptr, y_addr, x.rows, n, k, .bf16);
                         return;
                     }
                 }
                 if (g.bf16_gemv_small) |sf| {
-                    if (n < 8 or (x.rows == 1 and n <= 512)) {
+                    if (n < 8 or (x.rows <= 7 and n <= 512)) {
                         var args: C.Args = .{};
                         args.add(x_addr);
                         args.add(w.weight.ptr);
@@ -356,7 +597,7 @@ pub fn Gpu(comptime C: type) type {
                 if (g.bf16_gemv) |fns| {
                     var r: usize = 0;
                     while (r < x.rows) {
-                        const chunk = @min(@as(usize, 4), x.rows - r);
+                        const chunk = @min(@as(usize, 7), x.rows - r);
                         var args: C.Args = .{};
                         args.add(x_addr + r * k * 2);
                         args.add(w.weight.ptr);
@@ -371,8 +612,36 @@ pub fn Gpu(comptime C: type) type {
             }
             try g.projection.?.encode(g.backend.stream, p, try view(Projection.View, &x), raw(Projection.View, &w.weight), raw(Projection.View, &w.scales), raw(Projection.View, &w.biases), try view(Projection.View, &y));
         }
+        pub fn projectHcDown(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor, streams: usize) !bool {
+            if (!g.fast_bf16 or g.trace != null) return false;
+            const sf = g.bf16_gemv_small_hc orelse return false;
+            if (w.params.format != .bf16 or (w.params.k & 7) != 0) return false;
+            const n: usize = @intCast(w.params.n);
+            const k: usize = @intCast(w.params.k);
+            if (!(x.rows <= 7 and n <= 512)) return false;
+            var args: C.Args = .{};
+            args.add(try x.buffer.at(x.offset));
+            args.add(w.weight.ptr);
+            args.add(try y.buffer.at(y.offset));
+            args.add(@as(i32, @intCast(n)));
+            args.add(@as(i32, @intCast(k)));
+            args.add(@as(i32, @intCast(streams)));
+            try C.launch.launch(sf, .{ .grid = .{ .x = @intCast(n), .y = @intCast(x.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+            return true;
+        }
         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
             if (!n.prepared) return error.Qwen4NormNotPrepared;
+            if (g.fast_bf16 and g.trace == null and g.hc_norm_fused != null and (g.c.hidden % 256) == 0 and g.c.hidden <= 4096) {
+                var args: C.Args = .{};
+                args.add(try x.buffer.at(x.offset));
+                args.add(n.buffer.ptr);
+                args.add(try y.buffer.at(y.offset));
+                args.add(eps);
+                args.add(@as(i32, @intCast(g.c.hidden)));
+                args.add(@as(i32, @intCast(g.c.streams)));
+                try C.launch.launch(g.hc_norm_fused.?, .{ .grid = .{ .x = @intCast(x.rows), .y = @intCast(g.c.streams) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+                return;
+            }
             const p: @import("hc_layout.zig").Call = .{ .rows = x.rows, .eps = eps };
             try g.hc.?.encode(g.backend.stream, .sum, p, &.{ try view(Hc.View, &x), try view(Hc.View, &sums) });
             try g.hc.?.encode(g.backend.stream, .norm, p, &.{ try view(Hc.View, &x), try view(Hc.View, &sums), raw(Hc.View, &n.buffer), try view(Hc.View, &y) });
@@ -382,6 +651,23 @@ pub fn Gpu(comptime C: type) type {
         }
         pub fn hcMix(g: *Self, up: Tensor, x: Tensor, y: Tensor, sums: Tensor) !void {
             try g.hc.?.encode(g.backend.stream, .mix, .{ .rows = x.rows }, &.{ try view(Hc.View, &up), try view(Hc.View, &x), try view(Hc.View, &y), try view(Hc.View, &sums) });
+        }
+        pub fn canFuseWriteback(g: *const Self) bool {
+            return g.fast_bf16 and g.trace == null and g.hc_writeback_fused != null;
+        }
+        pub fn writebackFused(g: *Self, x: Tensor, branch: Tensor, raw_inj: Tensor, y: Tensor) !void {
+            const f = g.hc_writeback_fused orelse return error.Qwen4HcBuffer;
+            const total = x.rows * g.c.hidden * g.c.streams;
+            var args: C.Args = .{};
+            args.add(try x.buffer.at(x.offset));
+            args.add(try branch.buffer.at(branch.offset));
+            args.add(try raw_inj.buffer.at(raw_inj.offset));
+            args.add(try y.buffer.at(y.offset));
+            args.add(@as(i32, @intCast(x.rows)));
+            args.add(@as(i32, @intCast(g.c.hidden)));
+            args.add(@as(i32, @intCast(g.c.streams)));
+            args.add(@as(i32, @intFromEnum(g.rounding)));
+            try C.launch.launch(f, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
         }
         pub fn writeback(g: *Self, x: Tensor, branch: Tensor, injection: Tensor, y: Tensor) !void {
             try g.pointwise.?.encode(g.backend.stream, .{ .rows = @intCast(x.rows), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding }, .{ try view(Pointwise.View, &x), try view(Pointwise.View, &branch), try view(Pointwise.View, &injection), try view(Pointwise.View, &y) });
@@ -484,6 +770,76 @@ pub fn Gpu(comptime C: type) type {
         }
         fn stateView(v: anytype) Tensor {
             return .{ .buffer = v.buffer, .offset = v.offset, .rows = 1, .width = (v.len + 3) / 4, .kind = .f32 };
+        }
+        pub fn indexedBatch(g: *Self, scratch: *Scratch, w: Model.Indexed, segments: anytype, layer: usize, x: Tensor, y: Tensor) !bool {
+            if (!g.fast_bf16 or g.trace != null) return false;
+            const attn = g.attention orelse return false;
+            if (attn.fl == null) return false;
+            if (segments.len < 2 or segments.len > lanes_max or x.rows > 128) return false;
+            if (g.c.index_heads != 4 or g.c.index_dim != 128) return false;
+            var problem: cfg.Problem = .{};
+            const geometry = try @import("cuda_attention.zig").Geometry.of(g.c, &problem);
+            var max_rows: usize = 0;
+            const cap = segments[0].state.layout.capacity;
+            for (segments) |seg| {
+                if (seg.state.layout.capacity != cap) return false;
+                if (seg.tokens.len == 0 or seg.tokens.len > 16) return false;
+                max_rows = @max(max_rows, seg.tokens.len);
+            }
+            if (!g.graph_capturing) {
+                try g.stageLanesTab(segments);
+            }
+            const tab_buf = g.lanes_tab orelse return false;
+            const ai = g.qsa_index[layer];
+            const lp_ptr = tab_buf.ptr + ai * lanes_max * 4 * 8;
+            const li_ptr = tab_buf.ptr + g.qsa_count * lanes_max * 4 * 8;
+            const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = 0, .capacity = cap, .eps = g.c.eps, .gate = false };
+            const z = try @import("cuda_attention.zig").sizes(geometry, p);
+            const mark = scratch.used;
+            defer scratch.rewind(mark) catch unreachable;
+            const q_span = try scratch.take(1, (z.bytes[7] + 3) / 4, .f32);
+            const iq_span = try scratch.take(1, (z.bytes[10] + 3) / 4, .f32);
+            const sc_span = try scratch.take(1, (z.bytes[13] + 3) / 4, .f32);
+            const ids_span = try scratch.take(1, (z.bytes[14] + 3) / 4, .f32);
+            const nkr_span = try scratch.take(1, (z.bytes[15] + 3) / 4, .f32);
+            const spr_span = try scratch.take(1, (z.bytes[16] + 3) / 4, .f32);
+            const po_span = try scratch.take(1, (z.bytes[17] + 3) / 4, .f32);
+            const pm_span = try scratch.take(1, (z.bytes[18] + 3) / 4, .f32);
+            const pl_span = try scratch.take(1, (z.bytes[19] + 3) / 4, .f32);
+            const ao_span = try scratch.take(1, (z.bytes[20] + 3) / 4, .f32);
+            try attn.encodeLanes(
+                g.backend.stream,
+                geometry,
+                x.rows,
+                segments.len,
+                max_rows,
+                cap,
+                g.c.eps,
+                lp_ptr,
+                li_ptr,
+                try x.buffer.at(x.offset),
+                w.qn.buffer.ptr,
+                w.kn.buffer.ptr,
+                w.iqn.buffer.ptr,
+                w.ikn.buffer.ptr,
+                g.rope.?.ptr,
+                try q_span.buffer.at(q_span.offset),
+                try iq_span.buffer.at(iq_span.offset),
+                try sc_span.buffer.at(sc_span.offset),
+                try ids_span.buffer.at(ids_span.offset),
+                try nkr_span.buffer.at(nkr_span.offset),
+                try spr_span.buffer.at(spr_span.offset),
+                try po_span.buffer.at(po_span.offset),
+                try pm_span.buffer.at(pm_span.offset),
+                try pl_span.buffer.at(pl_span.offset),
+                try ao_span.buffer.at(ao_span.offset),
+            );
+            try g.pointwise.?.encode(
+                g.backend.stream,
+                .{ .rows = @intCast(x.rows), .hidden = @intCast(y.width), .streams = 1, .op = .output_gate, .round_mid = g.rounding, .gate_stride = @intCast(x.width), .gate_dim = 256 },
+                .{ .{ .buffer = &ao_span.buffer, .offset = ao_span.offset, .len = try ao_span.bytes() }, try view(Pointwise.View, &x), raw(Pointwise.View, &w.qn.buffer), try view(Pointwise.View, &y) },
+            );
+            return true;
         }
         pub fn indexed(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, y: Tensor) !void {
             return g.indexedImpl(scratch, w, state, layer, x, y, null);

@@ -103,10 +103,10 @@ pub fn State(comptime B: type) type {
             const total_slots = s.window + 2;
             if (rows == 1) {
                 s.write_base = if (s.current_slot == 0) 1 else 0;
-            } else if (s.current_slot + 1 + rows <= total_slots) {
-                s.write_base = s.current_slot + 1;
             } else if (rows <= s.current_slot) {
                 s.write_base = 0;
+            } else if (s.current_slot + 1 + rows <= total_slots) {
+                s.write_base = s.current_slot + 1;
             } else {
                 try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.currentOffset(), s.layout.state_bytes);
                 s.current_slot = 0;

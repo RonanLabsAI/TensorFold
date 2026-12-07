@@ -53,7 +53,7 @@ pub fn Experts(comptime C: type) type {
             return std.math.add(usize, total, 64);
         }
 
-        pub fn bytes(c: *const cfg.Config, routed: weights.RoutedFormat, rows: usize) !usize {
+        pub fn bytes(c: *const cfg.Config, routed: weights.RoutedFormat, rows: usize, has_mtp: bool) !usize {
             try moe.geometry(c);
             const per_layer: usize = switch (routed) {
                 .safetensors_bf16, .safetensors_bf16_fused => blk: {
@@ -72,7 +72,8 @@ pub fn Experts(comptime C: type) type {
                 },
                 .external => return error.Qwen4RoutedLayer,
             };
-            const all_layers = try std.math.mul(usize, c.layers, per_layer);
+            const total_layers = c.layers + @as(usize, @intFromBool(has_mtp));
+            const all_layers = try std.math.mul(usize, total_layers, per_layer);
             // BF16 GPU packing uses a reusable one-layer staging buffer during load; count it in peak budget.
             const staging: usize = if (routed == .safetensors_bf16 or routed == .safetensors_bf16_fused)
                 try std.math.mul(usize, c.experts, try std.math.mul(usize, c.intermediate, c.hidden) * 2 * 2)
@@ -115,7 +116,8 @@ pub fn Experts(comptime C: type) type {
             var counts = try C.DeviceBuffer.alloc(d, 16);
             errdefer counts.free();
 
-            const layers = try a.alloc(LayerBufs, c.layers);
+            const total_layers = c.layers + @as(usize, @intFromBool(reader.stats.has_mtp));
+            const layers = try a.alloc(LayerBufs, total_layers);
             errdefer a.free(layers);
             var loaded: usize = 0;
             errdefer for (layers[0..loaded]) |*l| l.deinit();
@@ -127,6 +129,10 @@ pub fn Experts(comptime C: type) type {
                         layers[layer_idx] = try loadFp8Layer(a, d, reader, pre, layer_idx, c.experts, c.hidden, c.intermediate);
                         loaded += 1;
                     }
+                    if (reader.stats.has_mtp) {
+                        layers[c.layers] = try loadFp8Layer(a, d, reader, "mtp.", 0, c.experts, c.hidden, c.intermediate);
+                        loaded += 1;
+                    }
                 },
                 .safetensors_bf16_fused => {
                     const mat_bytes = c.intermediate * c.hidden * 2;
@@ -134,6 +140,10 @@ pub fn Experts(comptime C: type) type {
                     defer stage.free();
                     for (0..c.layers) |layer_idx| {
                         layers[layer_idx] = try loadBf16FusedLayer(d, g.backend.stream, &bf16_k.?, reader, pre, layer_idx, c.experts, c.hidden, c.intermediate, &stage);
+                        loaded += 1;
+                    }
+                    if (reader.stats.has_mtp) {
+                        layers[c.layers] = try loadBf16FusedLayer(d, g.backend.stream, &bf16_k.?, reader, "mtp.", 0, c.experts, c.hidden, c.intermediate, &stage);
                         loaded += 1;
                     }
                     try g.backend.stream.synchronize();
@@ -147,6 +157,10 @@ pub fn Experts(comptime C: type) type {
                     defer stage_b.free();
                     for (0..c.layers) |layer_idx| {
                         layers[layer_idx] = try loadBf16Layer(d, g.backend.stream, &bf16_k.?, reader, pre, layer_idx, c.experts, c.hidden, c.intermediate, &stage_a, &stage_b);
+                        loaded += 1;
+                    }
+                    if (reader.stats.has_mtp) {
+                        layers[c.layers] = try loadBf16Layer(d, g.backend.stream, &bf16_k.?, reader, "mtp.", 0, c.experts, c.hidden, c.intermediate, &stage_a, &stage_b);
                         loaded += 1;
                     }
                     try g.backend.stream.synchronize();

@@ -22,7 +22,7 @@ pub const PackedPle = enum { scaled_fp8, bf16 };
 pub const SharedExpert = enum { safetensors, tfp6 };
 pub const RoutedFormat = enum { external, safetensors_bf16, safetensors_bf16_fused, safetensors_fp8 };
 pub const Want = struct { role: Role, shape: Shape, recipe: quant.Recipe = .{} };
-pub const Stats = struct { tensors: usize = 0, matrices: usize = 0, packed_ple: PackedPle = .scaled_fp8, shared_expert: SharedExpert = .safetensors, routed: RoutedFormat = .external };
+pub const Stats = struct { tensors: usize = 0, matrices: usize = 0, packed_ple: PackedPle = .scaled_fp8, shared_expert: SharedExpert = .safetensors, routed: RoutedFormat = .external, has_mtp: bool = false };
 
 /// `sink.take(name, want)` receives every required tensor stem. The sink must finish before names are reused.
 pub fn walk(c: *const cfg.Config, ns: Namespace, sink: anytype, p: *cfg.Problem) !void {
@@ -30,6 +30,43 @@ pub fn walk(c: *const cfg.Config, ns: Namespace, sink: anytype, p: *cfg.Problem)
 }
 pub fn walkPacked(c: *const cfg.Config, ns: Namespace, packed_ple: PackedPle, sink: anytype, p: *cfg.Problem) !void {
     return walkLayout(c, ns, packed_ple, .safetensors, sink, p);
+}
+
+pub fn walkMtp(c: *const cfg.Config, shared_expert: SharedExpert, sink: anytype, p: *cfg.Problem) !void {
+    if (c.mtp_layers == 0) return;
+    var w = Walker(@TypeOf(sink)){ .c = c, .sink = sink, .p = p, .packed_ple = .bf16 };
+    try w.raw("mtp", "pre_fc_norm_embedding.weight", .norm, &.{c.hidden});
+    try w.raw("mtp", "pre_fc_norm_hidden.weight", .norm, &.{c.wide()});
+    try w.proj("mtp", "fc_embedding", c.hidden, c.hidden);
+    try w.proj("mtp", "fc_hidden", c.hidden, c.hidden);
+    try w.hc("mtp.hyper_connection_mixer", false);
+    const layer = "mtp.layers.0";
+    for ([_][]const u8{ "attn_hyper_connection", "mlp_hyper_connection" }) |part| {
+        var b: [128]u8 = undefined;
+        try w.hc(try std.fmt.bufPrint(&b, "{s}.{s}", .{ layer, part }), true);
+    }
+    try w.proj(layer, "self_attn.q_proj", 2 * c.heads * c.head_dim, c.hidden);
+    try w.proj(layer, "self_attn.k_proj", c.kv_heads * c.head_dim, c.hidden);
+    try w.proj(layer, "self_attn.v_proj", c.kv_heads * c.head_dim, c.hidden);
+    try w.proj(layer, "self_attn.o_proj", c.hidden, c.heads * c.head_dim);
+    try w.proj(layer, "self_attn.indexer.index_qk_proj", (c.index_heads + 1) * c.index_dim, c.hidden);
+    for ([_][]const u8{ "self_attn.q_norm.weight", "self_attn.k_norm.weight" }) |name|
+        try w.raw(layer, name, .norm, &.{c.head_dim});
+    for ([_][]const u8{ "self_attn.indexer.q_layernorm.weight", "self_attn.indexer.k_layernorm.weight" }) |name|
+        try w.raw(layer, name, .norm, &.{c.index_dim});
+    if (c.experts > 0) {
+        try w.proj(layer, "mlp.gate", c.experts, c.hidden);
+        try w.proj(layer, "mlp.shared_expert_gate", 1, c.hidden);
+        if (shared_expert == .safetensors) {
+            try w.proj(layer, "mlp.shared_expert.gate_proj", c.intermediate, c.hidden);
+            try w.proj(layer, "mlp.shared_expert.up_proj", c.intermediate, c.hidden);
+            try w.proj(layer, "mlp.shared_expert.down_proj", c.hidden, c.intermediate);
+        }
+    } else {
+        try w.proj(layer, "mlp.gate_proj", c.intermediate, c.hidden);
+        try w.proj(layer, "mlp.up_proj", c.intermediate, c.hidden);
+        try w.proj(layer, "mlp.down_proj", c.hidden, c.intermediate);
+    }
 }
 
 pub fn walkLayout(c: *const cfg.Config, ns: Namespace, packed_ple: PackedPle, shared_expert: SharedExpert, sink: anytype, p: *cfg.Problem) !void {
@@ -227,11 +264,19 @@ pub fn admit(a: std.mem.Allocator, c: *const cfg.Config, ns: Namespace, map: st.
 pub fn admitLayout(a: std.mem.Allocator, c: *const cfg.Config, ns: Namespace, map: st.Header, shared_expert: SharedExpert, p: *cfg.Problem) !Stats {
     const packed_ple = try packedPleOf(c, ns, map, p);
     const routed = try routedFormatOf(c, ns, map, p);
-    var sink = HeaderSink{ .a = a, .map = map, .p = p, .stats = .{ .packed_ple = packed_ple, .shared_expert = shared_expert, .routed = routed } };
+    const has_mtp = c.mtp_layers > 0 and c.experts > 0 and routed != .external and
+        map.get("mtp.fc_embedding.weight") != null and
+        map.get("mtp.fc_hidden.weight") != null and
+        map.get("mtp.layers.0.self_attn.q_proj.weight") != null;
+    var sink = HeaderSink{ .a = a, .map = map, .p = p, .stats = .{ .packed_ple = packed_ple, .shared_expert = shared_expert, .routed = routed, .has_mtp = has_mtp } };
     defer sink.used.deinit(a);
     defer sink.projections.deinit(a);
     try walkLayout(c, ns, packed_ple, shared_expert, &sink, p);
     if (routed != .external) try admitSafetensorsExperts(c, ns, routed, &sink);
+    if (has_mtp) {
+        try walkMtp(c, shared_expert, &sink, p);
+        try admitSafetensorsMtpExperts(c, routed, &sink);
+    }
     try c.quant.validateUsed(sink.projections, p);
     for (map.keys()) |name| if (!sink.used.contains(name) and !unread(c, ns, name)) return p.reject(name);
     return sink.stats;
@@ -289,6 +334,42 @@ fn admitSafetensorsExperts(c: *const cfg.Config, ns: Namespace, routed: RoutedFo
                     if (!same(se, .f32, &.{ sn, sk }) and !same(se, .bf16, &.{ sn, sk })) return sink.p.reject(sname);
                     try sink.mark(sname);
                 }
+            }
+        }
+    }
+}
+fn admitSafetensorsMtpExperts(c: *const cfg.Config, routed: RoutedFormat, sink: *HeaderSink) !void {
+    var b: [256]u8 = undefined;
+    if (routed == .safetensors_bf16_fused) {
+        const gu_name = "mtp.layers.0.mlp.experts.gate_up_proj";
+        const gu = sink.map.get(gu_name) orelse return sink.p.reject(gu_name);
+        if (!same(gu, .bf16, &.{ c.experts, 2 * c.intermediate, c.hidden })) return sink.p.reject(gu_name);
+        try sink.mark(gu_name);
+        const dn_name = "mtp.layers.0.mlp.experts.down_proj";
+        const dn = sink.map.get(dn_name) orelse return sink.p.reject(dn_name);
+        if (!same(dn, .bf16, &.{ c.experts, c.hidden, c.intermediate })) return sink.p.reject(dn_name);
+        try sink.mark(dn_name);
+        return;
+    }
+    const wdtype: st.DType = if (routed == .safetensors_fp8) .f8_e4m3 else .bf16;
+    for (0..c.experts) |ex| {
+        const specs = [_]struct { name: []const u8, n: usize, k: usize }{
+            .{ .name = "gate_proj", .n = c.intermediate, .k = c.hidden },
+            .{ .name = "up_proj", .n = c.intermediate, .k = c.hidden },
+            .{ .name = "down_proj", .n = c.hidden, .k = c.intermediate },
+        };
+        for (specs) |sp| {
+            const wname = try std.fmt.bufPrint(&b, "mtp.layers.0.mlp.experts.{d}.{s}.weight", .{ ex, sp.name });
+            const we = sink.map.get(wname) orelse return sink.p.reject(wname);
+            if (!same(we, wdtype, &.{ sp.n, sp.k })) return sink.p.reject(wname);
+            try sink.mark(wname);
+            if (routed == .safetensors_fp8) {
+                const sname = try std.fmt.bufPrint(&b, "mtp.layers.0.mlp.experts.{d}.{s}.weight_scale_inv", .{ ex, sp.name });
+                const se = sink.map.get(sname) orelse return sink.p.reject(sname);
+                const sn = sp.n / 128;
+                const sk = sp.k / 128;
+                if (!same(se, .f32, &.{ sn, sk }) and !same(se, .bf16, &.{ sn, sk })) return sink.p.reject(sname);
+                try sink.mark(sname);
             }
         }
     }

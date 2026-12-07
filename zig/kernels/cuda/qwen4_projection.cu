@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
+#include "common/glue_math.cuh"
 #define TF_INLINE __device__ __forceinline__
 #define TF_DATA
 #define TF_INDEX unsigned long long
@@ -100,6 +101,9 @@ QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r1, 1)
 QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r2, 2)
 QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r3, 3)
 QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r4, 4)
+QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r5, 5)
+QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r6, 6)
+QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r7, 7)
 
 // Cooperative 256-thread (8-warp) BF16 GEMV for small N (e.g. hc_down/up/inject n=4, shared_router n=1, gdn b/a n=32, router n=256).
 // Launches grid=(n, rows), block=256: fills SMs across (col, row) and cuts serial K-loop 8x vs single-warp GEMV.
@@ -143,6 +147,56 @@ extern "C" __global__ void __launch_bounds__(256) tf_qwen4_bf16_gemv_small(
 #pragma unroll
         for (int off = 4; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
         if (lane == 0) out[(size_t)r * n + col] = __float2bfloat16_rn(s);
+    }
+}
+
+// Fused small-N BF16 GEMV + HC low-rank activation (bf16(silu(bf16(y / streams)))).
+extern "C" __global__ void __launch_bounds__(256) tf_qwen4_bf16_gemv_small_hc(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+    unsigned short* __restrict__ out, int n, int k, int streams) {
+    const int col = blockIdx.x;
+    const int r = blockIdx.y;
+    if (col >= n) return;
+    const int k8 = k >> 3;
+    const uint4* xv = reinterpret_cast<const uint4*>(x + (size_t)r * k);
+    const uint4* wv = reinterpret_cast<const uint4*>(w + (size_t)col * k);
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < k8; i += 256) {
+        const uint4 xx = __ldg(xv + i);
+        const uint4 ww = __ldg(wv + i);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xx);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&ww);
+        const float2 xf0 = __bfloat1622float2(x2[0]), wf0 = __bfloat1622float2(w2[0]);
+        const float2 xf1 = __bfloat1622float2(x2[1]), wf1 = __bfloat1622float2(w2[1]);
+        const float2 xf2 = __bfloat1622float2(x2[2]), wf2 = __bfloat1622float2(w2[2]);
+        const float2 xf3 = __bfloat1622float2(x2[3]), wf3 = __bfloat1622float2(w2[3]);
+        acc = __fmaf_rn(xf0.x, wf0.x, acc);
+        acc = __fmaf_rn(xf0.y, wf0.y, acc);
+        acc = __fmaf_rn(xf1.x, wf1.x, acc);
+        acc = __fmaf_rn(xf1.y, wf1.y, acc);
+        acc = __fmaf_rn(xf2.x, wf2.x, acc);
+        acc = __fmaf_rn(xf2.y, wf2.y, acc);
+        acc = __fmaf_rn(xf3.x, wf3.x, acc);
+        acc = __fmaf_rn(xf3.y, wf3.y, acc);
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    __shared__ float ws[8];
+    if (lane == 0) ws[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        float s = lane < 8 ? ws[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0) {
+            const unsigned short raw_bits = __bfloat16_as_ushort(__float2bfloat16_rn(s));
+            const float divided = tf_wo_bf(tf_wo_round(tf_wo_bf(raw_bits) / float(streams)));
+            const float e = tf_glue::tf_exp(-fabsf(divided));
+            const float act = __fdiv_rn(divided < 0 ? __fmul_rn(divided, e) : divided, __fadd_rn(1.0f, e));
+            out[(size_t)r * n + col] = tf_wo_round(act);
+        }
     }
 }
 

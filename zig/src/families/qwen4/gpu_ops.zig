@@ -19,6 +19,9 @@ pub fn Ops(comptime G: type) type {
         layer_mark: usize = 0,
         preloaded_embed: ?Tensor = null,
         preloaded_ple: ?Tensor = null,
+        pre_readout: ?Tensor = null,
+        down_preactivated: bool = false,
+        inject_raw: bool = false,
         trace: ?@import("node_trace.zig").Sink(B) = null,
         trace_layer: ?usize = null,
         trace_scope: []const u8 = "",
@@ -84,6 +87,15 @@ pub fn Ops(comptime G: type) type {
         }
         pub fn hcProject(o: *Self, layer: usize, b: graph.Boundary, p: graph.Projection, x: Tensor) !Tensor {
             const h = o.hc(layer, b);
+            if (p == .down and o.trace == null) {
+                if (@hasDecl(G, "projectHcDown")) {
+                    const y = try o.take(x.rows, @intCast(h.down.params.n));
+                    if (try o.gpu.projectHcDown(h.down, x, y, o.model.c.streams)) {
+                        o.down_preactivated = true;
+                        return y;
+                    }
+                }
+            }
             const out = try o.project(switch (p) {
                 .down => h.down,
                 .up => h.up,
@@ -94,9 +106,18 @@ pub fn Ops(comptime G: type) type {
             return out;
         }
         pub fn hcActivate(o: *Self, x: Tensor, streams: usize) !Tensor {
+            if (o.down_preactivated) {
+                o.down_preactivated = false;
+                return x;
+            }
             return o.activate(x, streams, false);
         }
         pub fn hcInjection(o: *Self, x: Tensor, streams: usize) !Tensor {
+            if (o.trace == null and @hasDecl(G, "canFuseWriteback") and o.gpu.canFuseWriteback()) {
+                o.inject_raw = true;
+                return x;
+            }
+            o.inject_raw = false;
             return o.activate(x, streams, true);
         }
         fn activate(o: *Self, x: Tensor, streams: usize, injection: bool) !Tensor {
@@ -116,6 +137,14 @@ pub fn Ops(comptime G: type) type {
         }
         pub fn writeback(o: *Self, h: Tensor, branch: Tensor, injection: Tensor) !Tensor {
             // The residual is the only live input after its boundary, so this is the declared exact in-place view.
+            if (o.inject_raw) {
+                o.inject_raw = false;
+                if (@hasDecl(G, "writebackFused")) {
+                    try o.gpu.writebackFused(h, branch, injection, h);
+                    try o.note(o.trace_layer, o.trace_scope, "residual", h);
+                    return h;
+                }
+            }
             try o.gpu.writeback(h, branch, injection, h);
             try o.note(o.trace_layer, o.trace_scope, "residual", h);
             return h;
@@ -205,14 +234,17 @@ pub fn Ops(comptime G: type) type {
             try o.note(layer, "self_attn", "projections", input);
             const out = try o.take(x.rows, o.model.c.heads * o.model.c.head_dim);
             if (@hasDecl(@TypeOf(state.*), "segments")) {
-                var off: usize = 0;
-                for (state.segments(), 0..) |seg, seg_idx| {
-                    const n = seg.tokens.len;
-                    if (@hasDecl(G, "indexedAt"))
-                        try o.gpu.indexedAt(o.scratch, w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n), seg_idx)
-                    else
-                        try o.gpu.indexed(o.scratch, w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n));
-                    off += n;
+                const batched = if (@hasDecl(G, "indexedBatch")) try o.gpu.indexedBatch(o.scratch, w, state.segments(), layer, input, out) else false;
+                if (!batched) {
+                    var off: usize = 0;
+                    for (state.segments(), 0..) |seg, seg_idx| {
+                        const n = seg.tokens.len;
+                        if (@hasDecl(G, "indexedAt"))
+                            try o.gpu.indexedAt(o.scratch, w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n), seg_idx)
+                        else
+                            try o.gpu.indexed(o.scratch, w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n));
+                        off += n;
+                    }
                 }
             } else try o.gpu.indexed(o.scratch, w, state, layer, input, out);
             try state.captured(layer);
@@ -278,6 +310,9 @@ pub fn Ops(comptime G: type) type {
                     try o.model.weights.lookup(w.table, id, buf[r * c.ple_dim + j * width ..][0..width], o.problem);
                 }
             }
+        }
+        pub fn beforeReadout(o: *Self, h: Tensor) !void {
+            o.pre_readout = h;
         }
         pub fn head(o: *Self, x: Tensor) !Tensor {
             const y = try o.project(o.model.head, x);

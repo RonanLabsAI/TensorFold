@@ -34,6 +34,7 @@ pub const Geometry = struct {
 };
 pub const Call = struct { rows: usize, start: usize, capacity: usize, eps: f32, gate: bool = true };
 const shared: u32 = (16 + 32) * (256 + 8) * 2 + 16 * (32 + 8) * 2;
+const shared_lanes: u32 = (16 + 2 * 2 * 32) * (256 + 8) * 2 + 16 * (32 + 8) * 2;
 pub const Sizes = struct { bytes: [23]usize, score_stride: usize, chunks: usize };
 fn mul(values: []const usize) !usize {
     var n: usize = 1;
@@ -65,9 +66,11 @@ pub fn Kernels(comptime cuda: type) type {
         const Self = @This();
         pub const View = struct { buffer: *const cuda.DeviceBuffer, offset: usize = 0, len: usize };
         pub const names = [_][:0]const u8{ "fn_attn_prep", "fn_qsa_pool", "fn_qsa_scores", "fn_qsa_select", "fn_attn_chunks_one", "fn_attn_merge", "fn_attn_gate" };
+        pub const lanes_names = [_][:0]const u8{ "fn_attn_prep_lanes", "fn_qsa_pool_lanes", "fn_qsa_scores_lanes", "fn_qsa_select_lanes", "fn_attn_chunks_lanes", "fn_attn_merge_lanes" };
         attention: cuda.Module,
         batch: cuda.Module,
         f: [names.len]cuda.Function = undefined,
+        fl: ?[lanes_names.len]cuda.Function = null,
         pub fn load(d: *const cuda.Driver, attention: []const u8, batch: []const u8) !Self {
             var a = try cuda.Module.load(d, attention);
             errdefer a.unload();
@@ -80,6 +83,20 @@ pub fn Kernels(comptime cuda: type) type {
                 if (try out.f[i].attribute(.max_threads_per_block) < n) return error.Qwen4AttentionThreads;
             }
             try out.f[4].allowDynamicShared(shared);
+            var lf: [lanes_names.len]cuda.Function = undefined;
+            var ok = true;
+            for (lanes_names, 0..) |name, i| {
+                lf[i] = (if (i == 3) b else a).function(name) catch {
+                    ok = false;
+                    break;
+                };
+            }
+            if (ok) {
+                lf[4].allowDynamicShared(shared_lanes) catch {
+                    ok = false;
+                };
+            }
+            if (ok) out.fl = lf;
             return out;
         }
         pub fn close(k: *Self, s: cuda.Stream) !void {
@@ -151,6 +168,68 @@ pub fn Kernels(comptime cuda: type) type {
             ptrs(&a, &.{ pointers[20], pointers[0], pointers[21], pointers[22] });
             ints(&a, &.{ g.projectionWidth(), g.heads });
             try k.go(s, 6, .{ p.rows, (g.heads * 256 + 255) / 256, 1 }, 256, &a);
+        }
+        pub fn encodeLanes(
+            k: *const Self,
+            s: cuda.Stream,
+            g: Geometry,
+            rows: usize,
+            lanes: usize,
+            max_rows: usize,
+            capacity: usize,
+            eps: f32,
+            lp: u64,
+            li: u64,
+            proj: u64,
+            qn: u64,
+            kn: u64,
+            iqn: u64,
+            ikn: u64,
+            inv: u64,
+            q: u64,
+            iq: u64,
+            scores: u64,
+            ids: u64,
+            nkr: u64,
+            spr: u64,
+            po: u64,
+            pm: u64,
+            pl: u64,
+            out: u64,
+        ) !void {
+            const lf = k.fl orelse return error.Qwen4AttentionShape;
+            const nb = @max(@as(usize, 1), capacity / g.ratio);
+            const limit = try std.math.add(usize, try std.math.mul(usize, g.top, g.ratio), g.ratio - 1);
+            const chunks = (try std.math.add(usize, @min(capacity, limit), 511)) / 512;
+            const idw = try g.ids();
+            var a: cuda.Args = .{};
+            ptrs(&a, &.{ proj, lp, li, qn, kn, iqn, inv, q, iq });
+            a.add(eps);
+            ints(&a, &.{ g.projectionWidth(), g.heads, g.kv, g.index_heads, g.index_dim, g.rotary / 2 });
+            try cuda.launch.launch(lf[0], .{ .grid = .{ .x = @intCast(rows), .y = @intCast(g.heads + g.kv + g.index_heads + 1), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+            a = .{};
+            ptrs(&a, &.{ lp, li, ikn, inv });
+            a.add(eps);
+            ints(&a, &.{ g.index_dim, g.rotary / 2, g.ratio });
+            try cuda.launch.launch(lf[1], .{ .grid = .{ .x = @intCast(max_rows / g.ratio + 2), .y = @intCast(lanes), .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+            a = .{};
+            ptrs(&a, &.{ iq, lp, li, scores });
+            ints(&a, &.{ nb, g.ratio, g.top });
+            try cuda.launch.launch(lf[2], .{ .grid = .{ .x = @intCast((max_rows + 7) / 8), .y = @intCast((nb + 255) / 256), .z = @intCast(lanes) }, .block = .{ .x = 256 } }, s, &a);
+            a = .{};
+            ptrs(&a, &.{ scores, li, ids, nkr, spr });
+            ints(&a, &.{ nb, idw, g.top, g.ratio });
+            try cuda.launch.launch(lf[3], .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 1024 } }, s, &a);
+            a = .{};
+            ptrs(&a, &.{ q, lp, li, po, pm, pl, ids, nkr, spr });
+            ints(&a, &.{ g.heads, g.kv, g.heads / g.kv, 512, chunks });
+            a.add(@as(f32, 0.0625));
+            ints(&a, &.{ idw, 1 });
+            try cuda.launch.launch(lf[4], .{ .grid = .{ .x = @intCast(rows), .y = @intCast(g.kv), .z = @intCast(chunks) }, .block = .{ .x = 128 }, .shared = shared_lanes }, s, &a);
+            a = .{};
+            ptrs(&a, &.{ po, pm, pl, li, out, nkr, spr });
+            ints(&a, &.{ g.heads, g.kv, g.heads / g.kv, 512, chunks, 1 });
+            try cuda.launch.launch(lf[5], .{ .grid = .{ .x = @intCast(rows), .y = @intCast(g.heads), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
         }
     };
 }

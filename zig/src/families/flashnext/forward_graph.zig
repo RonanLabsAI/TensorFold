@@ -39,6 +39,7 @@ pub fn forward(o: anytype, g: Geometry, state: anytype, tokens: []const u32) !@T
         h = try o.writeback(h, y, mlp.injection.?);
         if (@hasDecl(@TypeOf(o.*), "finishLayer")) try o.finishLayer(h);
     }
+    if (@hasDecl(@TypeOf(o.*), "beforeReadout")) try o.beforeReadout(h);
     const readout = try hyper(o, g, 0, .readout, h, false);
     const logits = try o.head(readout.mixed);
     try state.advanced(tokens);
