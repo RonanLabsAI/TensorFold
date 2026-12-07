@@ -302,17 +302,35 @@ pub const Fp8Experts = struct {
             "_ZN14tf_fp8_experts15fp8_expert_fastILi1ELi0ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
             "_ZN14tf_fp8_experts15fp8_expert_fastILi1ELi3ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi",
         };
+        pub const fast_up_w1 = "_ZN14tf_fp8_experts15fp8_expert_fastILi2ELi2ELi1EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi";
+        pub const fast_up_sk4 = "tf_fp8_expert_fast_up_sk4";
     };
 
     /// The decode form's sm_103 copies and the blocks they may hold (TF_SM103_EXPERTS).
-    pub const Fast = struct { fns: [3]Function, resident: [3]usize };
+    pub const Fast = struct {
+        fns: [3]Function,
+        resident: [3]usize,
+        up_w1: ?Function = null,
+        up_w1_resident: usize = 0,
+        up_sk4: ?Function = null,
+        up_sk4_resident: usize = 0,
+        sms: usize = 0,
+    };
 
     fn resolveFast(mod: Module, sms: usize) !Fast {
-        var x: Fast = .{ .fns = undefined, .resident = undefined };
+        var x: Fast = .{ .fns = undefined, .resident = undefined, .sms = sms };
         for (symbols.fast, &x.fns, &x.resident) |name, *f, *r| {
             f.* = try sm103Function(mod, name);
             r.* = @max(1, try f.occupancy(128, 0)) * sms;
         }
+        if (sm103Function(mod, symbols.fast_up_w1)) |w1| {
+            x.up_w1 = w1;
+            x.up_w1_resident = @max(1, try w1.occupancy(32, 0)) * sms;
+        } else |_| {}
+        if (sm103Function(mod, symbols.fast_up_sk4)) |sk4| {
+            x.up_sk4 = sk4;
+            x.up_sk4_resident = @max(1, try sk4.occupancy(128, 0)) * sms;
+        } else |_| {}
         return x;
     }
 
@@ -336,6 +354,14 @@ pub const Fp8Experts = struct {
 
     /// One call of fp8/experts.py's _run on a plan of at most `items` items.
     pub fn run(e: *const Fp8Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, prompt: bool, out: u64, items: usize, skip: i32) !void {
+        return e.runOpts(s, epi, in, l, p, prompt, out, items, skip, false);
+    }
+
+    pub fn runSplitK(e: *const Fp8Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, prompt: bool, out: u64, items: usize, skip: i32, split_k: bool) !void {
+        return e.runOpts(s, epi, in, l, p, prompt, out, items, skip, split_k);
+    }
+
+    fn runOpts(e: *const Fp8Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, prompt: bool, out: u64, items: usize, skip: i32, split_k: bool) !void {
         const gate = epi == .up;
         const kg = (if (gate) l.dims else l.width) / 32;
         const nb = (if (gate) l.width else l.dims) / cols;
@@ -344,8 +370,10 @@ pub const Fp8Experts = struct {
         const ei: usize = @backingInt(epi);
         // decode rows take the sm_103 copy where the image has it: the same tiles and sums
         const fast: ?*const Fast = if (prompt) null else e.fast.get();
-        const resident = if (fast) |x| x.resident[ei] else e.resident[pi][ei];
-        const grid: usize = if (prompt) @min(items * (nb / @as(usize, if (gate) 2 else 4)), resident) else @min((items * nb + 3) / 4, resident);
+        const use_sk4 = split_k and gate and fast != null and fast.?.up_sk4 != null and kg % 16 == 0 and kg >= 32;
+        const use_w1 = !use_sk4 and gate and fast != null and fast.?.up_w1 != null and items * nb <= fast.?.sms * 2;
+        const resident = if (use_sk4) fast.?.up_sk4_resident else if (use_w1) fast.?.up_w1_resident else if (fast) |x| x.resident[ei] else e.resident[pi][ei];
+        const grid: usize = if (prompt) @min(items * (nb / @as(usize, if (gate) 2 else 4)), resident) else if (use_sk4 or use_w1) @min(items * nb, resident) else @min((items * nb + 3) / 4, resident);
         if (grid < 1) return;
         var a: launch_.Args = .{};
         a.add(in.x);
@@ -359,8 +387,9 @@ pub const Fp8Experts = struct {
         a.add(@as(i32, @intCast(n)));
         a.add(if (gate) l.limit else @as(f32, 0.0));
         a.add(skip);
-        const f = if (fast) |x| x.fns[ei] else e.fns[pi][ei];
-        try launch_.launch(f, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &a);
+        const f = if (use_sk4) fast.?.up_sk4.? else if (use_w1) fast.?.up_w1.? else if (fast) |x| x.fns[ei] else e.fns[pi][ei];
+        const block_x: u32 = if (use_w1) 32 else 128;
+        try launch_.launch(f, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = block_x, .y = 1, .z = 1 } }, s, &a);
     }
 
     /// e4m3 [n, k] of one expert as int32 [n/32][k/32][32][2][4]: lane (gq, t)'s half h, tile j (fp8/experts.py pack).

@@ -16,6 +16,7 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
         buffers: usize = 0,
         draws: C.sample.Draws = undefined,
         greedy: C.Function = undefined,
+        greedy_threads: u32 = 256,
         mask: C.Function = undefined,
         pub fn bytes(vocab: usize, rows: usize, streams: usize) !usize {
             if (vocab == 0 or rows == 0 or rows > 128 or streams == 0 or streams > 128 or rows > std.math.maxInt(i32) / vocab) return error.Qwen4DrawShape;
@@ -35,7 +36,9 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
             if (out.draws.draw_rows_fn == null) return error.Qwen4DrawRowsMissing;
             out.mask = try out.sample.function("tf_grammar_mask");
             out.greedy = try out.argmax.function("tf_argmax_rows_i32_kernel");
-            if (try out.mask.attribute(.max_threads_per_block) < 256 or try out.greedy.attribute(.max_threads_per_block) < 256 or try out.draws.draw_rows_fn.?.attribute(.max_threads_per_block) < 1024) return error.Qwen4DrawThreads;
+            const greedy_max = try out.greedy.attribute(.max_threads_per_block);
+            if (try out.mask.attribute(.max_threads_per_block) < 256 or greedy_max < 256 or try out.draws.draw_rows_fn.?.attribute(.max_threads_per_block) < 1024) return error.Qwen4DrawThreads;
+            out.greedy_threads = if (greedy_max >= 1024) 1024 else 256;
             out.meta = try b.allocate(rows * (@sizeOf(C.sample.Rule) + 4 + out.words * 4));
             out.buffers = 1;
             out.output = try b.allocate((rows + streams) * 4);
@@ -91,7 +94,7 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
                 args.add(@as(i64, @intCast(d.vocab)));
                 args.add(@as(i64, @intCast(d.vocab)));
                 args.add(@as(i32, 0));
-                try C.launch.launch(d.greedy, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
+                try C.launch.launch(d.greedy, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = d.greedy_threads } }, d.backend.stream, &args);
             }
         }
         pub fn read(d: *Self, offset: usize, out: []u32) !void {

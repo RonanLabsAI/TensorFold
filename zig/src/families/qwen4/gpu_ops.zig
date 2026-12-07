@@ -17,6 +17,8 @@ pub fn Ops(comptime G: type) type {
         problem: *cfg.Problem,
         hidden: ?Tensor = null,
         layer_mark: usize = 0,
+        preloaded_embed: ?Tensor = null,
+        preloaded_ple: ?Tensor = null,
         trace: ?@import("node_trace.zig").Sink(B) = null,
         trace_layer: ?usize = null,
         trace_scope: []const u8 = "",
@@ -42,13 +44,21 @@ pub fn Ops(comptime G: type) type {
             return y;
         }
         pub fn embed(o: *Self, tokens: []const u32, hidden: usize, streams: usize) !Tensor {
-            const h = try o.take(tokens.len, hidden * streams);
-            const row = try o.host.alloc(u16, hidden);
-            defer o.host.free(row);
-            for (tokens, 0..) |token, r| {
-                try o.model.weights.lookup(o.model.embedding, token, row, o.problem);
-                for (0..streams) |s| try o.scratch.backend.write(h.buffer, h.offset + (r * streams + s) * hidden * 2, std.mem.sliceAsBytes(row));
-            }
+            const h = if (o.preloaded_embed) |pre| blk: {
+                if (pre.rows != tokens.len or pre.width != hidden * streams or pre.kind != .bf16) return error.Qwen4ProjectionShape;
+                break :blk pre;
+            } else blk: {
+                const t = try o.take(tokens.len, hidden * streams);
+                const buf = try o.host.alloc(u16, tokens.len * streams * hidden);
+                defer o.host.free(buf);
+                for (tokens, 0..) |token, r| {
+                    const dst0 = buf[r * streams * hidden ..][0..hidden];
+                    try o.model.weights.lookup(o.model.embedding, token, dst0, o.problem);
+                    for (1..streams) |s| @memcpy(buf[(r * streams + s) * hidden ..][0..hidden], dst0);
+                }
+                try o.scratch.backend.write(t.buffer, t.offset, std.mem.sliceAsBytes(buf));
+                break :blk t;
+            };
             try o.note(null, "", "embed", h);
             o.hidden = h;
             o.layer_mark = o.scratch.used;
@@ -136,10 +146,27 @@ pub fn Ops(comptime G: type) type {
             const mark = o.scratch.used;
             var col: usize = 0;
             for (matrices) |m| {
-                const y = try o.project(m, x);
-                for (0..x.rows) |r| try o.scratch.backend.copy(out.buffer, out.offset + (r * width + col) * 2, y.buffer, y.offset + r * y.width * 2, y.width * 2);
-                col += y.width;
-                try o.scratch.rewind(mark);
+                const n: usize = @intCast(m.params.n);
+                if (x.rows == 1) {
+                    if (x.width != m.params.k or x.kind != .bf16) return error.Qwen4ProjectionShape;
+                    const dst: Tensor = .{
+                        .buffer = out.buffer,
+                        .offset = out.offset + col * 2,
+                        .rows = 1,
+                        .width = n,
+                        .kind = .bf16,
+                        .allocation_bytes = n * 2,
+                    };
+                    try o.gpu.project(m, x, dst);
+                } else {
+                    const y = try o.project(m, x);
+                    const packed_gpu = if (@hasDecl(G, "packCols")) try o.gpu.packCols(y, out, col) else false;
+                    if (!packed_gpu) {
+                        for (0..x.rows) |r| try o.scratch.backend.copy(out.buffer, out.offset + (r * width + col) * 2, y.buffer, y.offset + r * y.width * 2, y.width * 2);
+                    }
+                    try o.scratch.rewind(mark);
+                }
+                col += n;
             }
             return out;
         }
@@ -153,11 +180,14 @@ pub fn Ops(comptime G: type) type {
             const out = try o.take(x.rows, o.model.c.valueWidth());
             const sums = try o.scratch.take(x.rows, o.model.c.valueWidth() / 32, .f32);
             if (@hasDecl(@TypeOf(state.*), "segments")) {
-                var off: usize = 0;
-                for (state.segments()) |seg| {
-                    const n = seg.tokens.len;
-                    try o.gpu.delta(w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n), try sums.subRows(off, n));
-                    off += n;
+                const batched = if (@hasDecl(G, "deltaBatch")) try o.gpu.deltaBatch(w, state.segments(), layer, input, out, sums) else false;
+                if (!batched) {
+                    var off: usize = 0;
+                    for (state.segments()) |seg| {
+                        const n = seg.tokens.len;
+                        try o.gpu.delta(w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n), try sums.subRows(off, n));
+                        off += n;
+                    }
                 }
             } else try o.gpu.delta(w, state, layer, input, out, sums);
             try state.captured(layer);
@@ -176,9 +206,12 @@ pub fn Ops(comptime G: type) type {
             const out = try o.take(x.rows, o.model.c.heads * o.model.c.head_dim);
             if (@hasDecl(@TypeOf(state.*), "segments")) {
                 var off: usize = 0;
-                for (state.segments()) |seg| {
+                for (state.segments(), 0..) |seg, seg_idx| {
                     const n = seg.tokens.len;
-                    try o.gpu.indexed(o.scratch, w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n));
+                    if (@hasDecl(G, "indexedAt"))
+                        try o.gpu.indexedAt(o.scratch, w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n), seg_idx)
+                    else
+                        try o.gpu.indexed(o.scratch, w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n));
                     off += n;
                 }
             } else try o.gpu.indexed(o.scratch, w, state, layer, input, out);
@@ -191,14 +224,20 @@ pub fn Ops(comptime G: type) type {
         pub fn ple(o: *Self, layer: usize, state: anytype, tokens: []const u32, h: Tensor) !Tensor {
             const w = o.model.layers[layer].ple orelse return error.Qwen4PleMissing;
             const c = o.model.c;
-            const embedding = try o.take(tokens.len, c.ple_dim);
-            if (@hasDecl(@TypeOf(state.*), "segments")) {
-                var off: usize = 0;
-                for (state.segments()) |seg| {
-                    try o.lexicalRows(w, seg.state.history(), seg.tokens, embedding, off);
-                    off += seg.tokens.len;
-                }
-            } else try o.lexicalRows(w, state.history(), tokens, embedding, 0);
+            const embedding = if (o.preloaded_ple) |pre| pre else blk: {
+                const emb = try o.take(tokens.len, c.ple_dim);
+                const buf = try o.host.alloc(u16, tokens.len * c.ple_dim);
+                defer o.host.free(buf);
+                if (@hasDecl(@TypeOf(state.*), "segments")) {
+                    var off: usize = 0;
+                    for (state.segments()) |seg| {
+                        try o.fillLexicalRows(w, seg.state.history(), seg.tokens, buf[off * c.ple_dim ..][0 .. seg.tokens.len * c.ple_dim]);
+                        off += seg.tokens.len;
+                    }
+                } else try o.fillLexicalRows(w, state.history(), tokens, buf);
+                try o.scratch.backend.write(emb.buffer, emb.offset, std.mem.sliceAsBytes(buf));
+                break :blk emb;
+            };
             try o.note(layer, "ple", "embedding", embedding);
             const projections = try o.pack(embedding, &.{ w.key, w.value });
             try o.note(layer, "ple", "projections", projections);
@@ -222,7 +261,7 @@ pub fn Ops(comptime G: type) type {
             try o.note(layer, "ple", "residual", h);
             return h;
         }
-        fn lexicalRows(o: *Self, w: Model.Ple, history: []const u32, tokens: []const u32, embedding: Tensor, offset: usize) !void {
+        pub fn fillLexicalRows(o: *Self, w: Model.Ple, history: []const u32, tokens: []const u32, buf: []u16) !void {
             const c = o.model.c;
             const heads = (c.ngram - 1) * c.ngram_heads;
             const width = c.ple_dim / heads;
@@ -233,13 +272,10 @@ pub fn Ops(comptime G: type) type {
             @memset(tail, @intCast(c.ple_eos));
             const kept = @min(tail.len, history.len);
             @memcpy(tail[tail.len - kept ..], history[history.len - kept ..]);
-            const row = try o.host.alloc(u16, width);
-            defer o.host.free(row);
             for (tokens, 0..) |token, r| {
                 try w.policy.step(tail, token, ids);
                 for (ids, 0..) |id, j| {
-                    try o.model.weights.lookup(w.table, id, row, o.problem);
-                    try o.scratch.backend.write(embedding.buffer, embedding.offset + ((r + offset) * c.ple_dim + j * width) * 2, std.mem.sliceAsBytes(row));
+                    try o.model.weights.lookup(w.table, id, buf[r * c.ple_dim + j * width ..][0..width], o.problem);
                 }
             }
         }

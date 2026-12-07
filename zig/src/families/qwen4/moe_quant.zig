@@ -26,13 +26,16 @@ pub fn fileError(p: *cfg.Problem, file: []const u8, cause: anyerror) anyerror {
 
 pub fn matches(a: std.mem.Allocator, io: std.Io, dir: []const u8, tag: []const u8) bool {
     if (!std.mem.eql(u8, tag, "qwen4_exp")) return false;
-    const shard = std.fs.path.join(a, &.{ dir, "moe_L00.tffp5" }) catch return false;
-    defer a.free(shard);
-    std.Io.Dir.cwd().access(io, shard, .{}) catch {
-        const path = std.fs.path.join(a, &.{ dir, tables }) catch return false;
-        defer a.free(path);
-        std.Io.Dir.cwd().access(io, path, .{}) catch return false;
-    };
+    var has_files = false;
+    for ([_][]const u8{ "moe_L00.tffp5", tables, "model.safetensors.index.json", "model.safetensors" }) |cand| {
+        const p = std.fs.path.join(a, &.{ dir, cand }) catch continue;
+        defer a.free(p);
+        if (std.Io.Dir.cwd().access(io, p, .{})) |_| {
+            has_files = true;
+            break;
+        } else |_| {}
+    }
+    if (!has_files) return false;
     const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return false;
     defer a.free(path);
     const config_text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return false;

@@ -249,6 +249,8 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_NEMO_PAR_SHARED", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (1 overlaps Nemotron shared expert on side stream; default 1)" },
     .{ .name = "TF_NEMO_FUSE", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (1 uses float4 vectorized Nemotron latent glue; default 1)" },
     .{ .name = "TF_NEMO_GB300_BATCH", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (1 batches up to 16 streams with or without drafts on GB300; default 1)" },
+    .{ .name = "TF_QWEN4_FAST_BF16", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (0 restores reference scalar BF16 Qwen4 projections; default 1 uses vectorized BF16 GEMV + cuBLASLt)" },
+    .{ .name = "TF_QWEN4_GRAPHS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (0 disables Qwen4 single-token decode CUDA Graphs; default 1 enables LRU graph replay)" },
     .{ .name = "TF_GLM_HOST_CACHE", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
     .{ .name = "TF_GLM_VISION_HOST", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
     .{ .name = "TF_GLM_VISION_FUSED", .scope = .glm, .kind = .flag, .forms = "0 or 1" },

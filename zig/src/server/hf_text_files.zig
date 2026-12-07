@@ -49,6 +49,7 @@ pub fn openTextTokenizer(io: std.Io, a: Allocator, gpa: Allocator, lookup_dir: [
     var path: []const u8 = model_dir;
     if (openTokenizer(io, a, gpa, lookup_dir, &path)) |tok| return .{ .tok = tok } else |e| {
         if ((e == error.FileNotFound or e == error.UnsupportedModel) and qwen4_assets.family(probe)) {
+            if (try openCompatTokenizer(io, a, gpa, model_dir)) |compat| return compat;
             const bundle = qwen4_assets.load(a, io, model_dir) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 problem.* = try std.fmt.allocPrint(pa, "cannot load pinned Qwen4 Ultra release tokenizer assets ({s})", .{@errorName(err)});
@@ -59,6 +60,20 @@ pub fn openTextTokenizer(io: std.Io, a: Allocator, gpa: Allocator, lookup_dir: [
         problem.* = try std.fmt.allocPrint(pa, "cannot read {s}/tokenizer.json ({s})", .{ path, @errorName(e) });
         return error.Load;
     }
+}
+
+fn openCompatTokenizer(io: std.Io, a: Allocator, gpa: Allocator, model_dir: []const u8) !?Opened {
+    const json_path = try std.fs.path.join(a, &.{ model_dir, "tokenizer-compat", "tokenizer.json" });
+    const json = std.Io.Dir.cwd().readFileAlloc(io, json_path, a, .limited(32 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    const jinja_path = try std.fs.path.join(a, &.{ model_dir, "tokenizer-compat", "chat_template.jinja" });
+    const jinja = std.Io.Dir.cwd().readFileAlloc(io, jinja_path, a, .limited(2 << 20)) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => return err,
+    };
+    return .{ .tok = try tokenizer.parse(gpa, json), .release = .{ .json = json, .jinja = jinja } };
 }
 
 /// Every ``*_token`` string (or ``{"content": ...}``) in tokenizer_config.json, as apply_chat_template passes them.

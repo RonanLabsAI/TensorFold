@@ -229,10 +229,28 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 l: *Self,
                 windows: []const be.Window,
                 pub fn encode(c: @This(), _: *E.Gpu, x: E.Tensor, _: []const E.Segment) !void {
+                    var i: usize = 0;
                     var off: usize = 0;
-                    for (c.windows) |w| {
-                        try c.l.d.draw(try x.subRows(off, w.rows()), off * 4, w.positions, w.stream.sampling, w.masks);
-                        off += w.rows();
+                    while (i < c.windows.len) {
+                        const w = c.windows[i];
+                        if (w.masks.len == 0 and w.stream.sampling == null) {
+                            var run_rows: usize = 0;
+                            var pos_buf: [128]u64 = undefined;
+                            var j = i;
+                            while (j < c.windows.len and c.windows[j].masks.len == 0 and c.windows[j].stream.sampling == null) : (j += 1) {
+                                const wr = c.windows[j].rows();
+                                if (run_rows + wr > pos_buf.len) break;
+                                @memcpy(pos_buf[run_rows..][0..wr], c.windows[j].positions);
+                                run_rows += wr;
+                            }
+                            try c.l.d.draw(try x.subRows(off, run_rows), off * 4, pos_buf[0..run_rows], null, &.{});
+                            off += run_rows;
+                            i = j;
+                        } else {
+                            try c.l.d.draw(try x.subRows(off, w.rows()), off * 4, w.positions, w.stream.sampling, w.masks);
+                            off += w.rows();
+                            i += 1;
+                        }
                     }
                 }
             };

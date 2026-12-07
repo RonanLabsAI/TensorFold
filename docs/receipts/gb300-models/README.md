@@ -2,11 +2,11 @@
 
 > Built on Ash Hart's [TensorFold](https://github.com/RonanLabsAI/TensorFold) (Apache-2.0) by **RonanLabs** on dual DGX Station GB300 workstations (`2× NVIDIA GB300 sm_103a` + `2× NVIDIA RTX PRO 6000 Blackwell sm_120`, `692.6 GiB` total VRAM, dual-rail 800 Gb/s RoCE v2 RDMA).
 >
-> **Fleet v2 (`ronanlabs/gb300-fleet-v2`):** Unified `sm_103a` Swap-AB FP8/NVFP4/QMMF/Prompt16/Scaled-MXFP4 kernels + Nemotron `MAXSEG=16` & LRU Shared CUDA Graphs + Auto-ON GB300 defaults (**zero GB300 tuning overrides required**), verified across **15 frontier models** with **100% SHA-256 bit-exact parity**.
+> **Fleet v2 (`ronanlabs/gb300-fleet-v2`):** Unified `sm_103a` Swap-AB FP8/NVFP4/QMMF/Prompt16/Scaled-MXFP4 kernels + Nemotron `MAXSEG=16` & LRU Shared CUDA Graphs + native **Qwen4-35B-A3B** (Full BF16 & Official FP8) CUDA Turbo & Decode Graphs + Auto-ON GB300 defaults (**zero GB300 tuning overrides required**), verified across **17 frontier models**.
 
 ---
 
-## Verified Model Matrix (15 Models Live on GB300 Fleet v2)
+## Verified Model Matrix (17 Models Live on GB300 Fleet v2)
 
 | Model | Params / Format | Placement | Peak C1 (tok/s) | Peak Batch (tok/s) | Parity / Determinism | Recipe & Receipts |
 | :--- | :--- | :--- | ---: | ---: | :--- | :--- |
@@ -21,6 +21,8 @@
 | **Nemotron-3.5-Super-VL-120B** | 120B-A12B VL MoE (`NVFP4`, `--vision` + MTP) | `1× GB300` (Fleet v2 zero overrides) | **530.8** math / **420.7** code (**+30–34%**) | **1,280.8** (C16, **+60.3%**) / **1,044.2** (C8) | 100% SHA-256 (`v2 D1 == D0 == v1`) | [nemotron-3.5-nvfp4.md](nemotron-3.5-nvfp4.md) |
 | **Nemotron-3.5-Bolt-74B** | 74B-A9B MoE (`24GB` + MTP) | `1× GB300` (Fleet v2 zero overrides) | **200.9** code / **187.9** chat / **180.1** math | **1,391.5** (C16 D0, **+59.5%**) / **1,389.7** (C16 D1) | 100% SHA-256 (`D1 == D0 == repeat`) | [nemotron-3.5-nvfp4.md](nemotron-3.5-nvfp4.md) |
 | **Nemotron-3.5-Lightning-30B** *(NEW)* | 30B-A3B MoE (`NVFP4` + Affine4 MTP) | `1× GB300` (Fleet v2 zero overrides) | **980.2** math / **788.3** chat / **788.0** code | **3,038.6** (C16 D0) / **2,917.2** (C16 D1) | 100% SHA-256 (`D1 == D0 == repeat`) | [nemotron-3.5-nvfp4.md](nemotron-3.5-nvfp4.md) |
+| **Qwen4-35B-A3B** *(Full BF16, NEW)* | 35B-A3B Hybrid MoE (`BF16`, `106 GiB`, `1M` ctx) | `1× GB300` (`94.2 GiB` VRAM, `13.1 s` load, zero overrides) | **178.7** code (`180.1` pk) / **170.2** chat (**`6.5×`**) | **899.6** (C16, `901.2` pk, **`7.4×`**) / **634.9** (C8) / **425.6** (C4) | 100% SHA-256 (`Graphs=1 == 0 == repeat`) | [qwen4-35b-a3b-gb300.md](qwen4-35b-a3b-gb300.md) |
+| **Qwen4-35B-A3B-FP8** *(Official FP8, NEW)* | 35B-A3B Hybrid MoE (`128×128 FP8` + `BF16`, `57 GiB`) | `1× GB300` (`64.2 GiB` VRAM, `11.6 s` load, zero overrides) | **190.0** code (`191.5` pk) / **180.8** chat (**`7.7×`**) | **890.1** (C16, `893.9` pk, **`7.5×`**) / **648.0** (C8) / **445.8** (C4) | 100% SHA-256 (`Graphs=1 == 0 == repeat`) | [qwen4-35b-a3b-gb300.md](qwen4-35b-a3b-gb300.md) |
 | **Qwen3.8-Flash-Next-FP4** *(NEW)* | Flash-Next MoE (`NVFP4` + MTP, `96 GiB`) | `1× GB300` (`sm_103a` Swap-AB NVFP4) | **347.0** math / **318.6** code / **252.3** chat | **1,267.4** (C16 D1) / **969.0** (C8) | 100% SHA-256 (`D1 == D0 == repeat`) | [glm-5.3-and-flashnext.md](glm-5.3-and-flashnext.md) |
 | **Qwen3.8-27B-NVFP4** (+ `DFlash2`) | 27B Dense (`NVFP4` + optional `DFlash2`) | `1× GB300` (`sm_103a` Swap-AB `qmmf`) | **444.9** math / **342.8** code (`DFlash2`) · **129.5** plain (**+24.7%**) | **985.7** (C16 plain, **+18.4%**) / **898.9** (`DFlash2`) | 100% SHA-256 (`DFlash2 == plain == v1`) | [qwen38-ripple-inkling.md](qwen38-ripple-inkling.md) |
 | **Gemma-4-31B-it-4bit** (+ `DFlash`) | 31B Dense (`4-bit` + `DFlash`) | `1× GB300` vs `1× RTX 6000` | **393.3** math (`5.19×` `DFlash`) / **189.2** code | **711.1** (C16 plain, **+37.6%**) / **586.7** (`DFlash`) | 100% SHA-256 (`DFlash == plain`) | [gemma-4-31b-it-4bit.md](gemma-4-31b-it-4bit.md) |

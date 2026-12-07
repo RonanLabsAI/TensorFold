@@ -5,38 +5,92 @@ constexpr int q4_expert_count = 256;
 constexpr int q4_top = 8;
 
 // Ties retain the lower expert index; softmax normalizes the selected logits.
+// Warp-parallel top-8 selection across 32 threads (8 experts/lane), bit-exact with serial scan.
 template<int fault>
 __device__ __forceinline__ void route_row(const __nv_bfloat16 *logits, int *picks, __nv_bfloat16 *weights, unsigned repeat) {
     const int row = blockIdx.x;
-    int ids[q4_top];
-    float values[q4_top];
-    for (int j = 0; j < q4_top; ++j) {
-        values[j] = -CUDART_INF_F;
-        ids[j] = -1;
-    }
-    for (int i = 0; i < q4_expert_count; ++i) {
-        float v = __bfloat162float(logits[row * q4_expert_count + i]);
-        for (int j = 0; j < q4_top; ++j)
-            if (ids[j] < 0 || v > values[j] || (isnan(v) && !isnan(values[j]))) {
-                for (int k = q4_top - 1; k > j; --k) {
-                    values[k] = values[k - 1];
-                    ids[k] = ids[k - 1];
+    const int lane = threadIdx.x & 31;
+    if constexpr (fault != 0) {
+        if (lane != 0) return;
+        int ids[q4_top];
+        float values[q4_top];
+        for (int j = 0; j < q4_top; ++j) { values[j] = -CUDART_INF_F; ids[j] = -1; }
+        for (int i = 0; i < q4_expert_count; ++i) {
+            float v = __bfloat162float(logits[row * q4_expert_count + i]);
+            for (int j = 0; j < q4_top; ++j)
+                if (ids[j] < 0 || v > values[j] || (isnan(v) && !isnan(values[j]))) {
+                    for (int k = q4_top - 1; k > j; --k) { values[k] = values[k - 1]; ids[k] = ids[k - 1]; }
+                    values[j] = v; ids[j] = i; break;
                 }
-                values[j] = v;
-                ids[j] = i;
-                break;
+        }
+        float hi = values[0], sum = 0;
+        for (int j = 0; j < q4_top; ++j) {
+            values[j] = expf(values[j] - hi);
+            sum += values[j];
+            if (fault == 4) sum = __bfloat162float(__float2bfloat16(sum));
+        }
+        for (int j = 0; j < q4_top; ++j) {
+            if (fault == 3 && j == q4_top - 1) continue;
+            picks[row * q4_top + j] = ids[j] + (fault == 2 ? repeat : 0);
+            weights[row * q4_top + j] = __float2bfloat16(fault == 1 && !isfinite(sum) ? 0.0f : values[j] / sum);
+        }
+        return;
+    }
+    constexpr int PER = q4_expert_count / 32; // 8
+    float vals[PER];
+    int eids[PER];
+    bool alive[PER];
+#pragma unroll
+    for (int s = 0; s < PER; ++s) {
+        const int idx = lane + s * 32;
+        vals[s] = __bfloat162float(logits[row * q4_expert_count + idx]);
+        eids[s] = idx;
+        alive[s] = true;
+    }
+    int top_id[q4_top];
+    float top_val[q4_top];
+#pragma unroll
+    for (int j = 0; j < q4_top; ++j) {
+        float bv = -CUDART_INF_F;
+        int bi = -1;
+#pragma unroll
+        for (int s = 0; s < PER; ++s) {
+            if (!alive[s]) continue;
+            const float v = vals[s];
+            const int id = eids[s];
+            if (bi < 0 || v > bv || (isnan(v) && !isnan(bv)) || (v == bv && id < bi) || (isnan(v) && isnan(bv) && id < bi)) {
+                bv = v;
+                bi = id;
             }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (oi >= 0 && (bi < 0 || ov > bv || (isnan(ov) && !isnan(bv)) || (ov == bv && oi < bi) || (isnan(ov) && isnan(bv) && oi < bi))) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        top_id[j] = bi;
+        top_val[j] = bv;
+#pragma unroll
+        for (int s = 0; s < PER; ++s) {
+            if (eids[s] == bi) alive[s] = false;
+        }
     }
-    float hi = values[0], sum = 0;
-    for (int j = 0; j < q4_top; ++j) {
-        values[j] = expf(values[j] - hi);
-        sum += values[j];
-        if (fault == 4) sum = __bfloat162float(__float2bfloat16(sum));
-    }
-    for (int j = 0; j < q4_top; ++j) {
-        if (fault == 3 && j == q4_top - 1) continue;
-        picks[row * q4_top + j] = ids[j] + (fault == 2 ? repeat : 0);
-        weights[row * q4_top + j] = __float2bfloat16(fault == 1 && !isfinite(sum) ? 0.0f : values[j] / sum);
+    if (lane == 0) {
+        float hi = top_val[0], sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < q4_top; ++j) {
+            top_val[j] = expf(top_val[j] - hi);
+            sum += top_val[j];
+        }
+#pragma unroll
+        for (int j = 0; j < q4_top; ++j) {
+            picks[row * q4_top + j] = top_id[j];
+            weights[row * q4_top + j] = __float2bfloat16(top_val[j] / sum);
+        }
     }
 }
 template<int fault>

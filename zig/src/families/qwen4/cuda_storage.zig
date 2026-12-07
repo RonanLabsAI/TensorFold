@@ -10,6 +10,7 @@ pub fn Backend(comptime cuda: type) type {
         pub fn enter(self: *Self) !void {
             const context = self.context orelse return error.Qwen4ContextMissing;
             if (context.d != self.driver or self.stream.d != self.driver) return error.Qwen4DeviceContext;
+            if (@hasDecl(cuda, "copy_source") and cuda.copy_source.current() == context.handle) return;
             try context.makeCurrent();
         }
         pub fn allocationBytes(n: usize) !u64 {

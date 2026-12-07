@@ -64,7 +64,11 @@ pub fn Engine(comptime G: type) type {
             e.reader = try @import("reader.zig").Reader.openLayout(a, io, dir, &e.c, if (use_tfp6) .tfp6 else .safetensors, p);
             e.stage = .reader;
             const bytes = try Placed.measure(a, &e.reader, &e.c, p);
-            const expert_bytes = packed_expert_bytes orelse try @import("moe_quant.zig").bytes(a, io, dir, &e.c, p);
+            const use_st_experts = e.c.experts > 0 and !use_tfp6 and e.reader.stats.routed != .external;
+            const expert_bytes = packed_expert_bytes orelse if (use_st_experts) blk: {
+                if (!@hasDecl(G, "safetensorsExpertsBytes")) return error.Qwen4RoutedLayer;
+                break :blk try G.safetensorsExpertsBytes(&e.c, e.reader.stats.routed, try admission.maxBatchRows(o));
+            } else try @import("moe_quant.zig").bytes(a, io, dir, &e.c, p);
             const total = try std.math.add(usize, bytes, expert_bytes);
             e.plan = if (@hasDecl(G, "planFor"))
                 try G.planFor(b, &e.c, total, o, p)
@@ -74,11 +78,15 @@ pub fn Engine(comptime G: type) type {
             e.stage = .weights;
             e.model = try Model.init(a, &e.weights, p);
             e.stage = .model;
-            if (G.kind == .cuda) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
+            if (G.kind == .cuda and !use_st_experts) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
             e.gpu = try loader.load(a, b, &e.c, p);
             e.stage = .gpu;
             if (e.c.experts > 0) {
-                if (use_tfp6) {
+                if (use_st_experts) {
+                    if (!@hasDecl(G, "loadSafetensorsExperts")) return error.Qwen4RoutedLayer;
+                    try e.gpu.loadSafetensorsExperts(a, &e.reader, e.plan.rows, p);
+                    if (G.kind == .cuda) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
+                } else if (use_tfp6) {
                     if (!@hasDecl(G, "loadTfp6")) return error.Qwen4RoutedLayer;
                     try e.gpu.loadTfp6(a, io, dir, e.plan.rows, expert_bytes, p);
                 } else if (@hasDecl(G, "loadExperts")) {
@@ -151,6 +159,53 @@ pub fn Engine(comptime G: type) type {
             for (e.slots) |*slot| if (&slot.state == state and slot.leased) return slot;
             return error.Qwen4ForeignStream;
         }
+        fn slotIndex(e: *Self, state: *State) !usize {
+            for (e.slots, 0..) |*slot, i| if (&slot.state == state and slot.leased) return i;
+            return error.Qwen4ForeignStream;
+        }
+        fn preloadDecode(
+            e: *Self,
+            ops: *@import("gpu_ops.zig").Ops(G),
+            items: []const Segment,
+            tokens: []const u32,
+        ) !struct { h: Tensor, ple: ?Tensor } {
+            try e.gpu.decodeGraphEnsureBuffers(&e.c);
+            try e.scratch.rewind(0);
+            const h = try e.scratch.take(tokens.len, e.c.wide(), .bf16);
+            {
+                const buf = try e.a.alloc(u16, tokens.len * e.c.wide());
+                defer e.a.free(buf);
+                for (tokens, 0..) |token, r| {
+                    const dst0 = buf[r * e.c.wide() ..][0..e.c.hidden];
+                    try e.model.weights.lookup(e.model.embedding, token, dst0, ops.problem);
+                    for (1..e.c.streams) |s| @memcpy(buf[r * e.c.wide() + s * e.c.hidden ..][0..e.c.hidden], dst0);
+                }
+                try e.backend.write(h.buffer, h.offset, std.mem.sliceAsBytes(buf));
+            }
+            var ple_tensor: ?Tensor = null;
+            if (e.c.ple_count == 1) {
+                var ple_layer: ?usize = null;
+                for (0..e.c.layers) |li| if (e.c.ple[li]) {
+                    ple_layer = li;
+                    break;
+                };
+                if (ple_layer) |li| {
+                    const w = e.model.layers[li].ple orelse return error.Qwen4PleMissing;
+                    const pt = e.gpu.decodeGraphPleTensor(tokens.len, e.c.ple_dim) orelse return error.Qwen4StateRange;
+                    const pbuf = try e.a.alloc(u16, tokens.len * e.c.ple_dim);
+                    defer e.a.free(pbuf);
+                    for (items, 0..) |item, r| {
+                        try ops.fillLexicalRows(w, item.state.history(), item.tokens, pbuf[r * e.c.ple_dim ..][0..e.c.ple_dim]);
+                    }
+                    try e.backend.write(pt.buffer, 0, std.mem.sliceAsBytes(pbuf));
+                    ple_tensor = pt;
+                }
+            }
+            var positions: [16]i32 = undefined;
+            for (items, 0..) |item, i| positions[i] = @intCast(item.state.pos);
+            try e.gpu.decodeGraphWritePos(positions[0..items.len]);
+            return .{ .h = h, .ple = ple_tensor };
+        }
         /// The callback queues draws of all verification rows before scratch can serve another shared round.
         pub fn forward(e: *Self, items: []const Segment, after: anytype, p: *cfg.Problem) !void {
             if (!e.healthy()) return error.Qwen4EngineFailed;
@@ -176,14 +231,88 @@ pub fn Engine(comptime G: type) type {
                 return err;
             };
             errdefer {
+                if (comptime @hasDecl(G, "decodeGraphAbortCapture")) e.gpu.decodeGraphAbortCapture();
                 e.fail();
                 batch.poison();
                 for (items) |item| item.state.base_valid = false;
                 e.gpu.discard();
             }
+            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace };
+            if (comptime @hasDecl(G, "decodeGraphReady")) {
+                const single_decode = e.trace == null and items.len >= 1 and items.len <= 16 and count == items.len and e.slots.len <= 256 and e.gpu.decodeGraphReady(&e.c);
+                if (single_decode) {
+                    var key: G.GraphKey = .{ .count = @intCast(items.len) };
+                    for (items, 0..) |item, i| {
+                        key.slots[i] = @intCast(try e.slotIndex(item.state));
+                        key.cur_slots[i] = @intCast(item.state.current_slot);
+                    }
+                    const cached = e.gpu.decodeGraphHas(key);
+                    const do_capture = !cached and e.gpu.decodeGraphShouldCapture(key);
+                    if (cached or do_capture) {
+                        const pre = try e.preloadDecode(&ops, items, tokens);
+                        try batch.begin();
+                        if (cached) {
+                            const hit = (try e.gpu.decodeGraphReplay(key)).?;
+                            for (items) |item| {
+                                for (0..e.c.layers) |li| try item.state.captured(li);
+                                try item.state.advanced(item.tokens);
+                            }
+                            e.scratch.used = hit.scratch_used;
+                            try after.encode(&e.gpu, hit.logits, items);
+                            try e.gpu.submit();
+                            for (items) |item| (try e.own(item.state)).has_logits = true;
+                            return;
+                        }
+                        if (e.gpu.decodeGraphBeginCapture()) |_| {
+                            ops.preloaded_embed = pre.h;
+                            ops.preloaded_ple = pre.ple;
+                            const logits = try graph.forward(&ops, geometry, &batch, tokens);
+                            for (items, 0..) |item, i| {
+                                const slot = try e.own(item.state);
+                                try e.backend.copy(slot.last, 0, logits.buffer, logits.offset + i * e.c.vocab * 2, e.plan.last_logits);
+                            }
+                            if (try e.gpu.decodeGraphEndCaptureAndLaunch(key, logits, e.scratch.used)) {
+                                try after.encode(&e.gpu, logits, items);
+                                try e.gpu.submit();
+                                for (items) |item| (try e.own(item.state)).has_logits = true;
+                                return;
+                            }
+                            // Capture failed before execution; restore working phase and run eager below.
+                            for (items) |item| {
+                                item.state.pos = item.state.base_pos;
+                                item.state.recorded = @splat(false);
+                                item.state.phase = .working;
+                            }
+                            ops.preloaded_embed = null;
+                            ops.preloaded_ple = null;
+                            try e.scratch.rewind(0);
+                            const eager_logits = try graph.forward(&ops, geometry, &batch, tokens);
+                            for (items, 0..) |item, i| {
+                                const slot = try e.own(item.state);
+                                try e.backend.copy(slot.last, 0, eager_logits.buffer, eager_logits.offset + i * e.c.vocab * 2, e.plan.last_logits);
+                            }
+                            try after.encode(&e.gpu, eager_logits, items);
+                            try e.gpu.submit();
+                            for (items) |item| (try e.own(item.state)).has_logits = true;
+                            return;
+                        } else |_| {
+                            // Capture not permitted; run eager reusing already-begun batch.
+                            try e.scratch.rewind(0);
+                            const eager_logits = try graph.forward(&ops, geometry, &batch, tokens);
+                            for (items, 0..) |item, i| {
+                                const slot = try e.own(item.state);
+                                try e.backend.copy(slot.last, 0, eager_logits.buffer, eager_logits.offset + i * e.c.vocab * 2, e.plan.last_logits);
+                            }
+                            try after.encode(&e.gpu, eager_logits, items);
+                            try e.gpu.submit();
+                            for (items) |item| (try e.own(item.state)).has_logits = true;
+                            return;
+                        }
+                    }
+                }
+            }
             try e.scratch.rewind(0);
             try batch.begin();
-            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace };
             const logits = try graph.forward(&ops, geometry, &batch, tokens);
             off = 0;
             for (items) |item| {

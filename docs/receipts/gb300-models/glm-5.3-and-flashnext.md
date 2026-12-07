@@ -101,7 +101,7 @@ During our Fleet v2 bring-up audit, we also tested several newly released / cach
 
 | Checkpoint | Footprint | Current Status on `ronanlabs/gb300-fleet-v2` |
 | :--- | ---: | :--- |
-| `Qwen/Qwen4-35B-A3B-FP8` (Dec 4, 2026) | `57 GiB` | Rejected by `flashnext` loader (`quantization_config.quant_method` differs from supported NVFP4 Flash-Next CUDA layout). |
+| `Qwen/Qwen4-35B-A3B` & `Qwen/Qwen4-35B-A3B-FP8` (Dec 4, 2026) | `106 GiB` / `57 GiB` | **NOW LIVE natively on `1× GB300`!** See [qwen4-35b-a3b-gb300.md](qwen4-35b-a3b-gb300.md) (`178.7–190.0 tok/s` C1, `890–901 tok/s` C16). |
 | `Qwen/Qwen3.8-Flash-Next-FP8` | `173 GiB` | Same FP8 layout refusal — use `nvidia/Qwen3.8-Flash-Next-FP4-Local` above. |
 | `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4` | `328.1 GiB` | Exceeds single-GB300 HBM3e (`249.1 GiB`); `nemotron` CUDA backend is single-GPU only (needs TP=2 or Grace cold-expert split). |
 | `openai/gpt-oss-120b` | `~65 GiB` | No native CUDA family backend in `tensorfold-native` yet (`experts_mxfp4.cu` kernel support is ready and unit-verified `+9.7%`). |

@@ -33,6 +33,7 @@ const P = struct {
         if (@hasDecl(G, "usesTfp6") and c.experts > 0) {
             if (G.usesTfp6(a, io, dir)) return F.serve_context.tfp6_cuda_default;
         }
+        if (c.experts > 0) return @min(c.context, 32768);
         return c.context;
     }
     pub fn room(p: *Self, a: std.mem.Allocator, io: std.Io) !u64 {

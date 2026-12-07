@@ -38,6 +38,8 @@ Building on our initial 11-model GB300 expansion (`ronanlabs/gb300-model-expansi
 | **MiniMax-M3.1-Flash (`--vision`)** | `2× GB300 TP=2` | C1 Math (`DSpark`) | `85.5` stock (`88.2` v1) | **`96.0 tok/s`** (`100.9` dec) | **`+12.2%`** (auto-ON) | **100% repeat exact** |
 | **Full `GLM-5.3-NVFP4`** *(NEW)* | `2× GB300 TP=2` | C1 Math / C8 Agg | *—* | **`125.9`** / **`207.2 tok/s`** | **NEW** (`TF_GLM_TP_DIRECT=1`) | **100% SHA exact** |
 | **`GLM-5.3-Flash-NVFP4`** (`DFlash2` / MTP) | `1× GB300` | C1 Math / C16 Agg | *—* | **`286.6`** / **`475.6 tok/s`** | **NEW** (`553.4` on `fleet-turbo`) | **100% SHA exact** |
+| **Qwen4-35B-A3B** *(Full BF16, NEW)* | `1× GB300` | C1 Code / C16 Agg | `27.7` / `122.4` *(initial bring-up)* | **`178.7`** (`180.1` pk) / **`899.6 tok/s`** (`901.2` pk) | **`6.5×` / `7.4×`** | **100% SHA (`Graphs=1==0`)** |
+| **Qwen4-35B-A3B-FP8** *(Official FP8, NEW)* | `1× GB300` | C1 Code / C16 Agg | `24.8` / `119.6` *(initial bring-up)* | **`190.0`** (`191.5` pk) / **`890.1 tok/s`** (`893.9` pk) | **`7.7×` / `7.5×`** | **100% SHA (`Graphs=1==0`)** |
 | **DeepSeek-V4.1 Official FP8+MXFP4 V17** | `2× GB300` / `1× GB300` | C1 Math / C16 Agg | `281.9` / `551.3` *(EXL3 `2×`)* | **`481.1`/`1,574.5`** (`2×`) · **`388.3`/`1,113.7`** (`1×`) | **`+70.7%` / `+185.6%`** | **100% SHA exact** |
 
 ---
@@ -61,3 +63,4 @@ zig build native tf-muse \
 - **Shared `sm_103a` Kernels:** `TF_SM103_EXPERTS=0`, `TF_NVFP4_SPLIT=0`, `TF_SM103_QMMF=0`, `TF_QMMF_G=0`
 - **Nemotron-3.5 Fleet Turbo:** `TF_NEMO_SHARED_GRAPH=0`, `TF_NEMO_PAR_SHARED=0`, `TF_NEMO_FUSE=0`, `TF_NEMO_GB300_BATCH=0`
 - **Auto-ON GB300 Mode Defaults:** `TF_EXL3_GB300_PLAN=0` (restores stock 48-SM EXL3 split-K hashes), `TF_MINIMAX_GRAPHS=0`, `TF_GLM_GRAPHS=0`, `TF_ERGO_NO_GRAPHS=1`
+- **Qwen4 Native BF16 / FP8 Turbo:** `TF_QWEN4_FAST_BF16=0` (restores scalar BF16 projections & disables Qwen4 split-K SwiGLU), `TF_QWEN4_GRAPHS=0` (disables Qwen4 decode CUDA Graph LRU)

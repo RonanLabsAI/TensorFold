@@ -18,6 +18,8 @@ pub fn State(comptime B: type) type {
         pos: usize = 0,
         base_pos: usize = 0,
         rows: usize = 0,
+        current_slot: usize = 0,
+        write_base: usize = 1,
         phase: Phase = .empty,
         base_valid: bool = false,
         recorded: [cfg.max_layers]bool = @splat(false),
@@ -50,6 +52,8 @@ pub fn State(comptime B: type) type {
             s.pos = 0;
             s.base_pos = 0;
             s.rows = 0;
+            s.current_slot = 0;
+            s.write_base = 1;
             s.base_valid = false;
             s.phase = .ready;
         }
@@ -59,19 +63,22 @@ pub fn State(comptime B: type) type {
         pub fn history(s: *const Self) []const u32 {
             return s.tokens[0..s.pos];
         }
+        pub fn currentOffset(s: *const Self) usize {
+            return s.layout.kv_bytes + s.current_slot * s.layout.state_bytes;
+        }
         fn frame(s: *const Self, slot: usize, range: layout_.Range) !View {
             if (slot > s.window + 1 or range.offset > s.layout.state_bytes or range.bytes > s.layout.state_bytes - range.offset) return error.Qwen4StateRange;
             return .{ .buffer = s.buffer, .offset = s.layout.kv_bytes + slot * s.layout.state_bytes + range.offset, .len = range.bytes };
         }
         pub fn current(s: *const Self, range: layout_.Range) !View {
-            return s.frame(0, range);
+            return s.frame(s.current_slot, range);
         }
         pub fn base(s: *const Self, range: layout_.Range) !View {
-            return s.frame(1, range);
+            return s.frame(s.current_slot, range);
         }
         pub fn row(s: *const Self, index: usize, range: layout_.Range) !View {
             if ((s.phase != .working and s.phase != .verified) or index >= s.rows) return error.Qwen4StateRow;
-            return s.frame(index + 2, range);
+            return s.frame(s.write_base + index, range);
         }
         /// One layer's outputs occupy the same range in each complete kept frame, separated by the frame stride.
         pub fn rowSpan(s: *const Self, range: layout_.Range) !View {
@@ -92,7 +99,19 @@ pub fn State(comptime B: type) type {
             try s.canBegin(rows);
             s.base_valid = false;
             s.poison();
-            try s.backend.copy(s.buffer, s.layout.kv_bytes + s.layout.state_bytes, s.buffer, s.layout.kv_bytes, s.layout.state_bytes);
+            // Ping-pong among the window+2 frames so current_slot is never overwritten: zero state copy in begin/keep/abort.
+            const total_slots = s.window + 2;
+            if (rows == 1) {
+                s.write_base = if (s.current_slot == 0) 1 else 0;
+            } else if (s.current_slot + 1 + rows <= total_slots) {
+                s.write_base = s.current_slot + 1;
+            } else if (rows <= s.current_slot) {
+                s.write_base = 0;
+            } else {
+                try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.currentOffset(), s.layout.state_bytes);
+                s.current_slot = 0;
+                s.write_base = 1;
+            }
             s.base_pos = s.pos;
             s.rows = rows;
             s.base_valid = true;
@@ -120,9 +139,7 @@ pub fn State(comptime B: type) type {
         /// The shared lane verifier passes a prefix count; no discarded row's recurrent state is replayed or reused.
         pub fn keep(s: *Self, count: usize) !void {
             if (s.phase != .verified or count > s.rows) return error.Qwen4StatePhase;
-            const source = if (count == 0) @as(usize, 1) else count + 1;
-            s.poison();
-            try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + source * s.layout.state_bytes, s.layout.state_bytes);
+            if (count > 0) s.current_slot = s.write_base + count - 1;
             s.pos = s.base_pos + count;
             s.rows = 0;
             s.base_valid = false;
@@ -131,8 +148,6 @@ pub fn State(comptime B: type) type {
         /// An interrupted forward rolls back to its untouched base; a failed base copy requires reset instead.
         pub fn abort(s: *Self) !void {
             if (!s.base_valid) return error.Qwen4StateMissingBase;
-            s.poison();
-            try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + s.layout.state_bytes, s.layout.state_bytes);
             s.pos = s.base_pos;
             s.rows = 0;
             s.base_valid = false;

@@ -311,20 +311,20 @@ __device__ __forceinline__ void compute_hw(float (&part)[M][NTW][4], const Stage
 }
 
 template <int M>
-__device__ __forceinline__ void k_loop_hw(float (&acc)[M][1][NTW][4], const uint4* blk, const float* sc, int KG,
-                                       int lane, int t, const __nv_bfloat16* x0, const __nv_bfloat16* x1, bool v0,
-                                       bool v1, int sstride) {
+__device__ __forceinline__ void k_loop_hw_range(float (&acc)[M][1][NTW][4], const uint4* blk, const float* sc,
+                                                int g_start, int g_end, int lane, int t, const __nv_bfloat16* x0,
+                                                const __nv_bfloat16* x1, bool v0, bool v1, int sstride) {
   constexpr int D = 2;
   Stage<M> st[D];
   float part[M][NTW][4];
 #pragma unroll
   for (int d = 0; d < D; ++d)
-    if (d < KG) load_stage<M>(st[d], blk, d, lane, t, x0, x1, v0, v1);
-  for (int g0 = 0; g0 < KG; g0 += D) {
+    if (g_start + d < g_end) load_stage<M>(st[d], blk, g_start + d, lane, t, x0, x1, v0, v1);
+  for (int g0 = g_start; g0 < g_end; g0 += D) {
 #pragma unroll
     for (int d = 0; d < D; ++d) {
       const int g = g0 + d;
-      if (g < KG) {
+      if (g < g_end) {
         if (g % PER_SCALE == 0) {
 #pragma unroll
           for (int m = 0; m < M; ++m)
@@ -332,7 +332,7 @@ __device__ __forceinline__ void k_loop_hw(float (&acc)[M][1][NTW][4], const uint
             for (int j = 0; j < NTW; ++j) part[m][j][0] = part[m][j][1] = part[m][j][2] = part[m][j][3] = 0.f;
         }
         compute_hw<M>(part, st[d]);
-        if (g + D < KG) load_stage<M>(st[d], blk, g + D, lane, t, x0, x1, v0, v1);
+        if (g + D < g_end) load_stage<M>(st[d], blk, g + D, lane, t, x0, x1, v0, v1);
         if (g % PER_SCALE == PER_SCALE - 1) {
           const int sg = g / PER_SCALE;
 #pragma unroll
@@ -345,6 +345,13 @@ __device__ __forceinline__ void k_loop_hw(float (&acc)[M][1][NTW][4], const uint
       }
     }
   }
+}
+
+template <int M>
+__device__ __forceinline__ void k_loop_hw(float (&acc)[M][1][NTW][4], const uint4* blk, const float* sc, int KG,
+                                       int lane, int t, const __nv_bfloat16* x0, const __nv_bfloat16* x1, bool v0,
+                                       bool v1, int sstride) {
+  k_loop_hw_range<M>(acc, blk, sc, 0, KG, lane, t, x0, x1, v0, v1, sstride);
 }
 
 }  // namespace fast
@@ -382,6 +389,62 @@ __global__ void __launch_bounds__(WARPS * 32)
   }
 }
 
+// 4-warp in-CTA split-K decode form for M=2 SwiGLU (requires KG % 16 == 0): cuts per-warp K-latency 4x on GB300.
+extern "C" __global__ void __launch_bounds__(128)
+    tf_fp8_expert_fast_up_sk4(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                              const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                              const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out,
+                              int N, float limit, int skip) {
+  __shared__ float smem[3][32][2 * NTW * 4];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+  const int units = __ldg(counts) * NB;
+  const int SG = KG / PER_SCALE, NR = (NB * COLS) / 128;
+  const int kg_chunk = KG >> 2;
+  const int g_start = warp * kg_chunk, g_end = g_start + kg_chunk;
+  for (int unit = blockIdx.x; unit < units; unit += gridDim.x) {
+    const int it = unit / NB, cb = unit - it * NB;
+    const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+    if (e == skip) continue;
+    const uint4* blk = W + ((size_t)e * NB + cb) * (size_t)KG * (2 * BLOCK4);
+    const float* sc = scale + ((size_t)e * 2 * NR + (cb * COLS) / 128) * SG;
+    for (int r0 = 0; r0 < cnt; r0 += 16) {
+      const bool v0 = r0 + gq < cnt, v1 = r0 + gq + 8 < cnt;
+      const int pr0 = v0 ? __ldg(members + first + r0 + gq) : 0;
+      const int pr1 = v1 ? __ldg(members + first + r0 + gq + 8) : 0;
+      const int x0r = slots ? pr0 / slots : pr0, x1r = slots ? pr1 / slots : pr1;
+      const __nv_bfloat16* x0 = X + (size_t)x0r * x_stride;
+      const __nv_bfloat16* x1 = X + (size_t)x1r * x_stride;
+      float acc[2][1][NTW][4];
+#pragma unroll
+      for (int m = 0; m < 2; ++m)
+#pragma unroll
+        for (int j = 0; j < NTW; ++j) acc[m][0][j][0] = acc[m][0][j][1] = acc[m][0][j][2] = acc[m][0][j][3] = 0.f;
+      fast::k_loop_hw_range<2>(acc, blk, sc, g_start, g_end, lane, t, x0, x1, v0, v1, NR * SG);
+      if (warp > 0) {
+#pragma unroll
+        for (int m = 0; m < 2; ++m)
+#pragma unroll
+          for (int j = 0; j < NTW; ++j)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) smem[warp - 1][lane][(m * NTW + j) * 4 + q] = acc[m][0][j][q];
+      }
+      __syncthreads();
+      if (warp == 0) {
+#pragma unroll
+        for (int w = 0; w < 3; ++w)
+#pragma unroll
+          for (int m = 0; m < 2; ++m)
+#pragma unroll
+            for (int j = 0; j < NTW; ++j)
+#pragma unroll
+              for (int q = 0; q < 4; ++q) acc[m][0][j][q] += smem[w][lane][(m * NTW + j) * 4 + q];
+        epilogue<2, 2, 1>(acc, 0, out, N, cb * COLS + 2 * t, pr0, pr1, v0, v1, limit);
+      }
+      __syncthreads();
+    }
+  }
+}
+
 // The instances fp8_experts_cuda and fp8_experts_prompt_cuda launch: SwiGLU gate-up, fp32 and bf16 down.
 template __global__ void fp8_expert_kernel<2, 2, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void fp8_expert_kernel<1, 0, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
@@ -389,8 +452,9 @@ template __global__ void fp8_expert_kernel<1, 3, 4>(const __nv_bfloat16* __restr
 template __global__ void fp8_expert_prompt_kernel<2, 2, 2, 2>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void fp8_expert_prompt_kernel<1, 0, 4, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void fp8_expert_prompt_kernel<1, 3, 4, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
-// The sm_103 decode forms of the first three (Fp8Experts.fast, TF_SM103_EXPERTS).
+// The sm_103 decode forms of the first three (Fp8Experts.fast, TF_SM103_EXPERTS), plus 1-warp CTA for small grids.
 template __global__ void fp8_expert_fast<2, 2, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
+template __global__ void fp8_expert_fast<2, 2, 1>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void fp8_expert_fast<1, 0, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void fp8_expert_fast<1, 3, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 }

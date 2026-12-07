@@ -56,7 +56,8 @@ pub fn Snapshot(comptime B: type) type {
         }
         fn move(s: *Self, state: *State, save: bool) !void {
             var cursor: usize = 0;
-            try s.piece(state, state.layout.kv_bytes, state.layout.state_bytes, &cursor, save);
+            if (!save) state.current_slot = 0;
+            try s.piece(state, state.currentOffset(), state.layout.state_bytes, &cursor, save);
             for (state.layout.layers[0..state.layout.count]) |layer| {
                 if (layer.key.bytes == 0) continue;
                 const kv = s.at * s.c.kv_heads * s.c.head_dim * 2;

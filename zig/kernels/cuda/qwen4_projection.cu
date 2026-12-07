@@ -1,4 +1,5 @@
 // BF16-activation projections over raw BF16, MLX4/8, FP8 and NVFP4 checkpoint layouts.
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -42,3 +43,315 @@ TF_WO_KERNEL(tf_qwen4_projection_bad_nan, 1)
 TF_WO_KERNEL(tf_qwen4_projection_bad_repeat, 2)
 TF_WO_KERNEL(tf_qwen4_projection_bad_tail, 3)
 TF_WO_KERNEL(tf_qwen4_projection_bad_sums, 4)
+
+// Fast vectorized BF16 GEMV for 1..4 rows (4 warps/block, 1 output col/warp, 8 BF16s/uint4 load).
+template<int R>
+__device__ __forceinline__ void qwen4_bf16_gemv_body(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ out, int n, int k) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col = blockIdx.x * 4 + warp;
+    if (col >= n) return;
+    const int k8 = k >> 3;
+    const uint4* wv = reinterpret_cast<const uint4*>(w + (size_t)col * k);
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int i = lane; i < k8; i += 32) {
+        const uint4 ww = __ldg(wv + i);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&ww);
+        const float2 wf0 = __bfloat1622float2(w2[0]);
+        const float2 wf1 = __bfloat1622float2(w2[1]);
+        const float2 wf2 = __bfloat1622float2(w2[2]);
+        const float2 wf3 = __bfloat1622float2(w2[3]);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint4 xx = __ldg(reinterpret_cast<const uint4*>(x + (size_t)r * k) + i);
+            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xx);
+            const float2 xf0 = __bfloat1622float2(x2[0]);
+            const float2 xf1 = __bfloat1622float2(x2[1]);
+            const float2 xf2 = __bfloat1622float2(x2[2]);
+            const float2 xf3 = __bfloat1622float2(x2[3]);
+            acc[r] = __fmaf_rn(xf0.x, wf0.x, acc[r]);
+            acc[r] = __fmaf_rn(xf0.y, wf0.y, acc[r]);
+            acc[r] = __fmaf_rn(xf1.x, wf1.x, acc[r]);
+            acc[r] = __fmaf_rn(xf1.y, wf1.y, acc[r]);
+            acc[r] = __fmaf_rn(xf2.x, wf2.x, acc[r]);
+            acc[r] = __fmaf_rn(xf2.y, wf2.y, acc[r]);
+            acc[r] = __fmaf_rn(xf3.x, wf3.x, acc[r]);
+            acc[r] = __fmaf_rn(xf3.y, wf3.y, acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float s = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0) out[(size_t)r * n + col] = __float2bfloat16_rn(s);
+    }
+}
+
+#define QWEN4_BF16_GEMV(NAME, R) \
+extern "C" __global__ void __launch_bounds__(128) NAME( \
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, \
+    __nv_bfloat16* __restrict__ out, int n, int k) { qwen4_bf16_gemv_body<R>(x, w, out, n, k); }
+QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r1, 1)
+QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r2, 2)
+QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r3, 3)
+QWEN4_BF16_GEMV(tf_qwen4_bf16_gemv_r4, 4)
+
+// Cooperative 256-thread (8-warp) BF16 GEMV for small N (e.g. hc_down/up/inject n=4, shared_router n=1, gdn b/a n=32, router n=256).
+// Launches grid=(n, rows), block=256: fills SMs across (col, row) and cuts serial K-loop 8x vs single-warp GEMV.
+extern "C" __global__ void __launch_bounds__(256) tf_qwen4_bf16_gemv_small(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ out, int n, int k) {
+    const int col = blockIdx.x;
+    const int r = blockIdx.y;
+    if (col >= n) return;
+    const int k8 = k >> 3;
+    const uint4* xv = reinterpret_cast<const uint4*>(x + (size_t)r * k);
+    const uint4* wv = reinterpret_cast<const uint4*>(w + (size_t)col * k);
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < k8; i += 256) {
+        const uint4 xx = __ldg(xv + i);
+        const uint4 ww = __ldg(wv + i);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xx);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&ww);
+        const float2 xf0 = __bfloat1622float2(x2[0]), wf0 = __bfloat1622float2(w2[0]);
+        const float2 xf1 = __bfloat1622float2(x2[1]), wf1 = __bfloat1622float2(w2[1]);
+        const float2 xf2 = __bfloat1622float2(x2[2]), wf2 = __bfloat1622float2(w2[2]);
+        const float2 xf3 = __bfloat1622float2(x2[3]), wf3 = __bfloat1622float2(w2[3]);
+        acc = __fmaf_rn(xf0.x, wf0.x, acc);
+        acc = __fmaf_rn(xf0.y, wf0.y, acc);
+        acc = __fmaf_rn(xf1.x, wf1.x, acc);
+        acc = __fmaf_rn(xf1.y, wf1.y, acc);
+        acc = __fmaf_rn(xf2.x, wf2.x, acc);
+        acc = __fmaf_rn(xf2.y, wf2.y, acc);
+        acc = __fmaf_rn(xf3.x, wf3.x, acc);
+        acc = __fmaf_rn(xf3.y, wf3.y, acc);
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    __shared__ float ws[8];
+    if (lane == 0) ws[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        float s = lane < 8 ? ws[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0) out[(size_t)r * n + col] = __float2bfloat16_rn(s);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_qwen4_pack_cols(
+    const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ dst,
+    int rows, int src_w, int dst_w, int col0) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (((src_w | dst_w | col0) & 7) == 0) {
+        const int total = rows * (src_w >> 3);
+        if (idx >= total) return;
+        const int r = idx / (src_w >> 3);
+        const int c = idx - r * (src_w >> 3);
+        reinterpret_cast<uint4*>(dst + (size_t)r * dst_w + col0)[c] =
+            reinterpret_cast<const uint4*>(src + (size_t)r * src_w)[c];
+    } else {
+        const int total = rows * src_w;
+        if (idx >= total) return;
+        const int r = idx / src_w;
+        const int c = idx - r * src_w;
+        dst[(size_t)r * dst_w + col0 + c] = src[(size_t)r * src_w + c];
+    }
+}
+
+// Single-launch vectorized conv state save (replaces 3*rows cuMemcpyDtoDAsync calls).
+extern "C" __global__ void __launch_bounds__(256) tf_qwen4_save_conv(
+    unsigned long long dst_base, unsigned long long dst_stride_bytes,
+    unsigned long long proj_base, unsigned long long proj_stride_bytes,
+    unsigned long long prior_base, int width_bytes, int rows) {
+    const int width16 = width_bytes >> 4;
+    const int total = rows * 3 * width16;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int c = idx % width16;
+    const int rt = idx / width16;
+    const int tap = rt % 3;
+    const int r = rt / 3;
+    const int at = r + tap + 1;
+    const uint4* src = (at < 3)
+        ? reinterpret_cast<const uint4*>(prior_base + (size_t)at * width_bytes)
+        : reinterpret_cast<const uint4*>(proj_base + (size_t)(at - 3) * proj_stride_bytes);
+    uint4* dst = reinterpret_cast<uint4*>(dst_base + (size_t)r * dst_stride_bytes + (size_t)tap * width_bytes);
+    dst[c] = src[c];
+}
+
+// Batched single-step GDN recurrence (1 row/stream, up to 16 streams/launch) with float4 state I/O + fused conv save.
+#include "common/reduce.cuh"
+#include "common/act.cuh"
+
+struct Qwen4GdnBatchPtrs {
+    unsigned long long cs_in[16];
+    unsigned long long cs_out[16];
+    unsigned long long s_in[16];
+    unsigned long long s_out[16];
+};
+
+extern "C" __global__ void __launch_bounds__(1024) tf_qwen4_gdn_step1_batch(
+    const __nv_bfloat16* __restrict__ P_all,
+    const void* __restrict__ cw,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    const void* __restrict__ norm_w,
+    float eps,
+    __nv_bfloat16* __restrict__ out_all,
+    float* __restrict__ xs_all,
+    int NK, int NV, int gate, int weight_flags,
+    Qwen4GdnBatchPtrs ptrs) {
+    constexpr int DK = 128, DV = 128, TAPS = 4;
+    const int hv = blockIdx.x;
+    const int seg = blockIdx.y;
+    const int ratio = NV / NK;
+    const int hk = hv / ratio;
+    const int C = 2 * NK * DK + NV * DV;
+    const int PW = C + NV * DV + 2 * NV;
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+
+    const __nv_bfloat16* P = P_all + (size_t)seg * PW;
+    const __nv_bfloat16* cs = reinterpret_cast<const __nv_bfloat16*>(ptrs.cs_in[seg]);
+    __nv_bfloat16* cs_out = reinterpret_cast<__nv_bfloat16*>(ptrs.cs_out[seg]);
+    const float* state_in = reinterpret_cast<const float*>(ptrs.s_in[seg]);
+    float* state_out = reinterpret_cast<float*>(ptrs.s_out[seg]);
+    __nv_bfloat16* out = out_all + (size_t)seg * NV * DV;
+    float* xs = xs_all + (size_t)seg * (NV * DV / 32);
+
+    __shared__ float qs[DK], ks[DK], vs[DV], ys[DV];
+    __shared__ float gates[2], rinv;
+
+    int c = -1;
+    if (t < DK) c = hk * DK + t;
+    else if (t < 2 * DK) c = NK * DK + hk * DK + (t - DK);
+    else if (t < 2 * DK + DV) c = 2 * NK * DK + hv * DV + (t - 2 * DK);
+
+    // Load 128x128 FP32 state via float4 (4x fewer memory transactions).
+    float s[4][4];
+    const size_t sbase = (size_t)hv * DV * DK;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float4 sv = *reinterpret_cast<const float4*>(state_in + sbase + (size_t)(warp * 4 + j) * DK + lane * 4);
+        s[j][0] = sv.x; s[j][1] = sv.y; s[j][2] = sv.z; s[j][3] = sv.w;
+    }
+
+    if (c >= 0) {
+        const __nv_bfloat16 c1 = cs[1 * C + c];
+        const __nv_bfloat16 c2 = cs[2 * C + c];
+        const __nv_bfloat16 p0 = P[c];
+        float acc = 0.0f;
+        const __nv_bfloat16 xs4[4] = { cs[c], c1, c2, p0 };
+#pragma unroll
+        for (int tap = 0; tap < TAPS; ++tap) {
+            const float x = __bfloat162float(xs4[tap]);
+            const float w = (weight_flags & 1)
+                ? static_cast<const float*>(cw)[c * TAPS + tap]
+                : __bfloat162float(static_cast<const __nv_bfloat16*>(cw)[c * TAPS + tap]);
+            acc = acc + w * x;
+        }
+        // Fused conv-state save (unique owner per channel: v always, q/k when hv % ratio == 0).
+        if (t >= 2 * DK || (hv % ratio) == 0) {
+            cs_out[0 * C + c] = c1;
+            cs_out[1 * C + c] = c2;
+            cs_out[2 * C + c] = p0;
+        }
+        const float conv = (weight_flags & 8) ? __bfloat162float(__float2bfloat16_rn(acc)) : acc;
+        const float e = expf(-fabsf(conv));
+        const float silu_v = (conv < 0 ? conv * e : conv) / (1.0f + e);
+        const float act = __bfloat162float(__float2bfloat16_rn(silu_v));
+        if (t < DK) qs[t] = act;
+        else if (t < 2 * DK) ks[t - DK] = act;
+        else vs[t - 2 * DK] = act;
+    }
+    __syncthreads();
+
+    if (warp < 2) {
+        float* x = warp == 0 ? qs : ks;
+        float v4[4], ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v4[i] = x[lane * 4 + i];
+            ss = ss + v4[i] * v4[i];
+        }
+        ss = tf_common::warp_sum(ss);
+        float inv = 1.0f / sqrtf(ss + 1e-6f);
+        if (warp == 0) inv = inv * (1.0f / sqrtf((float)DK));
+        __syncwarp();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[lane * 4 + i] = v4[i] * inv;
+    } else if (warp == 2 && lane == 0) {
+        const float b = __bfloat162float(P[C + NV * DV + hv]);
+        const float a = __bfloat162float(P[C + NV * DV + NV + hv]);
+        gates[0] = expf(-expf(a_log[hv]) * tf_common::softplusf_(a + dt_bias[hv]));
+        const float eb = expf(-fabsf(b));
+        gates[1] = __bfloat162float(__float2bfloat16_rn((b < 0 ? eb : 1.0f) / (1.0f + eb)));
+    }
+    __syncthreads();
+
+    const float g = gates[0], beta = gates[1];
+    float kk[4], qq[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        kk[i] = ks[lane * 4 + i];
+        qq[i] = qs[lane * 4 + i];
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float kv = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s[j][i] = s[j][i] * g;
+            kv = kv + s[j][i] * kk[i];
+        }
+        kv = tf_common::warp_sum(kv);
+        const float delta = (vs[warp * 4 + j] - kv) * beta;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[j][i] = s[j][i] + kk[i] * delta;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float o = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) o = o + s[j][i] * qq[i];
+        o = tf_common::warp_sum(o);
+        if (lane == 0) ys[warp * 4 + j] = __bfloat162float(__float2bfloat16_rn(o));
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float y = ys[lane * 4 + i];
+            ss = ss + y * y;
+        }
+        ss = tf_common::warp_sum(ss);
+        if (lane == 0) rinv = 1.0f / sqrtf(ss / (float)DV + eps);
+    }
+    __syncthreads();
+    if (t < DV) {
+        const float weighted = __bfloat162float(__float2bfloat16_rn(ys[t] * rinv)) *
+            ((weight_flags & 2) ? static_cast<const float*>(norm_w)[t] : __bfloat162float(static_cast<const __nv_bfloat16*>(norm_w)[t]));
+        const float yn = (weight_flags & 4) ? weighted : __bfloat162float(__float2bfloat16_rn(weighted));
+        const float z = __bfloat162float(P[C + hv * DV + t]);
+        const float ez = expf(-fabsf(z));
+        const float gz = gate ? ((z < 0 ? ez : 1.0f) / (1.0f + ez)) : ((z < 0 ? z * ez : z) / (1.0f + ez));
+        const float o = __bfloat162float(__float2bfloat16_rn(yn * gz));
+        out[hv * DV + t] = __float2bfloat16_rn(o);
+        const float gs = tf_common::warp_sum(o);
+        if (lane == 0) xs[hv * (DV / 32) + warp] = gs;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        *reinterpret_cast<float4*>(state_out + sbase + (size_t)(warp * 4 + j) * DK + lane * 4) =
+            make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+    }
+}
