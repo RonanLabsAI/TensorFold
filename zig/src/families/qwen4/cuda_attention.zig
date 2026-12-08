@@ -71,6 +71,9 @@ pub fn Kernels(comptime cuda: type) type {
         batch: cuda.Module,
         f: [names.len]cuda.Function = undefined,
         fl: ?[lanes_names.len]cuda.Function = null,
+        f_ahead: ?cuda.Function = null,
+        f_fused: ?cuda.Function = null,
+        f_scores_tile: ?cuda.Function = null,
         pub fn load(d: *const cuda.Driver, attention: []const u8, batch: []const u8) !Self {
             var a = try cuda.Module.load(d, attention);
             errdefer a.unload();
@@ -83,6 +86,17 @@ pub fn Kernels(comptime cuda: type) type {
                 if (try out.f[i].attribute(.max_threads_per_block) < n) return error.Qwen4AttentionThreads;
             }
             try out.f[4].allowDynamicShared(shared);
+            if (a.function("fn_attn_chunks_ahead")) |ahead| {
+                if (ahead.allowDynamicShared(shared_lanes)) |_| {
+                    out.f_ahead = ahead;
+                } else |_| {}
+            } else |_| {}
+            if (a.function("fn_attn_fused")) |fused| {
+                if (fused.allowDynamicShared(shared)) |_| {
+                    out.f_fused = fused;
+                } else |_| {}
+            } else |_| {}
+            out.f_scores_tile = a.function("_ZN8qsa_tile6scoresILi8ELi4EEEvPK13__nv_bfloat16S3_PKiPfiiii") catch null;
             var lf: [lanes_names.len]cuda.Function = undefined;
             var ok = true;
             for (lanes_names, 0..) |name, i| {
@@ -147,22 +161,44 @@ pub fn Kernels(comptime cuda: type) type {
             try k.go(s, 1, .{ p.rows / g.ratio + 2, 1, 1 }, 128, &a);
             a = .{};
             ptrs(&a, &.{ pointers[10], pointers[12], pointers[1], pointers[13] });
-            ints(&a, &.{ z.score_stride, g.index_heads, g.ratio, g.top });
-            try k.go(s, 2, .{ p.rows, (z.score_stride + 63) / 64, 1 }, 256, &a);
+            if (g.index_heads == 4 and p.rows >= 8 and k.f_scores_tile != null) {
+                ints(&a, &.{ z.score_stride, g.ratio, g.top, p.rows });
+                try cuda.launch.launch(k.f_scores_tile.?, .{ .grid = .{ .x = @intCast((p.rows + 7) / 8), .y = @intCast((z.score_stride + 255) / 256), .z = 1 }, .block = .{ .x = 256 }, .shared = 0 }, s, &a);
+            } else {
+                ints(&a, &.{ z.score_stride, g.index_heads, g.ratio, g.top });
+                try k.go(s, 2, .{ p.rows, (z.score_stride + 63) / 64, 1 }, 256, &a);
+            }
             a = .{};
             ptrs(&a, &.{ pointers[13], pointers[1], pointers[14], pointers[15], pointers[16] });
             ints(&a, &.{ z.score_stride, try g.ids(), g.top, g.ratio });
             try k.go(s, 3, .{ p.rows, 1, 1 }, 1024, &a);
-            a = .{};
-            ptrs(&a, &.{ pointers[7], pointers[8], pointers[9], pointers[1], pointers[17], pointers[18], pointers[19], pointers[14], pointers[15], pointers[16] });
-            ints(&a, &.{ g.heads, g.kv, g.heads / g.kv, 512, z.chunks });
-            a.add(@as(f32, 0.0625));
-            ints(&a, &.{ try g.ids(), 1 });
-            try k.go(s, 4, .{ p.rows, g.kv, z.chunks }, 128, &a);
-            a = .{};
-            ptrs(&a, &.{ pointers[17], pointers[18], pointers[19], pointers[1], pointers[20], pointers[15], pointers[16] });
-            ints(&a, &.{ g.heads, g.kv, g.heads / g.kv, 512, z.chunks, 1 });
-            try k.go(s, 5, .{ p.rows, g.heads, 1 }, 256, &a);
+            const use_fused = p.rows >= 64 and k.f_fused != null and blk: {
+                const v = std.c.getenv("TF_QWEN4_ATTN_FUSED") orelse break :blk true;
+                break :blk !std.mem.eql(u8, std.mem.span(v), "0");
+            };
+            if (use_fused) {
+                a = .{};
+                ptrs(&a, &.{ pointers[7], pointers[8], pointers[9], pointers[1], pointers[20], pointers[14], pointers[15], pointers[16] });
+                ints(&a, &.{ g.heads, g.kv, g.heads / g.kv, 512 });
+                a.add(@as(f32, 0.0625));
+                ints(&a, &.{ try g.ids(), 1 });
+                try cuda.launch.launch(k.f_fused.?, .{ .grid = .{ .x = @intCast(p.rows), .y = @intCast(g.kv), .z = 1 }, .block = .{ .x = 128 }, .shared = shared }, s, &a);
+            } else {
+                a = .{};
+                ptrs(&a, &.{ pointers[7], pointers[8], pointers[9], pointers[1], pointers[17], pointers[18], pointers[19], pointers[14], pointers[15], pointers[16] });
+                ints(&a, &.{ g.heads, g.kv, g.heads / g.kv, 512, z.chunks });
+                a.add(@as(f32, 0.0625));
+                ints(&a, &.{ try g.ids(), 1 });
+                if (p.rows <= 16 and k.f_ahead != null) {
+                    try cuda.launch.launch(k.f_ahead.?, .{ .grid = .{ .x = @intCast(p.rows), .y = @intCast(g.kv), .z = @intCast(z.chunks) }, .block = .{ .x = 128 }, .shared = shared_lanes }, s, &a);
+                } else {
+                    try k.go(s, 4, .{ p.rows, g.kv, z.chunks }, 128, &a);
+                }
+                a = .{};
+                ptrs(&a, &.{ pointers[17], pointers[18], pointers[19], pointers[1], pointers[20], pointers[15], pointers[16] });
+                ints(&a, &.{ g.heads, g.kv, g.heads / g.kv, 512, z.chunks, 1 });
+                try k.go(s, 5, .{ p.rows, g.heads, 1 }, 256, &a);
+            }
             if (!p.gate) return;
             a = .{};
             ptrs(&a, &.{ pointers[20], pointers[0], pointers[21], pointers[22] });

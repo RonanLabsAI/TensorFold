@@ -10,14 +10,20 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
         words: usize,
         output: B.Buffer = undefined,
         meta: B.Buffer = undefined,
+        argmax_part_buf: ?B.Buffer = null,
         sample: C.Module = undefined,
         argmax: C.Module = undefined,
         modules: usize = 0,
         buffers: usize = 0,
         draws: C.sample.Draws = undefined,
         greedy: C.Function = undefined,
+        greedy_part: ?C.Function = null,
+        greedy_reduce: ?C.Function = null,
         greedy_threads: u32 = 256,
         mask: C.Function = undefined,
+        const argmax_parts: usize = 64;
+        const argmax_max_split_rows: usize = 16;
+        const argmax_cand_bytes: usize = 16;
         pub fn bytes(vocab: usize, rows: usize, streams: usize) !usize {
             if (vocab == 0 or rows == 0 or rows > 128 or streams == 0 or streams > 128 or rows > std.math.maxInt(i32) / vocab) return error.Qwen4DrawShape;
             const metadata = try std.math.mul(usize, rows, @sizeOf(C.sample.Rule) + 4 + 4 * ((vocab + 31) / 32));
@@ -36,6 +42,8 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
             if (out.draws.draw_rows_fn == null) return error.Qwen4DrawRowsMissing;
             out.mask = try out.sample.function("tf_grammar_mask");
             out.greedy = try out.argmax.function("tf_argmax_rows_i32_kernel");
+            out.greedy_part = out.argmax.function("tf_argmax_rows_i32_part") catch null;
+            out.greedy_reduce = out.argmax.function("tf_argmax_rows_i32_reduce") catch null;
             const greedy_max = try out.greedy.attribute(.max_threads_per_block);
             if (try out.mask.attribute(.max_threads_per_block) < 256 or greedy_max < 256 or try out.draws.draw_rows_fn.?.attribute(.max_threads_per_block) < 1024) return error.Qwen4DrawThreads;
             out.greedy_threads = if (greedy_max >= 1024) 1024 else 256;
@@ -43,9 +51,13 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
             out.buffers = 1;
             out.output = try b.allocate((rows + streams) * 4);
             out.buffers = 2;
+            if (out.greedy_part != null and out.greedy_reduce != null) {
+                out.argmax_part_buf = b.allocate(argmax_max_split_rows * argmax_parts * argmax_cand_bytes) catch null;
+            }
             return out;
         }
         pub fn deinitDrained(d: *Self) void {
+            if (d.argmax_part_buf) |buf| d.backend.release(buf);
             if (d.buffers == 2) d.backend.release(d.output);
             if (d.buffers > 0) d.backend.release(d.meta);
             if (d.modules == 2) d.argmax.unload();
@@ -86,6 +98,22 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
                 const off = d.rows * @sizeOf(C.sample.Rule);
                 try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
                 try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, null);
+            } else if (n <= argmax_max_split_rows and d.vocab >= 32768 and d.greedy_part != null and d.greedy_reduce != null and d.argmax_part_buf != null) {
+                const pbuf = d.argmax_part_buf.?.ptr;
+                var args1: C.Args = .{};
+                args1.add(ptr);
+                args1.add(pbuf);
+                args1.add(@as(i64, @intCast(n)));
+                args1.add(@as(i64, @intCast(d.vocab)));
+                args1.add(@as(i64, @intCast(d.vocab)));
+                args1.add(@as(i32, 0));
+                try C.launch.launch(d.greedy_part.?, .{ .grid = .{ .x = @intCast(argmax_parts), .y = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &args1);
+                var args2: C.Args = .{};
+                args2.add(pbuf);
+                args2.add(output);
+                args2.add(@as(i64, @intCast(n)));
+                args2.add(@as(i32, @intCast(argmax_parts)));
+                try C.launch.launch(d.greedy_reduce.?, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = @intCast(argmax_parts) } }, d.backend.stream, &args2);
             } else {
                 var args: C.Args = .{};
                 args.add(ptr);

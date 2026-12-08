@@ -588,6 +588,12 @@ pub const Lanes = struct {
             // TF_DS_PLAIN_GUARD: default on for TP=1 (keeps full depth on C1..C8, switches to plain ~907 tok/s at C16
             // saturation), off for TP>=2 where DSpark wins at C16 (1,575 tok/s). Explicit 0/1 overrides.
             .plain_guard = drafting and if (std.c.getenv("TF_DS_PLAIN_GUARD")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else (self.m.world == 1),
+            .plain_streams = if (drafting and self.m.world == 1) blk: {
+                if (std.c.getenv("TF_DS_PLAIN_STREAMS")) |v| {
+                    break :blk std.fmt.parseInt(u32, std.mem.span(v), 10) catch 12;
+                }
+                break :blk 12;
+            } else 0,
         };
     }
 

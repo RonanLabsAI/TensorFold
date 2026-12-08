@@ -95,6 +95,14 @@ pub const Lanes = struct {
         break :vt v;
     };
 
+    fn plainStreams(drafting: bool, block: bool) u32 {
+        if (!drafting or block) return 0;
+        if (std.c.getenv("TF_GLM_PLAIN_STREAMS")) |v| {
+            return std.fmt.parseInt(u32, std.mem.span(v), 10) catch 12;
+        }
+        return 12;
+    }
+
     /// Round loop facts: copies up to max_rows, head chains to max_drafts, shared windows unless TF_GLM_SHARED=0.
     pub fn facts(self: *const Lanes) lanes.Model {
         const drafting = self.x.e.mtp;
@@ -118,6 +126,7 @@ pub const Lanes = struct {
             .shared_costs = if (block) &copy_policy.shared_costs else &.{}, // DFlash2's shared rounds keep main's prices
             .window_costs_lone = costs != null, // timed windows are one stream's: shared rounds keep the rule they had
             .shared_drafts = if (block) 0 else shared_head_drafts,
+            .plain_streams = if (sharing) plainStreams(drafting, block) else 0,
             .floor_rates = !block, // a chain's step costs a forward: --mtp-confidence cuts the rates' depth, not max_drafts
             .hidden_rows = sharing,
             .batch_rows = if (sharing) engine.shared_rows else 0,

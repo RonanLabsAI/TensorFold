@@ -304,6 +304,7 @@ pub const Fp8Experts = struct {
         };
         pub const fast_up_w1 = "_ZN14tf_fp8_experts15fp8_expert_fastILi2ELi2ELi1EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi";
         pub const fast_up_sk4 = "tf_fp8_expert_fast_up_sk4";
+        pub const fast_down_bf16_sk4 = "tf_fp8_expert_fast_down_bf16_sk4";
     };
 
     /// The decode form's sm_103 copies and the blocks they may hold (TF_SM103_EXPERTS).
@@ -314,6 +315,8 @@ pub const Fp8Experts = struct {
         up_w1_resident: usize = 0,
         up_sk4: ?Function = null,
         up_sk4_resident: usize = 0,
+        down_bf16_sk4: ?Function = null,
+        down_bf16_sk4_resident: usize = 0,
         sms: usize = 0,
     };
 
@@ -330,6 +333,10 @@ pub const Fp8Experts = struct {
         if (sm103Function(mod, symbols.fast_up_sk4)) |sk4| {
             x.up_sk4 = sk4;
             x.up_sk4_resident = @max(1, try sk4.occupancy(128, 0)) * sms;
+        } else |_| {}
+        if (sm103Function(mod, symbols.fast_down_bf16_sk4)) |dsk4| {
+            x.down_bf16_sk4 = dsk4;
+            x.down_bf16_sk4_resident = @max(1, try dsk4.occupancy(128, 0)) * sms;
         } else |_| {}
         return x;
     }
@@ -370,9 +377,11 @@ pub const Fp8Experts = struct {
         const ei: usize = @backingInt(epi);
         // decode rows take the sm_103 copy where the image has it: the same tiles and sums
         const fast: ?*const Fast = if (prompt) null else e.fast.get();
-        const use_sk4 = split_k and gate and fast != null and fast.?.up_sk4 != null and kg % 16 == 0 and kg >= 32;
+        const use_up_sk4 = split_k and gate and fast != null and fast.?.up_sk4 != null and kg % 16 == 0 and kg >= 32;
+        const use_dn_sk4 = split_k and epi == .down_bf16 and fast != null and fast.?.down_bf16_sk4 != null and kg % 16 == 0 and kg >= 16;
+        const use_sk4 = use_up_sk4 or use_dn_sk4;
         const use_w1 = !use_sk4 and gate and fast != null and fast.?.up_w1 != null and items * nb <= fast.?.sms * 2;
-        const resident = if (use_sk4) fast.?.up_sk4_resident else if (use_w1) fast.?.up_w1_resident else if (fast) |x| x.resident[ei] else e.resident[pi][ei];
+        const resident = if (use_up_sk4) fast.?.up_sk4_resident else if (use_dn_sk4) fast.?.down_bf16_sk4_resident else if (use_w1) fast.?.up_w1_resident else if (fast) |x| x.resident[ei] else e.resident[pi][ei];
         const grid: usize = if (prompt) @min(items * (nb / @as(usize, if (gate) 2 else 4)), resident) else if (use_sk4 or use_w1) @min(items * nb, resident) else @min((items * nb + 3) / 4, resident);
         if (grid < 1) return;
         var a: launch_.Args = .{};
@@ -387,7 +396,7 @@ pub const Fp8Experts = struct {
         a.add(@as(i32, @intCast(n)));
         a.add(if (gate) l.limit else @as(f32, 0.0));
         a.add(skip);
-        const f = if (use_sk4) fast.?.up_sk4.? else if (use_w1) fast.?.up_w1.? else if (fast) |x| x.fns[ei] else e.fns[pi][ei];
+        const f = if (use_up_sk4) fast.?.up_sk4.? else if (use_dn_sk4) fast.?.down_bf16_sk4.? else if (use_w1) fast.?.up_w1.? else if (fast) |x| x.fns[ei] else e.fns[pi][ei];
         const block_x: u32 = if (use_w1) 32 else 128;
         try launch_.launch(f, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = block_x, .y = 1, .z = 1 } }, s, &a);
     }

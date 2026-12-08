@@ -299,17 +299,27 @@ fn tables(l: Layer, c: Caches) !struct { latent.Table, latent.Table } {
     return .{ t, .{ .pt = c.pt, .ps = if (c.pks != 0) c.pks else c.ps, .page_rows = t.page_rows } };
 }
 
-fn writeKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, rows: usize, pos: u64) !void {
+pub fn writeKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, rows: usize, pos: u64) !void {
     const set = k.set;
-    const ix = l.index;
-    const kw_rows = ix.d + ix.heads;
     const t, const tk = try tables(l, c);
     var stamp = prof.span(k.prof, stream, .cache_write);
     try writeLatent(set, stream, l, c, s, t, pos, rows);
     stamp.end();
-    if (!ix.own) return; // a shared layer keeps no index keys
-    stamp = prof.span(k.prof, stream, .index_update);
-    try sparse.indexUpdate(set, stream, s.ikr, kw_rows, s.igr, ix.ln_w, ix.ln_b, ix.ape, c.ik, c.ig, c.pk, tk, pos, rows, ix.geom);
+    if (!l.index.own) return; // a shared layer keeps no index keys
+    try writeIndexKeysWithTable(k, stream, l, c, s, tk, rows, pos);
+}
+
+pub fn writeIndexKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, rows: usize, pos: u64) !void {
+    if (!l.index.own) return;
+    _, const tk = try tables(l, c);
+    try writeIndexKeysWithTable(k, stream, l, c, s, tk, rows, pos);
+}
+
+fn writeIndexKeysWithTable(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, tk: latent.Table, rows: usize, pos: u64) !void {
+    const ix = l.index;
+    const kw_rows = ix.d + ix.heads;
+    var stamp = prof.span(k.prof, stream, .index_update);
+    try sparse.indexUpdate(k.set, stream, s.ikr, kw_rows, s.igr, ix.ln_w, ix.ln_b, ix.ape, c.ik, c.ig, c.pk, tk, pos, rows, ix.geom);
     stamp.end();
 }
 

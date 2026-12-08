@@ -17,6 +17,52 @@ extern "C" __global__ void __launch_bounds__(256)
   glm_attn::chunks_wide<16>(qa, lc, pos, tok, cnt, po, pm, pl, rows, heads, w, scale, sparse, pt, pstep);
 }
 
+struct GlmAttnSeg {
+  const __nv_bfloat16* lc;
+  const int* pos;
+  const int* pt;
+  int64_t pstep;
+};
+
+struct GlmAttnSegs16 {
+  GlmAttnSeg s[16];
+  unsigned char row_seg[64];
+  unsigned char row_off[64];
+};
+
+// Batched latent cache write across up to 16 segments (up to 64 total rows, uint4 vectorized) in one launch.
+extern "C" __global__ void __launch_bounds__(64)
+    tf_glm_lat_write_segs(const __nv_bfloat16* lat, int64_t lat_stride, GlmAttnSegs16 segs, int64_t lw) {
+  glm_pdl::enter();
+  const int64_t r = blockIdx.x;
+  const int seg = (int)segs.row_seg[r];
+  const int64_t local_r = (int64_t)segs.row_off[r];
+  const GlmAttnSeg sg = segs.s[seg];
+  __nv_bfloat16* cache = const_cast<__nv_bfloat16*>(sg.lc);
+  const int64_t at = glm_pages::at<512>(sg.pt, sg.pstep / 2, (int64_t)sg.pos[0] + local_r, lw);
+  if ((lw & 7) == 0 && (lat_stride & 7) == 0 &&
+      (((uintptr_t)(cache + at) | (uintptr_t)(lat + r * lat_stride)) & 15) == 0) {
+    const int64_t n8 = lw >> 3;
+    const uint4* src4 = reinterpret_cast<const uint4*>(lat + r * lat_stride);
+    uint4* dst4 = reinterpret_cast<uint4*>(cache + at);
+    for (int64_t k = threadIdx.x; k < n8; k += blockDim.x) dst4[k] = src4[k];
+  } else {
+    for (int64_t k = threadIdx.x; k < lw; k += blockDim.x) cache[at + k] = lat[r * lat_stride + k];
+  }
+}
+
+// Batched dense 16-head attention across up to 16 segments (up to 64 total rows) in one launch (bit-exact with serial chunks_16).
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_16_segs(const __nv_bfloat16* qa, GlmAttnSegs16 segs, float* po, float* pm, float* pl,
+                          int64_t rows, int64_t heads, float scale) {
+  glm_pdl::enter();
+  const int seg = (int)segs.row_seg[blockIdx.x];
+  const int64_t local_r = (int64_t)segs.row_off[blockIdx.x];
+  const GlmAttnSeg sg = segs.s[seg];
+  glm_attn::chunks_wide<16, false, 0, false, true>(qa, sg.lc, sg.pos, nullptr, nullptr, po, pm, pl, rows, heads, 0,
+                                                   scale, 0, sg.pt, sg.pstep, nullptr, 1, 0, local_r);
+}
+
 extern "C" __global__ void __launch_bounds__(256)
     tf_glm_chunks_32(const __nv_bfloat16* qa, const __nv_bfloat16* lc, const int* pos, const int* tok, const int* cnt,
                      float* po, float* pm, float* pl, int64_t rows, int64_t heads, int64_t w, float scale, int sparse,

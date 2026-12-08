@@ -22,8 +22,10 @@ pub const Kernels = struct {
     replay: cuda.Function,
     replay_layers: cuda.Function,
     prep: cuda.Function,
+    prep_segs: ?cuda.Function = null,
     step: cuda.Function,
     step_decode: ?cuda.Function = null,
+    step_decode_segs: ?cuda.Function = null,
     out: cuda.Function,
     pdl: bool, // dependent launches (each entry opens with glm_pdl::enter()); the loader's caller opts in
     fast_step: bool = true, // barrier-free DIRECT KDA decode step for small windows (TF_GLM_FAST_KDA=0 opts out)
@@ -31,12 +33,93 @@ pub const Kernels = struct {
     pub fn load(m: cuda.Module) !Kernels {
         var k: Kernels = undefined;
         inline for (.{ "chain", "replay", "replay_layers", "prep", "step", "out" }) |name| @field(k, name) = try m.function("tf_glm_kda_" ++ name);
+        k.prep_segs = m.function("tf_glm_kda_prep_segs") catch null;
         k.step_decode = m.function("tf_glm_kda_step_decode") catch null;
+        k.step_decode_segs = m.function("tf_glm_kda_step_decode_segs") catch null;
         k.pdl = false;
         k.fast_step = if (std.c.getenv("TF_GLM_FAST_KDA")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         return k;
     }
 };
+
+pub const PrepSeg = extern struct {
+    p: u64 = 0,
+    cs: u64 = 0,
+    k_save: u64 = 0,
+    v_save: u64 = 0,
+    g_save: u64 = 0,
+    b_save: u64 = 0,
+    row0: c_int = 0,
+    rows: c_int = 0,
+};
+
+pub const PrepSegs16 = extern struct {
+    s: [16]PrepSeg = @splat(.{}),
+};
+
+pub const StepSeg = extern struct {
+    state_in: u64 = 0,
+    state_out: u64 = 0,
+    k_save: u64 = 0,
+    v_save: u64 = 0,
+    g_save: u64 = 0,
+    b_save: u64 = 0,
+    row0: c_int = 0,
+    rows: c_int = 0,
+};
+
+pub const StepSegs16 = extern struct {
+    s: [16]StepSeg = @splat(.{}),
+};
+
+/// Batched multi-row KDA across 2..16 contiguous segments (each 1..4 rows): 3 launches total instead of 3*S.
+pub fn chainSegs16(
+    ks: *const Kernels,
+    stream: cuda.Stream,
+    c: Chain,
+    n_segs: usize,
+    total_rows: usize,
+    max_seg_rows: usize,
+    prep_segs: PrepSegs16,
+    step_segs: StepSegs16,
+    out_buf: u64,
+    w: Wide,
+) !bool {
+    if (!ks.fast_step or n_segs < 2 or n_segs > 16 or max_seg_rows == 0 or max_seg_rows > 8) return false;
+    const f_prep = ks.prep_segs orelse return false;
+    const f_step = ks.step_decode_segs orelse return false;
+    try validate(c, total_rows);
+    const h: c_int = @intCast(c.heads);
+    const pdl = ks.pdl;
+    var a: cuda.Args = .{};
+    a.add(h);
+    a.add(c.p);
+    a.add(prep_segs);
+    a.add(@as(c_int, @intCast(c.p_stride)));
+    a.add(@as(c_int, @intCast(c.b_off)));
+    a.add(c.a);
+    a.add(@as(c_int, @intCast(c.a_stride)));
+    for ([_]u64{ c.conv_w, c.a_log, c.dt_bias }) |v| a.add(v);
+    a.add(c.lower);
+    a.add(w.q);
+    try cuda.launch.launch(f_prep, .{ .grid = .{ .x = @intCast(max_seg_rows), .y = @intCast(c.heads), .z = @intCast(n_segs) }, .block = .{ .x = 512 }, .pdl = pdl }, stream, &a);
+    var b: cuda.Args = .{};
+    b.add(h);
+    b.add(step_segs);
+    b.add(w.q);
+    b.add(w.y);
+    try cuda.launch.launch(f_step, .{ .grid = .{ .x = @intCast(c.heads), .y = dv / 4 / 8, .z = @intCast(n_segs) }, .block = .{ .x = 8 * 32 }, .pdl = pdl }, stream, &b);
+    var o: cuda.Args = .{};
+    o.add(h);
+    o.add(w.y);
+    o.add(c.g);
+    o.add(@as(c_int, @intCast(c.g_stride)));
+    o.add(c.norm_w);
+    o.add(c.eps);
+    o.add(out_buf);
+    try cuda.launch.launch(ks.out, .{ .grid = .{ .x = @intCast(total_rows), .y = @intCast(c.heads) }, .block = .{ .x = dv }, .pdl = pdl }, stream, &o);
+    return true;
+}
 
 /// One layer's chain inputs, `heads` heads: p rows [q|k|v|f_a|g_a|...] (beta at `b_off`), decay and gate rows, states.
 pub const Chain = struct {

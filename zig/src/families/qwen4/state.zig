@@ -152,7 +152,12 @@ pub fn State(comptime B: type) type {
             const was_spec = !s.final_only and s.rows > 1;
             if (s.final_only) {
                 if (count != 0 and count != s.rows) return error.Qwen4StatePhase;
-                if (count == s.rows) s.current_slot = s.write_base;
+                if (count == s.rows) {
+                    if (s.write_base != 0) {
+                        try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + s.write_base * s.layout.state_bytes, s.layout.state_bytes);
+                    }
+                    s.current_slot = 0;
+                }
                 s.final_only = false;
             } else if (count > 0) {
                 const next_slot = s.write_base + count - 1;

@@ -103,6 +103,8 @@ pub fn Gpu(comptime C: type) type {
         wy_gdn_enabled: bool = true,
         hc_norm_fused: ?C.Function = null,
         hc_writeback_fused: ?C.Function = null,
+        hc_dense_mix_fast: ?C.Function = null,
+        pdl: bool = false,
         rmsnorm_fn: ?C.Function = null,
         mtp_add_fn: ?C.Function = null,
         embed_u32_fn: ?C.Function = null,
@@ -123,6 +125,8 @@ pub fn Gpu(comptime C: type) type {
         pack_cols: ?C.Function = null,
         save_conv_fn: ?C.Function = null,
         gdn_batch_fn: ?C.Function = null,
+        gdn_batch_1024_fn: ?C.Function = null,
+        cublaslt_min_n: usize = 65536,
         absmax_bf16_fn: ?C.Function = null,
         quant_bf16_to_fp8_fn: ?C.Function = null,
         fast_bf16: bool = true,
@@ -172,7 +176,22 @@ pub fn Gpu(comptime C: type) type {
                 const v = std.c.getenv("TF_QWEN4_WY_GDN") orelse break :blk true;
                 break :blk !std.mem.eql(u8, std.mem.span(v), "0");
             };
-            var out: Self = .{ .gpa = a, .backend = b, .c = c, .rounding = rounding, .fast_bf16 = fastBf16Enabled(), .tcgen05_fp8 = tcgen05_on, .graphs_enabled = graphsEnabled(), .wy_gdn_enabled = wy_on };
+            const pdl_on = blk: {
+                const want = if (std.c.getenv("TF_QWEN4_PDL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+                if (!want) break :blk false;
+                if (@hasField(B, "context")) {
+                    if (b.context) |ctx| {
+                        const maj = ctx.attribute(.compute_capability_major) catch break :blk false;
+                        break :blk maj >= 9;
+                    }
+                }
+                break :blk false;
+            };
+            const lt_min_n: usize = if (std.c.getenv("TF_QWEN4_CUBLASLT_MIN_N")) |v|
+                std.fmt.parseInt(usize, std.mem.span(v), 10) catch 65536
+            else
+                65536;
+            var out: Self = .{ .gpa = a, .backend = b, .c = c, .rounding = rounding, .fast_bf16 = fastBf16Enabled(), .tcgen05_fp8 = tcgen05_on, .graphs_enabled = graphsEnabled(), .wy_gdn_enabled = wy_on, .pdl = pdl_on, .cublaslt_min_n = lt_min_n };
             errdefer out.drop();
             out.projection = try Projection.Kernels.load(b.driver, images.projection, false);
             if (out.fast_bf16) {
@@ -205,6 +224,7 @@ pub fn Gpu(comptime C: type) type {
                 out.pack_cols = mod.function("tf_qwen4_pack_cols") catch null;
                 out.save_conv_fn = mod.function("tf_qwen4_save_conv") catch null;
                 out.gdn_batch_fn = mod.function("tf_qwen4_gdn_step1_batch") catch null;
+                out.gdn_batch_1024_fn = mod.function("tf_qwen4_gdn_step1_batch_1024") catch null;
                 out.absmax_bf16_fn = mod.function("tf_qwen4_absmax_bf16") catch null;
                 out.quant_bf16_to_fp8_fn = mod.function("tf_qwen4_quant_bf16_to_fp8") catch null;
                 if (Gemms != void) out.gemms = Gemms.init(a, b.driver) catch null;
@@ -221,6 +241,7 @@ pub fn Gpu(comptime C: type) type {
                 if (out.fast_bf16) {
                     out.hc_norm_fused = amod.function("qwen4_hc_norm_fused") catch null;
                     out.hc_writeback_fused = amod.function("qwen4_hc_writeback_fused") catch null;
+                    out.hc_dense_mix_fast = amod.function("qwen4_hc_dense_mix_fast") catch null;
                 }
             }
             out.pointwise = try Pointwise.Kernels.load(b.driver, images.hc_scalar, false);
@@ -474,7 +495,7 @@ pub fn Gpu(comptime C: type) type {
             args.add(try out.buffer.at(out.offset));
             args.add(@as(i32, @intCast(out.rows)));
             args.add(@as(i32, @intCast(out.width)));
-            try C.launch.launch(f, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+            try g.launchPdl(f, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, &args);
         }
         pub fn loadGpuEmbed(g: *Self, weights: anytype, model: *const Model, p: *cfg.Problem) void {
             if (!gpuEmbedEnabled() or g.embed_u32_fn == null) return;
@@ -506,7 +527,7 @@ pub fn Gpu(comptime C: type) type {
             args.add(@as(i32, @intCast(rows)));
             args.add(@as(i32, @intCast(g.c.hidden)));
             args.add(@as(i32, @intCast(streams)));
-            try C.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(streams) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+            try g.launchPdl(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(streams) }, .block = .{ .x = 256 } }, &args);
         }
         pub fn embedTokens(g: *Self, tokens: []const u32, out: Tensor, streams: usize) !void {
             const need = @max(@as(usize, 128), tokens.len) * 4;
@@ -531,14 +552,14 @@ pub fn Gpu(comptime C: type) type {
                 a1.add(idx_ptr);
                 a1.add(has_ptr);
                 a1.add(@as(i32, @intCast(logits.width)));
-                try C.launch.launch(g.argmax_part_fn.?, .{ .grid = .{ .x = 64 }, .block = .{ .x = 256 } }, g.backend.stream, &a1);
+                try g.launchPdl(g.argmax_part_fn.?, .{ .grid = .{ .x = 64 }, .block = .{ .x = 256 } }, &a1);
                 var a2: C.Args = .{};
                 a2.add(val_ptr);
                 a2.add(idx_ptr);
                 a2.add(has_ptr);
                 a2.add(try out_buf.at(out_off));
                 a2.add(nblocks);
-                try C.launch.launch(g.argmax_reduce_fn.?, .{ .grid = .{ .x = 1 }, .block = .{ .x = 64 } }, g.backend.stream, &a2);
+                try g.launchPdl(g.argmax_reduce_fn.?, .{ .grid = .{ .x = 1 }, .block = .{ .x = 64 } }, &a2);
                 return;
             }
             const f = g.argmax_bf16_fn orelse return error.Qwen4HcBuffer;
@@ -546,7 +567,7 @@ pub fn Gpu(comptime C: type) type {
             args.add(try logits.buffer.at(logits.offset));
             args.add(try out_buf.at(out_off));
             args.add(@as(i32, @intCast(logits.width)));
-            try C.launch.launch(f, .{ .grid = .{ .x = 1 }, .block = .{ .x = 1024 } }, g.backend.stream, &args);
+            try g.launchPdl(f, .{ .grid = .{ .x = 1 }, .block = .{ .x = 1024 } }, &args);
         }
         pub fn mtpChainEnsureBuffers(g: *Self) !void {
             if (g.mtp_chain_toks == null) g.mtp_chain_toks = try g.backend.allocate(16 * 4);
@@ -685,6 +706,11 @@ pub fn Gpu(comptime C: type) type {
             g.mtp_graph_entries[target] = .{ .key = key, .exec = exec, .logits = logits, .scratch_used = scratch_used, .tick = g.mtp_graph_tick };
             return true;
         }
+        fn launchPdl(g: *const Self, f: C.Function, cfg_in: C.launch.Config, args: *C.Args) !void {
+            var cfg_use = cfg_in;
+            cfg_use.pdl = g.pdl;
+            try C.launch.launch(f, cfg_use, g.backend.stream, args);
+        }
         pub fn rmsnorm(g: *Self, n: Model.Norm, x: Tensor, y: Tensor, eps: f32) !void {
             const f = g.rmsnorm_fn orelse return error.Qwen4HcBuffer;
             var args: C.Args = .{};
@@ -693,7 +719,7 @@ pub fn Gpu(comptime C: type) type {
             args.add(try y.buffer.at(y.offset));
             args.add(eps);
             args.add(@as(i32, @intCast(x.width)));
-            try C.launch.launch(f, .{ .grid = .{ .x = @intCast(x.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+            try g.launchPdl(f, .{ .grid = .{ .x = @intCast(x.rows) }, .block = .{ .x = 256 } }, &args);
         }
         pub fn mtpAddStreams(g: *Self, branch: Tensor, h_fc: Tensor, out: Tensor) !void {
             const f = g.mtp_add_fn orelse return error.Qwen4HcBuffer;
@@ -705,7 +731,7 @@ pub fn Gpu(comptime C: type) type {
             args.add(@as(i32, @intCast(out.rows)));
             args.add(@as(i32, @intCast(g.c.hidden)));
             args.add(@as(i32, @intCast(g.c.streams)));
-            try C.launch.launch(f, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+            try g.launchPdl(f, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, &args);
         }
         pub fn indexedMtp(
             g: *Self,
@@ -932,7 +958,7 @@ pub fn Gpu(comptime C: type) type {
             args.add(@as(i32, @intCast(src_w)));
             args.add(@as(i32, @intCast(dst_w)));
             args.add(@as(i32, @intCast(col0)));
-            try C.launch.launch(f, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+            try g.launchPdl(f, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, &args);
             return true;
         }
         fn quantizeBf16ToFp8(g: *Self, src: u64, dst_fp8: u64, scale_dst: u64, total: usize) !void {
@@ -995,7 +1021,7 @@ pub fn Gpu(comptime C: type) type {
             const n: usize = @intCast(w.params.n);
             const k: usize = @intCast(w.params.k);
             if (x.width != k or x.kind != .bf16 or x.rows == 0 or x.rows > 7) return false;
-            if (n >= 65536 and x.rows >= 2) return false;
+            if (n >= 65536) return false;
             const x_addr = try x.buffer.at(x.offset);
             const y_addr = try dst.buffer.at(dst.offset + col0 * 2);
             const out_ld: i32 = @intCast(dst.width);
@@ -1008,7 +1034,7 @@ pub fn Gpu(comptime C: type) type {
                     args.add(@as(i32, @intCast(n)));
                     args.add(@as(i32, @intCast(k)));
                     args.add(out_ld);
-                    try C.launch.launch(sf, .{ .grid = .{ .x = @intCast(n), .y = @intCast(x.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+                    try g.launchPdl(sf, .{ .grid = .{ .x = @intCast(n), .y = @intCast(x.rows) }, .block = .{ .x = 256 } }, &args);
                     return true;
                 }
             }
@@ -1020,7 +1046,7 @@ pub fn Gpu(comptime C: type) type {
                 args.add(@as(i32, @intCast(n)));
                 args.add(@as(i32, @intCast(k)));
                 args.add(out_ld);
-                try C.launch.launch(fns[x.rows - 1], .{ .grid = .{ .x = @intCast((n + 3) / 4) }, .block = .{ .x = 128 } }, g.backend.stream, &args);
+                try g.launchPdl(fns[x.rows - 1], .{ .grid = .{ .x = @intCast((n + 3) / 4) }, .block = .{ .x = 128 } }, &args);
                 return true;
             }
             return false;
@@ -1040,7 +1066,7 @@ pub fn Gpu(comptime C: type) type {
             args.add(try out.buffer.at(out.offset));
             args.add(@as(i32, @intCast(n)));
             args.add(@as(i32, @intCast(k)));
-            try C.launch.launch(f, .{ .grid = .{ .x = @intCast(n), .y = @intCast(x.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+            try g.launchPdl(f, .{ .grid = .{ .x = @intCast(n), .y = @intCast(x.rows) }, .block = .{ .x = 256 } }, &args);
             return true;
         }
         pub fn project(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor) !void {
@@ -1052,7 +1078,7 @@ pub fn Gpu(comptime C: type) type {
                 const k: usize = @intCast(w.params.k);
                 const x_addr = try x.buffer.at(x.offset);
                 const y_addr = try y.buffer.at(y.offset);
-                if (Gemms != void and ((x.rows >= 8 and n >= 8) or (n >= 65536 and x.rows >= 2))) {
+                if (Gemms != void and ((x.rows >= 8 and n >= 8) or n >= g.cublaslt_min_n)) {
                     if (g.gemms) |*gm| {
                         if (try g.tryProjectFp8(gm, x_addr, w.weight.ptr, y_addr, x.rows, n, k)) return;
                         try gm.run(g.backend.stream, x_addr, w.weight.ptr, y_addr, x.rows, n, k, .bf16);
@@ -1068,7 +1094,7 @@ pub fn Gpu(comptime C: type) type {
                         args.add(@as(i32, @intCast(n)));
                         args.add(@as(i32, @intCast(k)));
                         args.add(@as(i32, @intCast(n)));
-                        try C.launch.launch(sf, .{ .grid = .{ .x = @intCast(n), .y = @intCast(x.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+                        try g.launchPdl(sf, .{ .grid = .{ .x = @intCast(n), .y = @intCast(x.rows) }, .block = .{ .x = 256 } }, &args);
                         return;
                     }
                 }
@@ -1083,7 +1109,7 @@ pub fn Gpu(comptime C: type) type {
                         args.add(@as(i32, @intCast(n)));
                         args.add(@as(i32, @intCast(k)));
                         args.add(@as(i32, @intCast(n)));
-                        try C.launch.launch(fns[chunk - 1], .{ .grid = .{ .x = @intCast((n + 3) / 4) }, .block = .{ .x = 128 } }, g.backend.stream, &args);
+                        try g.launchPdl(fns[chunk - 1], .{ .grid = .{ .x = @intCast((n + 3) / 4) }, .block = .{ .x = 128 } }, &args);
                         r += chunk;
                     }
                     return;
@@ -1105,7 +1131,7 @@ pub fn Gpu(comptime C: type) type {
             args.add(@as(i32, @intCast(n)));
             args.add(@as(i32, @intCast(k)));
             args.add(@as(i32, @intCast(streams)));
-            try C.launch.launch(sf, .{ .grid = .{ .x = @intCast(n), .y = @intCast(x.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+            try g.launchPdl(sf, .{ .grid = .{ .x = @intCast(n), .y = @intCast(x.rows) }, .block = .{ .x = 256 } }, &args);
             return true;
         }
         pub fn projectHcDownInject(g: *Self, w_down: Model.Matrix, w_inj: Model.Matrix, x: Tensor, y_down: Tensor, y_inj: Tensor, streams: usize) !bool {
@@ -1127,7 +1153,7 @@ pub fn Gpu(comptime C: type) type {
             args.add(@as(i32, @intCast(n_inj)));
             args.add(@as(i32, @intCast(k)));
             args.add(@as(i32, @intCast(streams)));
-            try C.launch.launch(f, .{ .grid = .{ .x = @intCast(n_down + n_inj), .y = @intCast(x.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+            try g.launchPdl(f, .{ .grid = .{ .x = @intCast(n_down + n_inj), .y = @intCast(x.rows) }, .block = .{ .x = 256 } }, &args);
             return true;
         }
         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
@@ -1140,7 +1166,7 @@ pub fn Gpu(comptime C: type) type {
                 args.add(eps);
                 args.add(@as(i32, @intCast(g.c.hidden)));
                 args.add(@as(i32, @intCast(g.c.streams)));
-                try C.launch.launch(g.hc_norm_fused.?, .{ .grid = .{ .x = @intCast(x.rows), .y = @intCast(g.c.streams) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+                try g.launchPdl(g.hc_norm_fused.?, .{ .grid = .{ .x = @intCast(x.rows), .y = @intCast(g.c.streams) }, .block = .{ .x = 256 } }, &args);
                 return;
             }
             const p: @import("hc_layout.zig").Call = .{ .rows = x.rows, .eps = eps };
@@ -1151,6 +1177,17 @@ pub fn Gpu(comptime C: type) type {
             try g.activation.?.encode(g.backend.stream, .{ .rows = @intCast(x.rows), .cols = @intCast(x.width), .streams = @intCast(streams), .injection = @intFromBool(injection) }, try view(Activation.View, &x), try view(Activation.View, &y));
         }
         pub fn hcMix(g: *Self, up: Tensor, x: Tensor, y: Tensor, sums: Tensor) !void {
+            if (g.fast_bf16 and g.trace == null and g.hc_dense_mix_fast != null and (g.c.hidden & 7) == 0) {
+                const n8 = g.c.hidden >> 3;
+                var args: C.Args = .{};
+                args.add(try up.buffer.at(up.offset));
+                args.add(try x.buffer.at(x.offset));
+                args.add(try y.buffer.at(y.offset));
+                args.add(@as(i32, @intCast(g.c.hidden)));
+                args.add(@as(i32, @intCast(g.c.streams)));
+                try g.launchPdl(g.hc_dense_mix_fast.?, .{ .grid = .{ .x = @intCast(x.rows), .y = @intCast((n8 + 31) / 32) }, .block = .{ .x = 32 } }, &args);
+                return;
+            }
             try g.hc.?.encode(g.backend.stream, .mix, .{ .rows = x.rows }, &.{ try view(Hc.View, &up), try view(Hc.View, &x), try view(Hc.View, &y), try view(Hc.View, &sums) });
         }
         pub fn canFuseWriteback(g: *const Self) bool {
@@ -1158,7 +1195,7 @@ pub fn Gpu(comptime C: type) type {
         }
         pub fn writebackFused(g: *Self, x: Tensor, branch: Tensor, raw_inj: Tensor, y: Tensor) !void {
             const f = g.hc_writeback_fused orelse return error.Qwen4HcBuffer;
-            const total = x.rows * g.c.hidden * g.c.streams;
+            const total = if ((g.c.hidden & 7) == 0) x.rows * (g.c.hidden >> 3) * g.c.streams else x.rows * g.c.hidden * g.c.streams;
             var args: C.Args = .{};
             args.add(try x.buffer.at(x.offset));
             args.add(try branch.buffer.at(branch.offset));
@@ -1168,7 +1205,7 @@ pub fn Gpu(comptime C: type) type {
             args.add(@as(i32, @intCast(g.c.hidden)));
             args.add(@as(i32, @intCast(g.c.streams)));
             args.add(@as(i32, @intFromEnum(g.rounding)));
-            try C.launch.launch(f, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+            try g.launchPdl(f, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, &args);
         }
         pub fn writeback(g: *Self, x: Tensor, branch: Tensor, injection: Tensor, y: Tensor) !void {
             try g.pointwise.?.encode(g.backend.stream, .{ .rows = @intCast(x.rows), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding }, .{ try view(Pointwise.View, &x), try view(Pointwise.View, &branch), try view(Pointwise.View, &injection), try view(Pointwise.View, &y) });
@@ -1307,7 +1344,7 @@ pub fn Gpu(comptime C: type) type {
                     args.add(try cs.buffer.at(cs.offset));
                     args.add(@as(i32, @intCast(width_bytes)));
                     args.add(@as(i32, @intCast(p.rows)));
-                    try C.launch.launch(sc_fn, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+                    try g.launchPdl(sc_fn, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, &args);
                 } else {
                     try @import("cuda_gdn.zig").saveConv(g.backend, p, dest, .{ .buffer = x.buffer, .offset = x.offset, .len = try x.bytes() }, cs);
                 }
@@ -1359,7 +1396,10 @@ pub fn Gpu(comptime C: type) type {
             args.add(@as(c_int, @intFromBool(g.c.gate == .sigmoid)));
             args.add(@as(c_int, wf));
             args.add(ptrs);
-            try C.launch.launch(f, .{ .grid = .{ .x = @intCast(g.c.value_heads), .y = @intCast(segments.len) }, .block = .{ .x = 1024 } }, g.backend.stream, &args);
+            const use_1024 = segments.len <= 4 and g.gdn_batch_1024_fn != null;
+            const fn_use = if (use_1024) g.gdn_batch_1024_fn.? else f;
+            const blk_x: u32 = if (use_1024) 1024 else 256;
+            try g.launchPdl(fn_use, .{ .grid = .{ .x = @intCast(g.c.value_heads), .y = @intCast(segments.len) }, .block = .{ .x = blk_x } }, &args);
             return true;
         }
         fn stateView(v: anytype) Tensor {

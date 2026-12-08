@@ -60,7 +60,12 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 .drafts = if (mtp_on) l.mtp_drafts else 1,
                 .window_costs = if (mtp_on) &gb300_window_costs else &.{},
                 .mtp_step_ms = if (mtp_on) 0.25 else 0.0,
-                .plain_streams = if (mtp_on) 2 else 0,
+                .plain_streams = if (mtp_on) blk: {
+                    if (std.c.getenv("TF_QWEN4_PLAIN_STREAMS")) |v| {
+                        break :blk std.fmt.parseInt(u32, std.mem.span(v), 10) catch 2;
+                    }
+                    break :blk 2;
+                } else 0,
             };
         }
         pub fn backend(l: *Self) be.Backend {

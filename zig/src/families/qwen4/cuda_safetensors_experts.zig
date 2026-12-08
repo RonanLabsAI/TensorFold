@@ -236,7 +236,18 @@ pub fn Experts(comptime C: type) type {
                 512;
             const is_prompt = rows > prompt_from;
             const tile: usize = if (is_prompt) 64 else 16;
-            const use_sk4 = g.fast_bf16 and rows <= 32;
+            const default_sk4_max: usize = if (self.fp8 != null) 32 else 7;
+            const sk4_max: usize = if (std.c.getenv("TF_QWEN4_SK4_MAX_ROWS")) |v|
+                std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_sk4_max
+            else
+                default_sk4_max;
+            const default_dn_sk4_max: usize = if (self.fp8 != null) 8 else 0;
+            const dn_sk4_max: usize = if (std.c.getenv("TF_QWEN4_DN_SK4_MAX_ROWS")) |v|
+                std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_dn_sk4_max
+            else
+                default_dn_sk4_max;
+            const use_sk4 = g.fast_bf16 and rows <= sk4_max;
+            const use_dn_sk4 = g.fast_bf16 and rows <= dn_sk4_max;
             const max_it = C.grouped.maxItems(pairs, moe.experts, tile);
             const plan: Plan = .{
                 .members = self.members.ptr,
@@ -254,7 +265,7 @@ pub fn Experts(comptime C: type) type {
                 .safetensors_fp8 => {
                     const k = &self.fp8.?;
                     try k.runSplitK(stream, .up, up_in, l, plan, is_prompt, scratch.addr, max_it, -1, use_sk4);
-                    try k.run(stream, .down_bf16, dn_in, l, plan, is_prompt, experts_b.addr, max_it, -1);
+                    try k.runSplitK(stream, .down_bf16, dn_in, l, plan, is_prompt, experts_b.addr, max_it, -1, use_dn_sk4);
                 },
                 .safetensors_bf16, .safetensors_bf16_fused => {
                     const k = &self.bf16.?;

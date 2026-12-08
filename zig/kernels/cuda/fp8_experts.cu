@@ -445,6 +445,57 @@ extern "C" __global__ void __launch_bounds__(128)
   }
 }
 
+// 4-warp in-CTA split-K decode form for M=1 BF16 down (requires KG % 16 == 0): fills all 160 SMs on GB300 at C1.
+extern "C" __global__ void __launch_bounds__(128)
+    tf_fp8_expert_fast_down_bf16_sk4(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+                                     const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB,
+                                     const int* __restrict__ items, const int* __restrict__ counts,
+                                     const int* __restrict__ members, void* __restrict__ out, int N, float limit,
+                                     int skip) {
+  __shared__ float smem[3][32][NTW * 4];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+  const int units = __ldg(counts) * NB;
+  const int SG = KG / PER_SCALE, NR = (NB * COLS) / 128;
+  const int kg_chunk = KG >> 2;
+  const int g_start = warp * kg_chunk, g_end = g_start + kg_chunk;
+  for (int unit = blockIdx.x; unit < units; unit += gridDim.x) {
+    const int it = unit / NB, cb = unit - it * NB;
+    const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+    if (e == skip) continue;
+    const uint4* blk = W + ((size_t)e * NB + cb) * (size_t)KG * BLOCK4;
+    const float* sc = scale + ((size_t)e * NR + (cb * COLS) / 128) * SG;
+    for (int r0 = 0; r0 < cnt; r0 += 16) {
+      const bool v0 = r0 + gq < cnt, v1 = r0 + gq + 8 < cnt;
+      const int pr0 = v0 ? __ldg(members + first + r0 + gq) : 0;
+      const int pr1 = v1 ? __ldg(members + first + r0 + gq + 8) : 0;
+      const int x0r = slots ? pr0 / slots : pr0, x1r = slots ? pr1 / slots : pr1;
+      const __nv_bfloat16* x0 = X + (size_t)x0r * x_stride;
+      const __nv_bfloat16* x1 = X + (size_t)x1r * x_stride;
+      float acc[1][1][NTW][4];
+#pragma unroll
+      for (int j = 0; j < NTW; ++j) acc[0][0][j][0] = acc[0][0][j][1] = acc[0][0][j][2] = acc[0][0][j][3] = 0.f;
+      fast::k_loop_hw_range<1>(acc, blk, sc, g_start, g_end, lane, t, x0, x1, v0, v1, NR * SG);
+      if (warp > 0) {
+#pragma unroll
+        for (int j = 0; j < NTW; ++j)
+#pragma unroll
+          for (int q = 0; q < 4; ++q) smem[warp - 1][lane][j * 4 + q] = acc[0][0][j][q];
+      }
+      __syncthreads();
+      if (warp == 0) {
+#pragma unroll
+        for (int w = 0; w < 3; ++w)
+#pragma unroll
+          for (int j = 0; j < NTW; ++j)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[0][0][j][q] += smem[w][lane][j * 4 + q];
+        epilogue<3, 1, 1>(acc, 0, out, N, cb * COLS + 2 * t, pr0, pr1, v0, v1, limit);
+      }
+      __syncthreads();
+    }
+  }
+}
+
 // The instances fp8_experts_cuda and fp8_experts_prompt_cuda launch: SwiGLU gate-up, fp32 and bf16 down.
 template __global__ void fp8_expert_kernel<2, 2, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);
 template __global__ void fp8_expert_kernel<1, 0, 4>(const __nv_bfloat16* __restrict__, int, int, const uint4* __restrict__, const float* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, int, float, int);

@@ -163,8 +163,48 @@ pub fn sparseAttentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache:
     try merge(set, stream, p, out, counts, rows, heads, lw, nch, true);
 }
 
+pub const AttnSeg = extern struct {
+    lc: u64 = 0,
+    pos: u64 = 0,
+    pt: u64 = 0,
+    pstep: i64 = 0,
+};
+
+pub const AttnSegs16 = extern struct {
+    s: [16]AttnSeg = @splat(.{}),
+    row_seg: [64]u8 = @splat(0),
+    row_off: [64]u8 = @splat(0),
+};
+
+/// Batched latent cache write across 2..16 segments (up to 64 total rows, lw=512) in one launch (bit-exact).
+pub fn latentWriteSegs16(set: glue.Set, stream: cuda.Stream, lat: u64, lat_stride: usize, segs: AttnSegs16, total_rows: usize, lw: usize) !void {
+    if (lw != 512 or total_rows < 2 or total_rows > 64) return error.LatentShape;
+    var a: cuda.Args = .{};
+    a.add(lat);
+    a.add(@as(i64, @intCast(lat_stride)));
+    a.add(segs);
+    a.add(@as(i64, @intCast(lw)));
+    try cuda_pdl.launch(set.glue.lat_write_segs, .{ .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 64 } }, stream, &a);
+}
+
+/// Batched dense 16-head attention + merge across 2..16 segments (up to 64 total rows) in two launches (bit-exact).
+pub fn attentionSegs16(set: glue.Set, stream: cuda.Stream, qa: u64, segs: AttnSegs16, p: Partials, out: u64, dummy: u64, total_rows: usize, heads: usize, lw: usize, nch: usize, scale: f32) !void {
+    if (lw != 512 or total_rows < 2 or total_rows > 64) return error.LatentShape;
+    var a: cuda.Args = .{};
+    a.add(qa);
+    a.add(segs);
+    a.add(p.po);
+    a.add(p.pm);
+    a.add(p.pl);
+    a.add(@as(i64, @intCast(total_rows)));
+    a.add(@as(i64, @intCast(heads)));
+    a.add(scale);
+    try cuda_pdl.launch(set.glue.chunks_16_segs, .{ .grid = .{ .x = @intCast(total_rows), .y = cdiv(heads, heads_tile), .z = @intCast(nch) }, .block = .{ .x = 256 }, .shared = glue.chunksSmem(heads_tile) }, stream, &a);
+    try merge(set, stream, p, out, dummy, total_rows, heads, lw, nch, false);
+}
+
 /// The partials and out hold the latent alone (the roped columns score, the values are the latent's).
-fn merge(set: glue.Set, stream: cuda.Stream, p: Partials, out: u64, counts: u64, rows: usize, heads: usize, lw: usize, nch: usize, sparse: bool) !void {
+pub fn merge(set: glue.Set, stream: cuda.Stream, p: Partials, out: u64, counts: u64, rows: usize, heads: usize, lw: usize, nch: usize, sparse: bool) !void {
     _ = try ropeOf(lw);
     var a: cuda.Args = .{};
     inline for (.{ p.po, p.pm, p.pl, out, counts, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(c_int, @intCast(nch)), @as(c_int, @intFromBool(sparse)) }) |v| a.add(v);

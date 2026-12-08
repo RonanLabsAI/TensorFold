@@ -332,10 +332,17 @@ pub const Model = struct {
         if (round.rdma_bf16) {
             std.log.info("dsv41: BF16 RDMA decode all-gather enabled (TF_RDMA_BF16=1, half wire payload)", .{});
         }
-        const dense_mxfp8 = m.fp8k != null and if (std.c.getenv("TF_DS_DENSE_MXFP8")) |v|
-            std.mem.eql(u8, std.mem.span(v), "1")
-        else
-            false;
+        var free_vram: usize = 0;
+        var total_vram: usize = 0;
+        const have_vram = d.api.cuMemGetInfo_v2(&free_vram, &total_vram) == cuda.abi.success;
+        const dense_mxfp8 = if (m.fp8k) |*fk| blk: {
+            const on = if (std.c.getenv("TF_DS_DENSE_MXFP8")) |v|
+                !std.mem.eql(u8, std.mem.span(v), "0")
+            else
+                fk.gb300 and (!have_vram or free_vram < (32 << 30));
+            fk.dense_mxfp8 = on;
+            break :blk on;
+        } else false;
         if (dense_mxfp8) std.log.info("dsv41: cuBLASLt MXFP8 dense projections enabled (TF_DS_DENSE_MXFP8=1)", .{});
         // Load-time FP8 -> BF16 dense/shared/Engram/DSpark + router gate weight cache for deterministic
         // cublasLt tcgen05 Tensor Cores (zero stream-K, zero atomics; verified 0 bit diffs across M=1..128).
