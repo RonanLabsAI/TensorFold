@@ -11,13 +11,13 @@ pub fn Batch(comptime S: type) type {
         pub fn count(b: *const Self) !usize {
             if (b.items.len == 0) return error.Qwen4EmptyBatch;
             var total: usize = 0;
-            const max_item: usize = if (b.items.len == 1) 512 else 16;
+            const max_item: usize = if (b.items.len == 1) 1024 else 16;
             for (b.items, 0..) |item, i| {
                 if (item.tokens.len == 0 or item.tokens.len > max_item) return error.Qwen4BatchWindow;
                 for (b.items[0..i]) |prior| if (prior.state == item.state) return error.Qwen4DuplicateStream;
                 total = try std.math.add(usize, total, item.tokens.len);
             }
-            if (total > 512) return error.Qwen4BatchRows;
+            if (total > 1024) return error.Qwen4BatchRows;
             return total;
         }
         pub fn begin(b: *Self) !void {

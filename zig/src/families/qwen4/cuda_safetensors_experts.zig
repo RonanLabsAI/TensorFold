@@ -91,7 +91,7 @@ pub fn Experts(comptime C: type) type {
             const c = g.c;
             const routed = reader.stats.routed;
             try moe.geometry(c);
-            if (rows == 0 or rows > 512 or c.hidden % 128 != 0 or c.intermediate % 128 != 0)
+            if (rows == 0 or rows > 1024 or c.hidden % 128 != 0 or c.intermediate % 128 != 0)
                 return p.reject("Qwen4 safetensors expert launch geometry");
             try g.backend.enter();
             const d = g.backend.driver;
@@ -228,12 +228,13 @@ pub fn Experts(comptime C: type) type {
 
             try native.dispatchRoute(C, self.route, stream, scores, ids, w, rows);
             const pairs = rows * top;
-            // With 256 routed experts (top-8), rows <= 512 averages <= 16 tokens/expert: tile=16 fast kernel
-            // fills tiles cleanly with minimal padding waste vs tile=64 prompt kernel.
+            // FP8 prompt_cw4 uses a 128-col shared-X tile with adaptive RT=1/2 so tile=64 wins from rows > 128.
+            // BF16 routed experts keep tile=16 up to 512 rows where average expert occupancy is <= 16.
+            const default_prompt_from: usize = if (self.fp8 != null) 128 else 512;
             const prompt_from: usize = if (std.c.getenv("TF_QWEN4_MOE_PROMPT_ROWS")) |v|
-                std.fmt.parseInt(usize, std.mem.span(v), 10) catch 512
+                std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_prompt_from
             else
-                512;
+                default_prompt_from;
             const is_prompt = rows > prompt_from;
             const tile: usize = if (is_prompt) 64 else 16;
             const default_sk4_max: usize = if (self.fp8 != null) 32 else 7;

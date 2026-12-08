@@ -111,7 +111,7 @@ pub const Grouped = struct {
                 return a.runPrompt(s, epi == .up, in, l, p, out, items);
             },
             .fp8g => return (g.fp8g orelse return error.FormatNotLoaded).run(s, epi, in, l, p, true, out, items, skip),
-            .nvfp4 => return (g.nvfp4 orelse return error.FormatNotLoaded).runPrompt(s, epi, in, l, p, out, items, skip),
+            .nvfp4 => return (g.nvfp4 orelse return error.FormatNotLoaded).runPromptPairs(s, epi, in, l, p, out, items, pairs, skip),
             .nvfp4_csf0 => return (g.nvfp4_csf0 orelse return error.FormatNotLoaded).runPrompt(s, epi, in, l, p, out, items, skip),
             .iq2xxs => return iq2Run(g.iq2xxs orelse return error.FormatNotLoaded, s, true, epi, in, l, p, out, items, skip),
             .bf16 => return (g.bf16 orelse return error.FormatNotLoaded).run(s, true, epi, in, l, p, out, items, skip),
@@ -305,6 +305,16 @@ pub const Fp8Experts = struct {
         pub const fast_up_w1 = "_ZN14tf_fp8_experts15fp8_expert_fastILi2ELi2ELi1EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi";
         pub const fast_up_sk4 = "tf_fp8_expert_fast_up_sk4";
         pub const fast_down_bf16_sk4 = "tf_fp8_expert_fast_down_bf16_sk4";
+        pub const fast_pf4 = [3][:0]const u8{
+            "tf_fp8_expert_fast_up_pf4",
+            "tf_fp8_expert_fast_down_f32_pf4",
+            "tf_fp8_expert_fast_down_bf16_pf4",
+        };
+        pub const prompt_cw4 = [3][:0]const u8{
+            "tf_fp8_expert_prompt_up_cw4",
+            "tf_fp8_expert_prompt_down_f32_cw4",
+            "tf_fp8_expert_prompt_down_bf16_cw4",
+        };
     };
 
     /// The decode form's sm_103 copies and the blocks they may hold (TF_SM103_EXPERTS).
@@ -317,8 +327,24 @@ pub const Fp8Experts = struct {
         up_sk4_resident: usize = 0,
         down_bf16_sk4: ?Function = null,
         down_bf16_sk4_resident: usize = 0,
+        pf4: ?[3]Function = null,
+        prompt_cw4: ?[3]Function = null,
         sms: usize = 0,
     };
+
+    fn pf4Enabled() bool {
+        return !off(std.c.getenv("TF_FP8_PF4"));
+    }
+
+    fn promptCw4Enabled() bool {
+        return !off(std.c.getenv("TF_FP8_PROMPT_CW4"));
+    }
+
+    fn resolveTriple(mod: Module, names: [3][:0]const u8) ![3]Function {
+        var f: [3]Function = undefined;
+        for (names, &f) |name, *x| x.* = try sm103Function(mod, name);
+        return f;
+    }
 
     fn resolveFast(mod: Module, sms: usize) !Fast {
         var x: Fast = .{ .fns = undefined, .resident = undefined, .sms = sms };
@@ -338,6 +364,8 @@ pub const Fp8Experts = struct {
             x.down_bf16_sk4 = dsk4;
             x.down_bf16_sk4_resident = @max(1, try dsk4.occupancy(128, 0)) * sms;
         } else |_| {}
+        if (pf4Enabled()) x.pf4 = resolveTriple(mod, symbols.fast_pf4) catch null;
+        if (promptCw4Enabled()) x.prompt_cw4 = resolveTriple(mod, symbols.prompt_cw4) catch null;
         return x;
     }
 
@@ -375,14 +403,17 @@ pub const Fp8Experts = struct {
         const n = if (gate) l.width else l.dims;
         const pi: usize = @intFromBool(prompt);
         const ei: usize = @backingInt(epi);
-        // decode rows take the sm_103 copy where the image has it: the same tiles and sums
-        const fast: ?*const Fast = if (prompt) null else e.fast.get();
-        const use_up_sk4 = split_k and gate and fast != null and fast.?.up_sk4 != null and kg % 16 == 0 and kg >= 32;
-        const use_dn_sk4 = split_k and epi == .down_bf16 and fast != null and fast.?.down_bf16_sk4 != null and kg % 16 == 0 and kg >= 16;
+        const fast: ?*const Fast = e.fast.get();
+        const use_prompt_cw4 = prompt and fast != null and fast.?.prompt_cw4 != null and nb % 4 == 0 and kg % 4 == 0 and kg >= 4;
+        const use_up_sk4 = !prompt and split_k and gate and fast != null and fast.?.up_sk4 != null and kg % 16 == 0 and kg >= 32;
+        const use_dn_sk4 = !prompt and split_k and epi == .down_bf16 and fast != null and fast.?.down_bf16_sk4 != null and kg % 16 == 0 and kg >= 16;
         const use_sk4 = use_up_sk4 or use_dn_sk4;
-        const use_w1 = !use_sk4 and gate and fast != null and fast.?.up_w1 != null and items * nb <= fast.?.sms * 2;
-        const resident = if (use_up_sk4) fast.?.up_sk4_resident else if (use_dn_sk4) fast.?.down_bf16_sk4_resident else if (use_w1) fast.?.up_w1_resident else if (fast) |x| x.resident[ei] else e.resident[pi][ei];
-        const grid: usize = if (prompt) @min(items * (nb / @as(usize, if (gate) 2 else 4)), resident) else if (use_sk4 or use_w1) @min(items * nb, resident) else @min((items * nb + 3) / 4, resident);
+        // pf4 1-warp/CTA zero-SMEM L2::256B wins cleanly on down projections (M=1, 16 warps/SM, +3% C16);
+        // gate-up (M=2) keeps up_sk4 / fp8_expert_fast so mid-batch decode avoids lower-occupancy stalls.
+        const use_pf4 = !prompt and !gate and !use_sk4 and fast != null and fast.?.pf4 != null and kg % 4 == 0 and kg >= 4;
+        const use_w1 = !prompt and !use_sk4 and !use_pf4 and gate and fast != null and fast.?.up_w1 != null and items * nb <= fast.?.sms * 2;
+        const resident = if (use_up_sk4) fast.?.up_sk4_resident else if (use_dn_sk4) fast.?.down_bf16_sk4_resident else if (use_w1) fast.?.up_w1_resident else if (!prompt and fast != null) fast.?.resident[ei] else e.resident[pi][ei];
+        const grid: usize = if (use_prompt_cw4) items * (nb / 4) else if (prompt) @min(items * (nb / @as(usize, if (gate) 2 else 4)), resident) else if (use_pf4) items * nb else if (use_sk4 or use_w1) @min(items * nb, resident) else @min((items * nb + 3) / 4, resident);
         if (grid < 1) return;
         var a: launch_.Args = .{};
         a.add(in.x);
@@ -396,8 +427,8 @@ pub const Fp8Experts = struct {
         a.add(@as(i32, @intCast(n)));
         a.add(if (gate) l.limit else @as(f32, 0.0));
         a.add(skip);
-        const f = if (use_up_sk4) fast.?.up_sk4.? else if (use_dn_sk4) fast.?.down_bf16_sk4.? else if (use_w1) fast.?.up_w1.? else if (fast) |x| x.fns[ei] else e.fns[pi][ei];
-        const block_x: u32 = if (use_w1) 32 else 128;
+        const f = if (use_prompt_cw4) fast.?.prompt_cw4.?[ei] else if (use_up_sk4) fast.?.up_sk4.? else if (use_dn_sk4) fast.?.down_bf16_sk4.? else if (use_pf4) fast.?.pf4.?[ei] else if (use_w1) fast.?.up_w1.? else if (!prompt and fast != null) fast.?.fns[ei] else e.fns[pi][ei];
+        const block_x: u32 = if (use_pf4 or use_w1) 32 else 128;
         try launch_.launch(f, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = block_x, .y = 1, .z = 1 } }, s, &a);
     }
 
@@ -534,6 +565,8 @@ pub const Nvfp4Experts = struct {
     pub const Sm103 = struct {
         fns: [2][4]Function, // wide, deep; by run's entry index (SwiGLU, fp32 down, bf16 down, relu^2 up)
         resident: [2][4]usize,
+        reg: ?[4]Function = null, // zero-SMEM L2::256B PF=4 1-warp/CTA decode (TF_NVFP4_REG)
+        reg8_up: ?Function = null, // zero-SMEM L2::256B PF=8 1-warp/CTA SwiGLU for low-unit C1 decode
         sms: usize,
         split: ?[4]Function = null, // by the same index; null without the entries or under TF_NVFP4_SPLIT=0
         split_resident: [4]usize = @splat(0),
@@ -542,6 +575,13 @@ pub const Nvfp4Experts = struct {
             .{ "tf_nvfp4_decode_swiglu", "tf_nvfp4_decode_down_f32", "tf_nvfp4_decode_down_bf16", "tf_nvfp4_decode_relu2" },
             .{ "tf_nvfp4_decode_swiglu_deep", "tf_nvfp4_decode_down_f32_deep", "tf_nvfp4_decode_down_bf16_deep", "tf_nvfp4_decode_relu2_deep" },
         };
+        pub const reg_entries = [4][:0]const u8{
+            "tf_nvfp4_decode_swiglu_reg",
+            "tf_nvfp4_decode_down_f32_reg",
+            "tf_nvfp4_decode_down_bf16_reg",
+            "tf_nvfp4_decode_relu2_reg",
+        };
+        pub const reg8_up_entry: [:0]const u8 = "tf_nvfp4_decode_swiglu_reg8";
         pub const split_entries = [4][:0]const u8{ "tf_nvfp4_split_swiglu", "tf_nvfp4_split_down_f32", "tf_nvfp4_split_down_bf16", "tf_nvfp4_split_relu2" };
         pub const stages = [2]usize{ 4, 16 };
         pub const deep_groups = 4; // k32 groups a deep iteration: K / 32 a multiple of it
@@ -581,8 +621,18 @@ pub const Nvfp4Experts = struct {
                 x.fns[v][i] = f;
                 x.resident[v][i] = @max(1, try f.occupancy(128, need)) * sms;
             };
+            if (regEnabled()) {
+                x.reg = resolveReg(mod) catch null;
+                x.reg8_up = sm103Function(mod, reg8_up_entry) catch null;
+            }
             if (splitEnabled()) x.split = resolveSplit(mod, sms, &x.split_resident) catch null;
             return x;
+        }
+
+        fn resolveReg(mod: Module) ![4]Function {
+            var f: [4]Function = undefined;
+            for (reg_entries, &f) |name, *x| x.* = try sm103Function(mod, name);
+            return f;
         }
 
         fn resolveSplit(mod: Module, sms: usize, resident: *[4]usize) ![4]Function {
@@ -603,6 +653,10 @@ pub const Nvfp4Experts = struct {
         return !off(std.c.getenv("TF_NVFP4_SPLIT"));
     }
 
+    pub fn regEnabled() bool {
+        return !off(std.c.getenv("TF_NVFP4_REG"));
+    }
+
     pub fn unload(e: *Nvfp4Experts) void {
         e.mod.unload();
     }
@@ -617,7 +671,10 @@ pub const Nvfp4Experts = struct {
         // the sm_103 rows read inputs 8 bytes at a time: rows 16-byte aligned (the engines' always are)
         const fast: ?*const Sm103 = if (e.sm103.get()) |x| (if (in.x % 16 == 0 and in.stride % 8 == 0) x else null) else null;
         const form = if (fast) |x| Sm103.pick(items, units, kg, x.sms, x.split != null) else .wide;
-        const grid = if (fast) |x| switch (form) {
+        const use_reg8 = fast != null and form == .deep and ei == 0 and fast.?.reg8_up != null and kg % 8 == 0 and kg >= 8;
+        const use_reg4 = fast != null and form != .split and !use_reg8 and fast.?.reg != null and kg % 4 == 0 and kg >= 4;
+        const use_reg = use_reg8 or use_reg4;
+        const grid = if (use_reg) units else if (fast) |x| switch (form) {
             .split => @min(2 * units, x.split_resident[ei]),
             .deep => @min((units + 3) / 4, x.resident[1][ei]),
             .wide => @min((units + 3) / 4, x.resident[0][ei]),
@@ -635,6 +692,10 @@ pub const Nvfp4Experts = struct {
         a.add(@as(i32, @intCast(if (gate) l.width else l.dims)));
         a.add(if (gate) l.limit else @as(f32, 0.0));
         a.add(skip);
+        if (use_reg) {
+            const fn_reg = if (use_reg8) fast.?.reg8_up.? else fast.?.reg.?[ei];
+            return launch_.launch(fn_reg, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+        }
         if (fast) |x| {
             const parts: usize = if (ei == 0) 2 else 1;
             const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 }, .shared = switch (form) {
@@ -653,23 +714,36 @@ pub const Nvfp4Experts = struct {
 
     /// Prompt rows on a plan of at most `items` items of 64 pairs: up (relu^2 or SwiGLU by the layer), bf16 sums down.
     pub fn runPrompt(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
+        return e.runPromptPairs(s, epi, in, l, p, out, items, 0, skip);
+    }
+
+    pub fn runPromptPairs(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, pairs: usize, skip: i32) !void {
         if (epi == .down_f32) return error.EpilogueNotBuilt;
         const gate = epi == .up;
         const parts: usize = if (gate and !l.relu2) 2 else 1;
+        const kg = (if (gate) l.dims else l.width) / 32;
         const nb = (if (gate) l.width else l.dims) / cols;
         if (items < 1) return;
+        const fast: ?*const Sm103 = if (e.sm103.get()) |x| (if (in.x % 16 == 0 and in.stride % 8 == 0) x else null) else null;
+        // Sparse prompt batches (average <= 8 routed pairs/expert, e.g. short prompts or C16 verify) run 2x+ faster on
+        // the zero-SMEM L2::256B 1-warp/CTA kernel than staging 64-row tiles in SMEM, with identical FP32 sum order.
+        const use_reg_prompt = fast != null and fast.?.reg != null and pairs > 0 and l.experts > 0 and pairs <= l.experts * 8 and kg % 4 == 0 and kg >= 4;
         var a: launch_.Args = .{};
         a.add(in.x);
         a.add(@as(i32, @intCast(in.stride)));
         a.add(@as(i32, @intCast(if (gate) in.slots else 0)));
         a.add(if (gate) l.up else l.down);
         a.add(if (gate) l.up_scale else l.down_scale);
-        a.add(@as(i32, @intCast((if (gate) l.dims else l.width) / 32)));
+        a.add(@as(i32, @intCast(kg)));
         a.add(@as(i32, @intCast(nb)));
         for ([_]u64{ p.items, p.counts, p.members, out }) |v| a.add(v);
         a.add(@as(i32, @intCast(if (gate) l.width else l.dims)));
         a.add(if (gate) l.limit else @as(f32, 0.0));
         a.add(skip);
+        if (use_reg_prompt) {
+            const ei: usize = if (gate and l.relu2) 3 else @backingInt(epi);
+            return launch_.launch(fast.?.reg.?[ei], .{ .grid = .{ .x = @intCast(items * nb), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+        }
         const fi: usize = if (!gate) 2 else if (l.relu2) 0 else 1;
         const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + prompt_wn[fi] - 1) / prompt_wn[fi])), .y = 1, .z = 1 }, .block = .{ .x = @intCast(prompt_wn[fi] * 32), .y = 1, .z = 1 }, .shared = prompt_layout.promptSmem(parts, prompt_wn[fi]) };
         try launch_.launch(if (e.prompt_fast.get()) |x| x[fi] else e.prompt_fns[fi], cfg, s, &a);

@@ -32,12 +32,18 @@ pub fn maxBatchRows(o: Options) !usize {
     return @min(@as(usize, 128), try std.math.mul(usize, o.window, o.streams));
 }
 pub fn maxBatchRowsFor(backend: Backend, o: Options) !usize {
+    return maxBatchRowsWithWeights(backend, o, 0);
+}
+pub fn maxBatchRowsWithWeights(backend: Backend, o: Options, weights: u64) !usize {
     const base = try maxBatchRows(o);
     if (backend != .cuda) return base;
+    // FP8 checkpoints (< 50 GiB) benefit from 1024-row prefill chunks without scratch pressure on decode;
+    // BF16 checkpoints (>= 50 GiB) keep 512-row default to preserve C2/C4/C16 decode throughput.
+    const default_cap: usize = if (weights >= 50 * 1024 * 1024 * 1024) 512 else 1024;
     const cap: usize = if (std.c.getenv("TF_QWEN4_PREFILL_CHUNK")) |v|
-        @max(@as(usize, 16), @min(@as(usize, 512), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 512))
+        @max(@as(usize, 16), @min(@as(usize, 1024), std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_cap))
     else
-        512;
+        default_cap;
     return @max(base, @min(cap, o.capacity));
 }
 pub const Plan = struct {
@@ -53,7 +59,7 @@ pub const Plan = struct {
         if (o.capacity == 0 or o.capacity > c.context or o.capacity > std.math.maxInt(i32)) return p.reject("--context");
         if (o.window == 0 or o.window > 16) return p.reject("--window");
         if (o.streams == 0 or o.streams > 128) return p.reject("--parallel");
-        var rows = try maxBatchRowsFor(backend, o);
+        var rows = try maxBatchRowsWithWeights(backend, o, weights);
         const min_rows = try maxBatchRows(o);
         while (true) {
             if (try makeForRows(c, backend, g, weights, o, rows)) |plan| return plan;

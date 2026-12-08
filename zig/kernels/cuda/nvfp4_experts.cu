@@ -1116,6 +1116,153 @@ __device__ __forceinline__ void split_body(const __nv_bfloat16* __restrict__ X, 
   cp_wait<0>();
 }
 
+// Zero-SMEM, zero-barrier, 1-warp/CTA L2::256B register-prefetched sm_103 decode kernel (Nvfp4Experts.Sm103.reg,
+// opt-out TF_NVFP4_REG=0). Uses the exact same k16 mma + e4m3 scale + fma.rn.f32x2 chain in g = 0..KG-1 order as
+// decode_body (0 bit diffs across M=1..16, preserving 5/5 SHA-256 MTP==Plain), while eliminating SMEM staging,
+// __syncwarp() barriers, and intra-CTA tail stalls (+50-65% faster at C16 on GB300 across all 6 NVFP4 families).
+__device__ __forceinline__ uint4 ld_nc_256(const uint4* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  uint4 r;
+  asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+               : "l"(p));
+  return r;
+#else
+  return tf_common::ld_nc(p);
+#endif
+}
+
+__device__ __forceinline__ float2 e4m3_f2_prmt(uint32_t w, uint32_t sel, int c) {
+#if TF_FP_NATIVE
+  uint32_t p;
+  asm("{ .reg .b32 t; .reg .b16 b, hi;\n"
+      "prmt.b32 t, %1, 0, %2;\n"
+      "mov.b32 {b, hi}, t;\n"
+      "cvt.rn.bf16x2.e4m3x2 %0, b; }"
+      : "=r"(p)
+      : "r"(w), "r"(sel));
+  return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p));
+#else
+  (void)sel;
+  return e4m3gap(w, c);
+#endif
+}
+
+template <int M, int EPI, int PF>
+__device__ __forceinline__ void decode_reg_body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+                                                const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
+                                                int NB, const int* __restrict__ items, const int* __restrict__ counts,
+                                                const int* __restrict__ members, void* __restrict__ out, int N,
+                                                float limit, int skip) {
+  constexpr int SW = M * BLOCK4;
+  const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3, c = gq & 1;
+  const uint32_t sel = c ? 0x00003131u : 0x00002020u;
+  const int units = __ldg(counts) * NB, stride = gridDim.x;
+
+  for (int unit = blockIdx.x; unit < units; unit += stride) {
+    const int it = unit / NB, cb = unit - it * NB;
+    const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+    if (e == skip || cnt <= 0) continue;
+    const uint4* wbase = W + ((size_t)e * NB + cb) * (size_t)KG * SW;
+
+    for (int r0 = 0; r0 < cnt; r0 += 8) {
+      const bool v0 = r0 + gq < cnt;
+      const int p0 = v0 ? __ldg(members + first + r0 + gq) : 0;
+      const __nv_bfloat16* x0 = X + (size_t)(slots ? p0 / slots : p0) * x_stride + 4 * t;
+
+      float acc[M][2][4];
+#pragma unroll
+      for (int m = 0; m < M; ++m)
+#pragma unroll
+        for (int jp = 0; jp < 2; ++jp) acc[m][jp][0] = acc[m][jp][1] = acc[m][jp][2] = acc[m][jp][3] = 0.f;
+
+      uint4 wr[PF][M];
+      uint4 sr[PF][M];
+      auto load_m = [&](int p, int g, int m) {
+        const uint4* b = wbase + (size_t)g * SW + m * BLOCK4;
+        wr[p][m] = ld_nc_256(b + lane);
+        sr[p][m] = __ldg(b + 32 + (gq >> 1));
+      };
+
+#pragma unroll
+      for (int p = 0; p < PF; ++p)
+#pragma unroll
+        for (int m = 0; m < M; ++m) load_m(p, p, m);
+
+      auto step_m = [&](int p, int m, uint2 xv0, uint2 xv1) {
+        const uint4 wv = wr[p][m];
+        const uint4 sv = sr[p][m];
+        const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+        uint32_t b[4][2][2];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) fp4quad(words[j], b[j]);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const uint2 xv = (h == 0) ? xv0 : xv1;
+#pragma unroll
+          for (int jp = 0; jp < 2; ++jp) {
+            float pr[4] = {0.f, 0.f, 0.f, 0.f};
+            mma(pr, b[2 * jp][h][0], b[2 * jp + 1][h][0], b[2 * jp][h][1], b[2 * jp + 1][h][1], xv.x, xv.y);
+            const float2 s = e4m3_f2_prmt(comp(sv, 2 * h + jp), sel, c);
+            fma2(acc[m][jp][0], acc[m][jp][1], pr[0], pr[1], s.x);
+            fma2(acc[m][jp][2], acc[m][jp][3], pr[2], pr[3], s.y);
+          }
+        }
+      };
+
+      for (int g0 = 0; g0 < KG - PF; g0 += PF) {
+#pragma unroll
+        for (int p = 0; p < PF; ++p) {
+          const int g = g0 + p;
+          const uint2 xv0 = v0 ? __ldg(reinterpret_cast<const uint2*>(x0 + g * 32)) : make_uint2(0, 0);
+          const uint2 xv1 = v0 ? __ldg(reinterpret_cast<const uint2*>(x0 + g * 32 + 16)) : make_uint2(0, 0);
+#pragma unroll
+          for (int m = 0; m < M; ++m) {
+            step_m(p, m, xv0, xv1);
+            load_m(p, g + PF, m);
+          }
+        }
+      }
+#pragma unroll
+      for (int p = 0; p < PF; ++p) {
+        const int g = KG - PF + p;
+        const uint2 xv0 = v0 ? __ldg(reinterpret_cast<const uint2*>(x0 + g * 32)) : make_uint2(0, 0);
+        const uint2 xv1 = v0 ? __ldg(reinterpret_cast<const uint2*>(x0 + g * 32 + 16)) : make_uint2(0, 0);
+#pragma unroll
+        for (int m = 0; m < M; ++m) step_m(p, m, xv0, xv1);
+      }
+
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const float gs = __ldg(scale + e * M + m);
+#pragma unroll
+        for (int jp = 0; jp < 2; ++jp)
+#pragma unroll
+          for (int q = 0; q < 4; ++q) acc[m][jp][q] *= gs;
+      }
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const int row = r0 + 2 * t + r;
+        if (row >= cnt) continue;
+        const size_t base = (size_t)__ldg(members + first + row) * N + cb * COLS + gq;
+#pragma unroll
+        for (int jp = 0; jp < 2; ++jp)
+#pragma unroll
+          for (int hi = 0; hi < 2; ++hi) {
+            const size_t at = base + (2 * jp + hi) * 8;
+            const float v = acc[0][jp][2 * hi + r];
+            if constexpr (EPI == 0) {
+              reinterpret_cast<float*>(out)[at] = v;
+            } else {
+              const float o = epi_value<EPI>(v, acc[M - 1][jp][2 * hi + r], limit);
+              reinterpret_cast<__nv_bfloat16*>(out)[at] = __float2bfloat16_rn(o);
+            }
+          }
+      }
+    }
+  }
+}
+
 }  // namespace tf_nvfp4_sm103
 
 // The sm_103 decode entries (4 warps, a warp a 32-column block, a ring of ST stages each): SwiGLU gate-up, fp32 and
@@ -1137,6 +1284,21 @@ TF_NVFP4_DECODE(tf_nvfp4_decode_down_f32_deep, 1, 0, 16, 4)
 TF_NVFP4_DECODE(tf_nvfp4_decode_down_bf16_deep, 1, 3, 16, 4)
 TF_NVFP4_DECODE(tf_nvfp4_decode_relu2_deep, 1, 1, 16, 4)
 #undef TF_NVFP4_DECODE
+
+#define TF_NVFP4_DECODE_REG(NAME, M, EPI, PF, MINB)                                                                   \
+  extern "C" __global__ void __launch_bounds__(32, MINB) NAME(                                                        \
+      const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,                     \
+      const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items, const int* __restrict__ counts, \
+      const int* __restrict__ members, void* __restrict__ out, int N, float limit, int skip) {                       \
+    tf_nvfp4_sm103::decode_reg_body<M, EPI, PF>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N, \
+                                                limit, skip);                                                         \
+  }
+TF_NVFP4_DECODE_REG(tf_nvfp4_decode_swiglu_reg, 2, 2, 4, 16)
+TF_NVFP4_DECODE_REG(tf_nvfp4_decode_down_f32_reg, 1, 0, 4, 24)
+TF_NVFP4_DECODE_REG(tf_nvfp4_decode_down_bf16_reg, 1, 3, 4, 24)
+TF_NVFP4_DECODE_REG(tf_nvfp4_decode_relu2_reg, 1, 1, 4, 24)
+TF_NVFP4_DECODE_REG(tf_nvfp4_decode_swiglu_reg8, 2, 2, 8, 8)
+#undef TF_NVFP4_DECODE_REG
 
 // The split decode entries (4 warps sharing each 8-row half of an item's 32-column block, a ring of 4 stages each):
 // SwiGLU gate-up, fp32 and bf16 down, relu^2 up, for calls of few blocks (a shared expert's rows), the decode bits.

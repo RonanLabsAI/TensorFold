@@ -146,9 +146,9 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             }
             if (lane.filled == s.prompt_len) return true;
             const prefill_limit: usize = if (std.c.getenv("TF_QWEN4_PREFILL_CHUNK")) |v|
-                @max(@as(usize, 16), @min(@as(usize, 512), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 512))
+                @max(@as(usize, 16), @min(@as(usize, 1024), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1024))
             else
-                512;
+                1024;
             const prefill_chunk = @min(prefill_limit, l.e.plan.rows);
             var end = @min(s.prompt_len, lane.filled + prefill_chunk);
             for (s.chunks) |cut| if (cut > lane.filled) {
