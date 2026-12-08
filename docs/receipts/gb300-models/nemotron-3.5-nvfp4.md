@@ -24,7 +24,14 @@ CUDA_VISIBLE_DEVICES=1 ./tensorfold-native serve /models/NVIDIA-Nemotron-3.5-Lig
   --host 127.0.0.1 --port 8081 --context 32768 --parallel 16
 ```
 
-Add `--no-drafts` to disable MTP speculation and verify 100% SHA-256 bit-exact `D0 == D1` parity. Opt-out flags: `TF_SM103_EXPERTS=0`, `TF_NVFP4_SPLIT=0`, `TF_SM103_QMMF=0`, `TF_QMMF_G=0`, `TF_NEMO_SHARED_GRAPH=0`, `TF_NEMO_PAR_SHARED=0`, `TF_NEMO_FUSE=0`, `TF_NEMO_GB300_BATCH=0`.
+Add `--no-drafts` to disable MTP speculation and verify 100% SHA-256 bit-exact `D0 == D1` parity. Opt-out flags: `TF_NVFP4_REG=0`, `TF_SM103_EXPERTS=0`, `TF_NVFP4_SPLIT=0`, `TF_SM103_QMMF=0`, `TF_QMMF_G=0`, `TF_NEMO_SHARED_GRAPH=0`, `TF_NEMO_PAR_SHARED=0`, `TF_NEMO_FUSE=0`, `TF_NEMO_GB300_BATCH=0`.
+
+### Fleet v3.6 Cross-Family NVFP4 Verification (`sm_103a`, Zero Overrides)
+
+In Fleet v3.6, `Nvfp4Experts` adds zero-SMEM `L2::256B` register-prefetched kernels (`decode_reg_body`, shape-gated to `dims >= 2048 && width >= 1024`):
+- **`Nemotron-3.5-Lightning-30B` (`dims=2688, width=1856` — auto-enabled):** `TF_NVFP4_REG=1` beats `=0` across every concurrency (`+6.8%` C1 code `729.6 -> 779.4`, `+7.1%` C4 `1,434.1 -> 1,535.7`, `+3.8%` C8 `1,994.7 -> 2,071.1`, `+2.7%` C16 `2,672.8 -> 2,744.5`; `D0` C16 `2,922.2`, `0.111s` Prefill 2k), **5/5 SHA-256 `D1 == D0`**.
+- **`Nemotron-3.5-Super-VL-120B` (`moe_latent_size=1024 < 2048` — auto-skipped by shape gate):** Preserves the optimal `sm_103a` 16-row Swap-AB kernel (`1,205–1,281 tok/s` C16, `0.393s` Prefill 2k, **5/5 SHA-256 `D1 == D0`**).
+- **`Nemotron-3.5-Bolt-74B-24GB` (block-32 compact experts):** Invariant to `TF_NVFP4_REG`, **5/5 SHA-256 `D1 == D0`** (`0.421s` Prefill 2k).
 
 ---
 

@@ -76,3 +76,18 @@ Both kernel rewrites land in TensorFold's shared CUDA MoE layer (`zig/kernels/cu
   - `code=ce732ca6f7fd371f`, `chat=ef8e55efe0ca8155` (repeat deterministic), `math=c2a878096ee0154c`.
 - **`Hy4-flash-FP8` (128t, default vs `TF_FP8_PF4=0 TF_FP8_PROMPT_CW4=0`):**
   - `code=ea89a85af5ef05bd` (**BIT-EXACT MATCH**).
+
+---
+
+## Fleet v3.6.1 Addendum — Complete `-Dtp-nvcc` Multi-Family & `2× GB300 TP=2` Recipe Sweep
+
+Follow-up verification across all affected single- and dual-station model recipes on the complete unified build (`-Dsm=103,120 -Dnative-fp-decode=true -Dnvcc=... -Dtp-nvcc=... -Doptimize=ReleaseFast`) added a physical shape gate (`l.dims >= 2048 && l.width >= 1024`) on `Nvfp4Experts` `decode_reg_body` / `runPromptPairs` so narrow LatentMoE (`dims=1024`) and small-intermediate (`width=640`) models retain the optimal 16-row `sm_103a` Swap-AB kernel while larger-expert NVFP4 models keep full `L2::256B` gains:
+
+| Model | Placement | Fleet v2 Baseline | **Fleet v3.6.1 (Unified `-Dtp-nvcc`)** | Gain vs v2 | Parity |
+|---|---|---:|---:|---:|---|
+| **Full `RadixArk/GLM-5.3-NVFP4`** | `2× GB300 TP=2` | C1 `88.8 / 89.6 / 125.9` · C2 `129.6` · C4 `146.1` · C8 `207.2` · Plain `42.4` | **C1 `105.6 / 108.1 / 143.9`** · **C2 `157.5`** · **C4 `201.2`** · **C8 `240.6`** · **Plain `56.3`** · pf2k `0.881s` | **+14–21% C1, +33% Plain, +37.8% C4, +16.1% C8** | **5/5 SHA-256 `MTP==Plain`** |
+| **`GLM-5.3-Flash-NVFP4` + `DFlash2`** | `1× GB300` | C1 `203.4 / 154.0 / 286.6` · C4 `331.3` · C8 `419.1` · C16 `475.6` | **C1 `227.3 / 181.7 / 369.5`** (`3.20×`) · **C4 `434.9`** · **C8 `599.3`** · **C16 `761.5`** | **+28.9% C1 math, +43.0% C8, +60.1% C16** | **5/5 SHA-256 `DF2==MTP==Plain`** |
+| **`Tencent Hy4-flash-FP8`** (`DFly2` / Plain) | `2× GB300 TP=2` | C1 `179.4 / 159.4 / 208.6` · Plain `96.6` · C2 `234.0` · C8 `555.4 / 568.7` | **C1 `178.1 / 165.5 / 213.1`** · **Plain `99.5`** · **C2 `240.4`** · **C8 `576.2 / 586.7`** · pf2k `0.338s` | **+2.2–3.9% C1, +3.7% C8 DFly2, +3.2% C8 Plain** (`+41.4%` vs SW) | **100% SHA-256 `DFly2==Plain==v2==SW`** |
+| **`Nemotron-3.5-Lightning-30B`** (`dims=2688, width=1856`) | `1× GB300` | `TF_NVFP4_REG=0`: C1 `729.6` · C4 `1,434.1` · C8 `1,994.7` · C16 `2,672.8` | **`TF_NVFP4_REG=1`: C1 `779.4` · C4 `1,535.7` · C8 `2,071.1` · C16 `2,744.5`** (`D0: 2,922.2`) | **+6.8% C1, +7.1% C4, +3.8% C8, +2.7% C16** vs `REG=0` | **5/5 SHA-256 `D1==D0`** |
+| **`Qwen3.8-Flash-Next-FP4`** (`width=640`, shape-gated) | `1× GB300` | `TF_NVFP4_REG=0`: C1 `307.7 / 248.9 / 342.1` · C16 `1,208.3` | **Default: C1 `308.0 / 249.6 / 342.3` · C16 `1,209.9`** | Zero regression (shape gate auto-skips `reg`) | **5/5 SHA-256 `D1==D0`** |
+| **`Nemotron-3.5-Super-VL-120B`** (`dims=1024`, shape-gated) | `1× GB300` | Fleet v2 `1,280.8` C16 | **Auto-skipped by `dims >= 2048` gate** | Zero regression (preserves 16-row Swap-AB) | **5/5 SHA-256 `D1==D0`** |

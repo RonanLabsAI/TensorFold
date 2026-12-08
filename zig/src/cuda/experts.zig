@@ -671,8 +671,9 @@ pub const Nvfp4Experts = struct {
         // the sm_103 rows read inputs 8 bytes at a time: rows 16-byte aligned (the engines' always are)
         const fast: ?*const Sm103 = if (e.sm103.get()) |x| (if (in.x % 16 == 0 and in.stride % 8 == 0) x else null) else null;
         const form = if (fast) |x| Sm103.pick(items, units, kg, x.sms, x.split != null) else .wide;
-        const use_reg8 = fast != null and form == .deep and ei == 0 and fast.?.reg8_up != null and kg % 8 == 0 and kg >= 8;
-        const use_reg4 = fast != null and form != .split and !use_reg8 and fast.?.reg != null and kg % 4 == 0 and kg >= 4;
+        const reg_shape = l.dims >= 2048 and l.width >= 1024;
+        const use_reg8 = fast != null and reg_shape and form == .deep and ei == 0 and fast.?.reg8_up != null and kg % 8 == 0 and kg >= 8;
+        const use_reg4 = fast != null and reg_shape and form != .split and !use_reg8 and fast.?.reg != null and kg % 4 == 0 and kg >= 4;
         const use_reg = use_reg8 or use_reg4;
         const grid = if (use_reg) units else if (fast) |x| switch (form) {
             .split => @min(2 * units, x.split_resident[ei]),
@@ -727,7 +728,7 @@ pub const Nvfp4Experts = struct {
         const fast: ?*const Sm103 = if (e.sm103.get()) |x| (if (in.x % 16 == 0 and in.stride % 8 == 0) x else null) else null;
         // Sparse prompt batches (average <= 8 routed pairs/expert, e.g. short prompts or C16 verify) run 2x+ faster on
         // the zero-SMEM L2::256B 1-warp/CTA kernel than staging 64-row tiles in SMEM, with identical FP32 sum order.
-        const use_reg_prompt = fast != null and fast.?.reg != null and pairs > 0 and l.experts > 0 and pairs <= l.experts * 8 and kg % 4 == 0 and kg >= 4;
+        const use_reg_prompt = fast != null and fast.?.reg != null and l.dims >= 2048 and l.width >= 1024 and pairs > 0 and l.experts > 0 and pairs <= l.experts * 8 and kg % 4 == 0 and kg >= 4;
         var a: launch_.Args = .{};
         a.add(in.x);
         a.add(@as(i32, @intCast(in.stride)));
