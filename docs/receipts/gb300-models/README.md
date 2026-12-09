@@ -1,6 +1,8 @@
 # TensorFold for NVIDIA GB300 (`sm_103a`) — Fleet v3.6 Receipts & Recipes
 
-> Built on Ash Hart's [TensorFold](https://github.com/RonanLabsAI/TensorFold) (Apache-2.0) by **RonanLabs** on dual DGX Station GB300 workstations (`2× NVIDIA GB300 sm_103a` + `2× NVIDIA RTX PRO 6000 Blackwell sm_120`, `692.6 GiB` total VRAM, dual-rail 800 Gb/s RoCE v2 RDMA).
+> Built on Ash Hart's [TensorFold](https://github.com/ashhart/TensorFold) (Apache-2.0) by **RonanLabs** on dual DGX Station GB300 workstations (`2× NVIDIA GB300 sm_103a` + `2× NVIDIA RTX PRO 6000 Blackwell sm_120`, `692.6 GiB` total VRAM, dual-rail 800 Gb/s RoCE v2 RDMA).
+>
+> **Full Engineering Write-Up (X Article):** [From Consumer GPU to Data-Center Silicon: Bringing TensorFold to the NVIDIA GB300](https://x.com/SJRonanMD/status/2130477878773252441)
 >
 > **Fleet v3.6 (`ronanlabs/gb300-fleet-v3`):** Single unified ARM64 `tensorfold-native` binary (`-Dsm=103,120 -Dnative-fp-decode=true -Dnvcc=... -Dtp-nvcc=... -Doptimize=ReleaseFast`) combining Fleet v2's `sm_103a` Swap-AB kernels with **v3.5/v3.6 Blackwell `sm_103a` zero-SMEM `L2::256B` NVFP4 experts (`decode_reg_body` + sparse `runPromptPairs`, shape-gated `dims>=2048 && width>=1024`), zero-spill `CW=4` FP8 prefill + down-only `PF=4` FP8 decode, Qwen4 native MTP + 16-stream batched QSA + weight-aware `1024`-row FP8 prefill, GLM batched glue/KDA/argmax + `plain_streams=12`, and DeepSeek-V4.1 V17 zero-override `sm_103` MXFP8 + `plain_streams=12`**. **Zero GB300 tuning overrides required**; verified across **17 frontier models**.
 
