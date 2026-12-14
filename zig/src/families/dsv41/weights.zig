@@ -68,7 +68,7 @@ pub fn hostPlan(world: u32, quant: @import("config.zig").QuantFormat, layers: us
         const s = std.mem.span(v);
         break :blk if (s.len > 0) !std.mem.eql(u8, s, "0") else (world == 1);
     } else (world == 1);
-    const default_draft_host: usize = if (world == 1 and drafts) 64 else 0;
+    const default_draft_host: usize = 0;
     const host_draft_experts: usize = if (drafts) (if (std.c.getenv("TF_DS_HOST_DRAFT_EXPERTS")) |v| blk: {
         const s = std.mem.span(v);
         break :blk if (s.len > 0) @min(std.fmt.parseInt(usize, s, 10) catch default_draft_host, 128) else default_draft_host;
@@ -81,32 +81,36 @@ pub fn hostPlan(world: u32, quant: @import("config.zig").QuantFormat, layers: us
         const s = std.mem.span(v);
         if (s.len > 0) return .{ .whole_layers = 0, .per_layer = @min(std.fmt.parseInt(usize, s, 10) catch 0, n_experts), .host_draft_experts = host_draft_experts, .host_embed = host_embed };
     }
+    const vision_extra: usize = if (world == 1 and drafts) blk: {
+        if (std.c.getenv("TF_DS_VISION")) |v| {
+            if (std.mem.eql(u8, std.mem.span(v), "0")) break :blk 0;
+        }
+        break :blk 4; // Reserve ~3 GiB HBM for ViT tower + aligner when vision is enabled
+    } else 0;
     const default_per_layer: usize = if (!drafts) 60 else blk: {
-        // Each 128/128 DSpark layer shifted to Grace frees ~3*128/40 = 9.6 target experts/layer of HBM.
+        // Each 128/128 draft layer shifted to Grace frees ~3*128/40 = 9.6 target experts/layer of HBM.
         const saved: usize = (host_draft_experts * 3) / @max(layers, 1);
-        break :blk @as(usize, 70) -| @min(saved, @as(usize, 9));
+        break :blk (@as(usize, 70) + vision_extra) -| @min(saved, @as(usize, 9));
     };
     if (world == 1) return .{ .whole_layers = 0, .per_layer = @min(default_per_layer, n_experts), .host_draft_experts = host_draft_experts, .host_embed = host_embed };
     return .{ .host_draft_experts = host_draft_experts, .host_embed = host_embed };
 }
 
 /// Single-station 1x GB300 TP=1 (fp8-mxfp4) lane core round costs by rows (TF_DS_ROUND_MS unset): forward ms of a
-/// round of 1..64 rows. Recalibrated for V14 (V13 measured C1 D0 7.04 ms; V14 removes the Engram decode stall,
-/// unlocks native attention at kk <= 512 and defaults hot-swap on): 6.90 ms at 1 row, 9.80 at 5, 14.50 at 16,
-/// 20.50 at 32, 33.50 at 64, piecewise-linear between those anchors (rounds over 16 rows are drafts at C4-C16,
-/// so the core prices them instead of seeing rows 25..64 as free under the 24-row served table).
+/// round of 1..64 rows. Recalibrated for V17 with all 128 drafter experts resident in HBM (5.95 ms at 1 row,
+/// 8.55 at 5, 13.50 at 16, 19.90 at 32, 32.70 at 64).
 pub const tp1_round_ms = [_]f64{
-    6.90,  7.62,  8.35,  9.08,  9.80,  10.23, 10.65, 11.08,
-    11.51, 11.94, 12.36, 12.79, 13.22, 13.65, 14.07, 14.50,
-    14.88, 15.25, 15.62, 16.00, 16.38, 16.75, 17.12, 17.50,
-    17.88, 18.25, 18.62, 19.00, 19.38, 19.75, 20.12, 20.50,
-    20.91, 21.31, 21.72, 22.12, 22.53, 22.94, 23.34, 23.75,
-    24.16, 24.56, 24.97, 25.38, 25.78, 26.19, 26.59, 27.00,
-    27.41, 27.81, 28.22, 28.62, 29.03, 29.44, 29.84, 30.25,
-    30.66, 31.06, 31.47, 31.88, 32.28, 32.69, 33.09, 33.50,
+    5.95,  6.60,  7.25,  7.90,  8.55,  9.00,  9.45,  9.90,
+    10.35, 10.80, 11.25, 11.70, 12.15, 12.60, 13.05, 13.50,
+    13.90, 14.30, 14.70, 15.10, 15.50, 15.90, 16.30, 16.70,
+    17.10, 17.50, 17.90, 18.30, 18.70, 19.10, 19.50, 19.90,
+    20.30, 20.70, 21.10, 21.50, 21.90, 22.30, 22.70, 23.10,
+    23.50, 23.90, 24.30, 24.70, 25.10, 25.50, 25.90, 26.30,
+    26.70, 27.10, 27.50, 27.90, 28.30, 28.70, 29.10, 29.50,
+    29.90, 30.30, 30.70, 31.10, 31.50, 31.90, 32.30, 32.70,
 };
-/// Its per-step DSpark draft cost (TF_DS_DRAFT_MS unset; passed as `.mtp_step_ms` to lanes/depth.zig).
-pub const tp1_draft_ms: f64 = 0.58;
+/// Its per-step draft cost with all 128 drafter experts in HBM (TF_DS_DRAFT_MS unset; passed as `.mtp_step_ms`).
+pub const tp1_draft_ms: f64 = 0.35;
 
 pub fn hostExpertPolicy() HostExpertPolicy {
     if (std.c.getenv("TF_DS_HOST_EXPERT_POLICY")) |v| {
@@ -1579,11 +1583,11 @@ test "hot swap defaults on only for unset TP=1 Grace splits; explicit values alw
 test "the TP=1 round table covers 64-row rounds and rises with rows" {
     try std.testing.expectEqual(@as(usize, 64), tp1_round_ms.len);
     for (1..tp1_round_ms.len) |i| try std.testing.expect(tp1_round_ms[i] > tp1_round_ms[i - 1]);
-    // the V14 measured anchors (rows are 1-based: index r - 1)
-    try std.testing.expectApproxEqAbs(@as(f64, 6.90), tp1_round_ms[0], 0.05);
-    try std.testing.expectApproxEqAbs(@as(f64, 9.80), tp1_round_ms[4], 0.05);
-    try std.testing.expectApproxEqAbs(@as(f64, 14.50), tp1_round_ms[15], 0.05);
-    try std.testing.expectApproxEqAbs(@as(f64, 20.50), tp1_round_ms[31], 0.05);
-    try std.testing.expectApproxEqAbs(@as(f64, 33.50), tp1_round_ms[63], 0.05);
-    try std.testing.expectEqual(@as(f64, 0.58), tp1_draft_ms);
+    // the V17 measured anchors (rows are 1-based: index r - 1)
+    try std.testing.expectApproxEqAbs(@as(f64, 5.95), tp1_round_ms[0], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f64, 8.55), tp1_round_ms[4], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f64, 13.50), tp1_round_ms[15], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f64, 19.90), tp1_round_ms[31], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f64, 32.70), tp1_round_ms[63], 0.05);
+    try std.testing.expectEqual(@as(f64, 0.35), tp1_draft_ms);
 }

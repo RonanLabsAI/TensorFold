@@ -175,6 +175,43 @@ __device__ __forceinline__ void mma_mxfp4_32(float (&acc)[4],
                  mul2(e2m1x2_to_bf16x2(raw.w >> 16), scale), mul2(e2m1x2_to_bf16x2(raw.w >> 24), scale));
 }
 
+// V16 scaled-F2FP variant of mma_mxfp4_32 taking raw UE8M0 byte s_u8 (bit-identical on sm_103a for s_u8 in 0..254).
+__device__ __forceinline__ void mma_mxfp4_32_u8(float (&acc)[4],
+                                                const uint4& xa0, const uint4& xa1, const uint4& xa2, const uint4& xa3,
+                                                const uint4& xb0, const uint4& xb1, const uint4& xb2, const uint4& xb3,
+                                                const uint4& raw, uint32_t s_u8) {
+#if DSV41_FP_NATIVE && (defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))
+    const uint32_t s16 = s_u8 * 0x0101u;
+    uint32_t b0, b1, b2, b3;
+    asm("{ .reg .b8 a0, a1, a2, a3; .reg .b16 sc, sh; mov.b32 {sc, sh}, %4; mov.b32 {a0, a1, a2, a3}, %5; "
+        "cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %0, a0, sc; cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %1, a1, sc; "
+        "cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %2, a2, sc; cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %3, a3, sc; }"
+        : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(s16), "r"(raw.x));
+    mma_m16n8k16(acc, xa0.x, xb0.x, xa0.y, xb0.y, b0, b1);
+    mma_m16n8k16(acc, xa0.z, xb0.z, xa0.w, xb0.w, b2, b3);
+    asm("{ .reg .b8 a0, a1, a2, a3; .reg .b16 sc, sh; mov.b32 {sc, sh}, %4; mov.b32 {a0, a1, a2, a3}, %5; "
+        "cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %0, a0, sc; cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %1, a1, sc; "
+        "cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %2, a2, sc; cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %3, a3, sc; }"
+        : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(s16), "r"(raw.y));
+    mma_m16n8k16(acc, xa1.x, xb1.x, xa1.y, xb1.y, b0, b1);
+    mma_m16n8k16(acc, xa1.z, xb1.z, xa1.w, xb1.w, b2, b3);
+    asm("{ .reg .b8 a0, a1, a2, a3; .reg .b16 sc, sh; mov.b32 {sc, sh}, %4; mov.b32 {a0, a1, a2, a3}, %5; "
+        "cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %0, a0, sc; cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %1, a1, sc; "
+        "cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %2, a2, sc; cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %3, a3, sc; }"
+        : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(s16), "r"(raw.z));
+    mma_m16n8k16(acc, xa2.x, xb2.x, xa2.y, xb2.y, b0, b1);
+    mma_m16n8k16(acc, xa2.z, xb2.z, xa2.w, xb2.w, b2, b3);
+    asm("{ .reg .b8 a0, a1, a2, a3; .reg .b16 sc, sh; mov.b32 {sc, sh}, %4; mov.b32 {a0, a1, a2, a3}, %5; "
+        "cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %0, a0, sc; cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %1, a1, sc; "
+        "cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %2, a2, sc; cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0 %3, a3, sc; }"
+        : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(s16), "r"(raw.w));
+    mma_m16n8k16(acc, xa3.x, xb3.x, xa3.y, xb3.y, b0, b1);
+    mma_m16n8k16(acc, xa3.z, xb3.z, xa3.w, xb3.w, b2, b3);
+#else
+    mma_mxfp4_32(acc, xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, raw, ue8m0_to_bf16x2(s_u8));
+#endif
+}
+
 __device__ __forceinline__ void mma_fp8_16(float (&acc)[4], const uint4& xa0, const uint4& xa1,
                                            const uint4& xb0, const uint4& xb1, const uint4& raw, uint32_t scale) {
     mma_m16n8k16(acc, xa0.x, xb0.x, xa0.y, xb0.y,
@@ -1718,9 +1755,33 @@ __device__ __forceinline__ void routed_gate_up_split_body(
     __shared__ uint4 sm_w[4][8][32];
     alignas(16) __shared__ uint8_t sm_s[4][8 * 160];
 
-    const int u = blockIdx.x;
     pdl_wait();
-    if (u >= active_count[0]) return;
+    const int nact = active_count[0];
+    int u, yt;
+    if constexpr (RT >= 2) {
+        int n_host = 0;
+        while (n_host < nact && active_ids[n_host] >= hbm_e) ++n_host;
+        const int n_hbm = nact - n_host;
+        const long ny = (long)gridDim.y;
+        const long NG = (long)n_host * ny;
+        const long NH = (long)n_hbm * ny;
+        const long N_tot = NG + NH;
+        const long L = (long)blockIdx.y * gridDim.x + blockIdx.x;
+        if (L >= N_tot) return;
+        const long g0 = (L * NG) / N_tot, g1 = ((L + 1) * NG) / N_tot;
+        if (g1 != g0) {
+            u = (int)(g0 / ny);
+            yt = (int)(g0 % ny);
+        } else {
+            const long h = L - g0;
+            u = n_host + (int)(h / ny);
+            yt = (int)(h % ny);
+        }
+    } else {
+        u = blockIdx.x;
+        yt = blockIdx.y;
+        if (u >= nact) return;
+    }
     const int cnt = member_cnt[u];
     if (cnt <= 0) return;
 
@@ -1732,7 +1793,7 @@ __device__ __forceinline__ void routed_gate_up_split_body(
     const int lane = threadIdx.x & 31;
     const int gq = lane >> 2;
     const int t = lane & 3;
-    const int col_base = blockIdx.y * 32 + warp * 8;
+    const int col_base = yt * 32 + warp * 8;
     const int KG = D >> 5;
     const int KG4 = D >> 7;
     const int u4_per_row = D >> 5;
@@ -1781,17 +1842,17 @@ __device__ __forceinline__ void routed_gate_up_split_body(
             const uint4* wc3 = reinterpret_cast<const uint4*>(w3c_p + row * (size_t)(D >> 1)) + t;
             const uint8_t* ws3 = w3s_p + row * (size_t)KG + t;
             uint4 w1 = on_host ? __ldg(wc1) : ld_stream_u4(wc1);
-            uint32_t s1 = ue8m0_to_bf16x2(on_host ? __ldg(ws1) : ld_stream_u8(ws1));
+            uint32_t s1 = on_host ? __ldg(ws1) : ld_stream_u8(ws1);
             uint4 w3 = on_host ? __ldg(wc3) : ld_stream_u4(wc3);
-            uint32_t s3 = ue8m0_to_bf16x2(on_host ? __ldg(ws3) : ld_stream_u8(ws3));
+            uint32_t s3 = on_host ? __ldg(ws3) : ld_stream_u8(ws3);
             for (int c = 0; c < KG4; ++c) {
                 uint4 w1n, w3n;
                 uint32_t s1n = 0, s3n = 0;
                 if (c + 1 < KG4) {
                     w1n = on_host ? __ldg(wc1 + 4 * (c + 1)) : ld_stream_u4(wc1 + 4 * (c + 1));
-                    s1n = ue8m0_to_bf16x2(on_host ? __ldg(ws1 + 4 * (c + 1)) : ld_stream_u8(ws1 + 4 * (c + 1)));
+                    s1n = on_host ? __ldg(ws1 + 4 * (c + 1)) : ld_stream_u8(ws1 + 4 * (c + 1));
                     w3n = on_host ? __ldg(wc3 + 4 * (c + 1)) : ld_stream_u4(wc3 + 4 * (c + 1));
-                    s3n = ue8m0_to_bf16x2(on_host ? __ldg(ws3 + 4 * (c + 1)) : ld_stream_u8(ws3 + 4 * (c + 1)));
+                    s3n = on_host ? __ldg(ws3 + 4 * (c + 1)) : ld_stream_u8(ws3 + 4 * (c + 1));
                 }
 #pragma unroll
                 for (int r = 0; r < RT; ++r) {
@@ -1804,11 +1865,11 @@ __device__ __forceinline__ void routed_gate_up_split_body(
                         const uint4 xb1 = v1[r] ? __ldg(xr1[r] + 16 * c + 1) : zero4;
                         const uint4 xb2 = v1[r] ? __ldg(xr1[r] + 16 * c + 2) : zero4;
                         const uint4 xb3 = v1[r] ? __ldg(xr1[r] + 16 * c + 3) : zero4;
-                        mma_mxfp4_32(a1[r], xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w1, s1);
-                        mma_mxfp4_32(a3[r], xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w3, s3);
+                        mma_mxfp4_32_u8(a1[r], xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w1, s1);
+                        mma_mxfp4_32_u8(a3[r], xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w3, s3);
                     } else {
-                        mma_mxfp4_32(a1[r], xa0, xa1, xa2, xa3, zero4, zero4, zero4, zero4, w1, s1);
-                        mma_mxfp4_32(a3[r], xa0, xa1, xa2, xa3, zero4, zero4, zero4, zero4, w3, s3);
+                        mma_mxfp4_32_u8(a1[r], xa0, xa1, xa2, xa3, zero4, zero4, zero4, zero4, w1, s1);
+                        mma_mxfp4_32_u8(a3[r], xa0, xa1, xa2, xa3, zero4, zero4, zero4, zero4, w3, s3);
                     }
                 }
                 w1 = w1n; s1 = s1n; w3 = w3n; s3 = s3n;
@@ -1840,7 +1901,7 @@ __device__ __forceinline__ void routed_gate_up_split_body(
                     for (int dc = 0; dc < dc_max; ++dc) {
                         const int c = c0 + dc;
                         const uint4 w1 = sm_w[warp][gq][dc * 4 + t];
-                        const uint32_t s1 = ue8m0_to_bf16x2(sm_s[warp][gq * KG + c * 4 + t]);
+                        const uint32_t s1 = sm_s[warp][gq * KG + c * 4 + t];
 #pragma unroll
                         for (int r = 0; r < RT; ++r) {
                             const uint4 xa0 = v0[r] ? __ldg(xr0[r] + 16 * c)     : zero4;
@@ -1852,9 +1913,9 @@ __device__ __forceinline__ void routed_gate_up_split_body(
                                 const uint4 xb1 = v1[r] ? __ldg(xr1[r] + 16 * c + 1) : zero4;
                                 const uint4 xb2 = v1[r] ? __ldg(xr1[r] + 16 * c + 2) : zero4;
                                 const uint4 xb3 = v1[r] ? __ldg(xr1[r] + 16 * c + 3) : zero4;
-                                mma_mxfp4_32(a1[r], xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w1, s1);
+                                mma_mxfp4_32_u8(a1[r], xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w1, s1);
                             } else {
-                                mma_mxfp4_32(a1[r], xa0, xa1, xa2, xa3, zero4, zero4, zero4, zero4, w1, s1);
+                                mma_mxfp4_32_u8(a1[r], xa0, xa1, xa2, xa3, zero4, zero4, zero4, zero4, w1, s1);
                             }
                         }
                     }
@@ -1885,7 +1946,7 @@ __device__ __forceinline__ void routed_gate_up_split_body(
                     for (int dc = 0; dc < dc_max; ++dc) {
                         const int c = c0 + dc;
                         const uint4 w3 = sm_w[warp][gq][dc * 4 + t];
-                        const uint32_t s3 = ue8m0_to_bf16x2(sm_s[warp][gq * KG + c * 4 + t]);
+                        const uint32_t s3 = sm_s[warp][gq * KG + c * 4 + t];
 #pragma unroll
                         for (int r = 0; r < RT; ++r) {
                             const uint4 xa0 = v0[r] ? __ldg(xr0[r] + 16 * c)     : zero4;
@@ -1897,9 +1958,9 @@ __device__ __forceinline__ void routed_gate_up_split_body(
                                 const uint4 xb1 = v1[r] ? __ldg(xr1[r] + 16 * c + 1) : zero4;
                                 const uint4 xb2 = v1[r] ? __ldg(xr1[r] + 16 * c + 2) : zero4;
                                 const uint4 xb3 = v1[r] ? __ldg(xr1[r] + 16 * c + 3) : zero4;
-                                mma_mxfp4_32(a3[r], xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w3, s3);
+                                mma_mxfp4_32_u8(a3[r], xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w3, s3);
                             } else {
-                                mma_mxfp4_32(a3[r], xa0, xa1, xa2, xa3, zero4, zero4, zero4, zero4, w3, s3);
+                                mma_mxfp4_32_u8(a3[r], xa0, xa1, xa2, xa3, zero4, zero4, zero4, zero4, w3, s3);
                             }
                         }
                     }
@@ -1941,9 +2002,33 @@ __device__ __forceinline__ void routed_down_split_body(
     __shared__ uint4 sm_w[4][576];
     alignas(16) __shared__ uint8_t sm_s[4][8 * 72];
 
-    const int u = blockIdx.x;
     pdl_wait();
-    if (u >= active_count[0]) return;
+    const int nact = active_count[0];
+    int u, yt;
+    if constexpr (RT >= 2) {
+        int n_host = 0;
+        while (n_host < nact && active_ids[n_host] >= hbm_e) ++n_host;
+        const int n_hbm = nact - n_host;
+        const long ny = (long)gridDim.y;
+        const long NG = (long)n_host * ny;
+        const long NH = (long)n_hbm * ny;
+        const long N_tot = NG + NH;
+        const long L = (long)blockIdx.y * gridDim.x + blockIdx.x;
+        if (L >= N_tot) return;
+        const long g0 = (L * NG) / N_tot, g1 = ((L + 1) * NG) / N_tot;
+        if (g1 != g0) {
+            u = (int)(g0 / ny);
+            yt = (int)(g0 % ny);
+        } else {
+            const long h = L - g0;
+            u = n_host + (int)(h / ny);
+            yt = (int)(h % ny);
+        }
+    } else {
+        u = blockIdx.x;
+        yt = blockIdx.y;
+        if (u >= nact) return;
+    }
     const int cnt = member_cnt[u];
     if (cnt <= 0) return;
 
@@ -1955,7 +2040,7 @@ __device__ __forceinline__ void routed_down_split_body(
     const int lane = threadIdx.x & 31;
     const int gq = lane >> 2;
     const int t = lane & 3;
-    const int col_base = blockIdx.y * 32 + warp * 8;
+    const int col_base = yt * 32 + warp * 8;
     const int KG = I >> 5;
     const int KG4 = I >> 7;
     const int u4_per_row = I >> 5;
@@ -2013,7 +2098,7 @@ __device__ __forceinline__ void routed_down_split_body(
             const uint8_t* my_s = &sm_s[warp][gq * KG];
             for (int c = 0; c < KG4; ++c) {
                 const uint4 w2 = my_row[c * 4 + t];
-                const uint32_t s2 = ue8m0_to_bf16x2(my_s[c * 4 + t]);
+                const uint32_t s2 = my_s[c * 4 + t];
 #pragma unroll
                 for (int r = 0; r < RT; ++r) {
                     const uint4 xa0 = v0[r] ? __ldg(xr0[r] + 16 * c)     : zero4;
@@ -2025,9 +2110,9 @@ __device__ __forceinline__ void routed_down_split_body(
                         const uint4 xb1 = v1[r] ? __ldg(xr1[r] + 16 * c + 1) : zero4;
                         const uint4 xb2 = v1[r] ? __ldg(xr1[r] + 16 * c + 2) : zero4;
                         const uint4 xb3 = v1[r] ? __ldg(xr1[r] + 16 * c + 3) : zero4;
-                        mma_mxfp4_32(acc[r], xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w2, s2);
+                        mma_mxfp4_32_u8(acc[r], xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w2, s2);
                     } else {
-                        mma_mxfp4_32(acc[r], xa0, xa1, xa2, xa3, zero4, zero4, zero4, zero4, w2, s2);
+                        mma_mxfp4_32_u8(acc[r], xa0, xa1, xa2, xa3, zero4, zero4, zero4, zero4, w2, s2);
                     }
                 }
             }
@@ -2038,13 +2123,13 @@ __device__ __forceinline__ void routed_down_split_body(
             const uint4* wc2 = reinterpret_cast<const uint4*>(w2c_p + row * (size_t)(I >> 1)) + t;
             const uint8_t* ws2 = w2s_p + row * (size_t)KG + t;
             uint4 w2 = on_host ? __ldg(wc2) : ld_stream_u4(wc2);
-            uint32_t s2 = ue8m0_to_bf16x2(on_host ? __ldg(ws2) : ld_stream_u8(ws2));
+            uint32_t s2 = on_host ? __ldg(ws2) : ld_stream_u8(ws2);
             for (int c = 0; c < KG4; ++c) {
                 uint4 w2n;
                 uint32_t s2n = 0;
                 if (c + 1 < KG4) {
                     w2n = on_host ? __ldg(wc2 + 4 * (c + 1)) : ld_stream_u4(wc2 + 4 * (c + 1));
-                    s2n = ue8m0_to_bf16x2(on_host ? __ldg(ws2 + 4 * (c + 1)) : ld_stream_u8(ws2 + 4 * (c + 1)));
+                    s2n = on_host ? __ldg(ws2 + 4 * (c + 1)) : ld_stream_u8(ws2 + 4 * (c + 1));
                 }
 #pragma unroll
                 for (int r = 0; r < RT; ++r) {
@@ -2057,9 +2142,9 @@ __device__ __forceinline__ void routed_down_split_body(
                         const uint4 xb1 = v1[r] ? __ldg(xr1[r] + 16 * c + 1) : zero4;
                         const uint4 xb2 = v1[r] ? __ldg(xr1[r] + 16 * c + 2) : zero4;
                         const uint4 xb3 = v1[r] ? __ldg(xr1[r] + 16 * c + 3) : zero4;
-                        mma_mxfp4_32(acc[r], xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w2, s2);
+                        mma_mxfp4_32_u8(acc[r], xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, w2, s2);
                     } else {
-                        mma_mxfp4_32(acc[r], xa0, xa1, xa2, xa3, zero4, zero4, zero4, zero4, w2, s2);
+                        mma_mxfp4_32_u8(acc[r], xa0, xa1, xa2, xa3, zero4, zero4, zero4, zero4, w2, s2);
                     }
                 }
                 w2 = w2n; s2 = s2n;
@@ -2099,7 +2184,7 @@ __device__ __forceinline__ void routed_down_split_body(
 
 DEF_GU_SPLIT(tf_dsv41_mxfp4_gu_m8_split, false, 1)
 DEF_GU_SPLIT(tf_dsv41_mxfp4_gu_m16_split, true, 1)
-DEF_GU_SPLIT(tf_dsv41_mxfp4_gu_r2_split, true, 2)
+DEF_GU_SPLIT(tf_dsv41_mxfp4_gu_r2_split, true, 4)
 
 #define DEF_DN_SPLIT(NAME, M16, RT)                                                                                   \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                           \
@@ -2118,7 +2203,7 @@ DEF_GU_SPLIT(tf_dsv41_mxfp4_gu_r2_split, true, 2)
 
 DEF_DN_SPLIT(tf_dsv41_mxfp4_dn_m8_split, false, 1)
 DEF_DN_SPLIT(tf_dsv41_mxfp4_dn_m16_split, true, 1)
-DEF_DN_SPLIT(tf_dsv41_mxfp4_dn_r2_split, true, 2)
+DEF_DN_SPLIT(tf_dsv41_mxfp4_dn_r2_split, true, 4)
 
 #define DEF_SH_GU(NAME, RT, HALF_M)                                                                                   \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                           \
