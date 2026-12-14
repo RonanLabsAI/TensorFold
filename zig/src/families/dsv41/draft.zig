@@ -951,11 +951,25 @@ pub const Drafter = struct {
     }
 };
 
+/// Optional TF_DS_PARALLEL_DEPTH=k1,k2,k3,k4 override: returns the per-concurrency draft cap when set, else null.
+pub fn parallelDepthCap(live: usize) ?usize {
+    const raw = std.c.getenv("TF_DS_PARALLEL_DEPTH") orelse return null;
+    var by = [_]usize{ 5, 5, 3, 3 };
+    var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
+    var idx: usize = 0;
+    while (it.next()) |tok| : (idx += 1) {
+        if (idx >= by.len) break;
+        if (std.fmt.parseInt(usize, std.mem.trim(u8, tok, " "), 10)) |v| by[idx] = v else |_| {}
+    }
+    return by[@min(@max(live, 1), by.len) - 1];
+}
+
 /// MultiDecoder._depth: the most drafts a stream verifies in a round of `live` streams (TF_DS_PARALLEL_DEPTH unset:
 /// 5, 5, 3, 3 for round_rows <= 64; full `drafts` up to round_rows / live - 1 when round_rows > 64, e.g. 96/128).
+/// Optional TF_DS_PARALLEL_DEPTH=k1,k2,k3,k4 overrides `by` (e.g., 5,5,3,2 for EVICT-style C4 expert-union cap).
 pub fn depth(live: usize, drafts: usize, round_rows: usize) usize {
     const by = [_]usize{ 5, 5, 3, 3 };
-    const k = if (round_rows > 64) drafts else by[@min(live, by.len) - 1];
+    const k = if (parallelDepthCap(live)) |cap| cap else if (round_rows > 64) drafts else by[@min(@max(live, 1), by.len) - 1];
     return @min(@min(k, drafts), (round_rows / @max(live, 1)) -| 1);
 }
 

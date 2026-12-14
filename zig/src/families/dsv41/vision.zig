@@ -19,9 +19,19 @@ const header_bytes = 32;
 const max_span = 4096;
 
 pub const Vision = struct {
+    /// DeepSeek-V4.1's aligner span rows already embed the image start/end/newline markers; the server expands image_token alone.
+    pub const template_wraps = true;
+
+    pub const Limits = struct { image_tokens: u32 = 4096, max_images: u32 = 4 };
+    pub const Marks = struct { open: u32 = 0, close: u32 = 0, image: u32 };
+    pub const Prepared = struct { pixels: []f32, gh: u32, gw: u32, tokens: u32, hash: u64 };
+
     gpa: std.mem.Allocator,
     m: *model.Model,
     cfg: picture.Config = .{},
+    marks: Marks,
+    mark_ids: [1]u32,
+    limits: Limits = .{},
     tower: vit.Tower,
     span: cuda.DeviceBuffer, // bf16 [max_span, 5120]: a picture's span rows
     scratch: cuda.DeviceBuffer, // the span's types and rows (Tower.spanRows)
@@ -29,15 +39,25 @@ pub const Vision = struct {
 
     /// The tower on `m`'s stream (its exact kernels and cuBLAS handle, as the tower gate ran them), its weights from
     /// the checkpoint, torch's attention cubin from the kit's vision/, and its workspace for the largest picture.
-    pub fn open(gpa: std.mem.Allocator, io: std.Io, m: *model.Model, model_dir: []const u8, kit_dir: []const u8) !*Vision {
+    pub fn open(gpa: std.mem.Allocator, io: std.Io, m: *model.Model, model_dir: []const u8, kit_dir: []const u8, limits: Limits) !*Vision {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const cubin_path = try std.fmt.bufPrint(&path_buf, "{s}/vision/{s}", .{ kit_dir, fmha.cubin_file });
         const cubin = std.Io.Dir.cwd().readFileAlloc(io, cubin_path, gpa, .limited(64 << 20)) catch |err| return if (err == error.FileNotFound) error.NoVisionKit else err;
         defer gpa.free(cubin);
         if (m.w.layers.len == 0 or m.w.layers[0].gate_b_vl == 0) return error.NoVisionKit; // (model.zig loads the bias)
+        const img_tok = m.cfg.image_token orelse return error.NoVisionKit;
         const v = try gpa.create(Vision);
         errdefer gpa.destroy(v);
-        v.* = .{ .gpa = gpa, .m = m, .tower = undefined, .span = undefined, .scratch = undefined };
+        v.* = .{
+            .gpa = gpa,
+            .m = m,
+            .marks = .{ .image = img_tok },
+            .mark_ids = .{img_tok},
+            .limits = limits,
+            .tower = undefined,
+            .span = undefined,
+            .scratch = undefined,
+        };
         const d = m.ctx.d;
         v.tower = try vit.Tower.open(gpa, io, d, m.stream, model_dir, cubin, cuda.kernels.dsv41_ops, &m.ex, &m.blas, m.ch.blas_ws);
         errdefer v.tower.close();
@@ -62,39 +82,58 @@ pub const Vision = struct {
         v.gpa.destroy(v);
     }
 
-    /// The server's view: the placeholder the template renders for each image and the picture it prepares.
-    pub fn hook(v: *Vision) lanes.stream.LaneVision {
-        return .{ .ctx = v, .placeholder = placeholder, .token = v.m.cfg.image_token.?, .prepare = prepareFn };
+    /// Server HTTP vision entry point (native/cuda_vision_offer.zig): decodes bytes, plans/pads/patchifies, and packs
+    /// the 32-byte grid header + BF16 patches into `pixels: []f32` for `lanes.zig` -> `Vision.rows()`.
+    pub fn prepare(v: *Vision, a: std.mem.Allocator, bytes: []const u8, max_tokens: u32) anyerror!Prepared {
+        var problem: []const u8 = "";
+        var rgb = try v.decode(a, bytes, &problem);
+        defer rgb.deinit(a);
+        var cfg = v.cfg;
+        if (max_tokens > 0 and max_tokens < 6) return error.ImageTooSmall;
+        if (max_tokens > 0 and max_tokens < cfg.max_tokens + 64) {
+            // Shrink aligner token budget so spanTokens() = h*(w+1)+2 fits inside max_tokens.
+            var cap: usize = @min(cfg.max_tokens, max_tokens);
+            while (cap >= 4) {
+                cfg.max_tokens = cap;
+                const g_try = picture.plan(rgb.w, rgb.h, cfg);
+                if (g_try.spanTokens() <= max_tokens) break;
+                cap -|= @max(cap / 8, 4);
+            } else return error.ImageTooSmall;
+        }
+        var pic = picture.fromRgb(a, rgb, cfg) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.BadImage;
+        defer pic.deinit(a);
+        const g = pic.grid;
+        if (max_tokens > 0 and g.spanTokens() > max_tokens) return error.ImageTooSmall;
+        const total_bytes = header_bytes + pic.patches.len * 2;
+        std.debug.assert(total_bytes % 4 == 0);
+        const pixels = try a.alloc(f32, total_bytes / 4);
+        const raw = std.mem.sliceAsBytes(pixels);
+        @memset(raw[0..header_bytes], 0);
+        for ([_]usize{ g.best_h, g.best_w, g.n_vit_h, g.n_vit_w, g.n_llm_h, g.n_llm_w }, 0..) |x, i| std.mem.writeInt(u32, raw[i * 4 ..][0..4], @intCast(x), .little);
+        @memcpy(raw[header_bytes..], std.mem.sliceAsBytes(pic.patches));
+        const hash = std.hash.Wyhash.hash(0, raw);
+        return .{ .pixels = pixels, .gh = @intCast(g.n_vit_h), .gw = @intCast(g.n_vit_w), .tokens = @intCast(g.spanTokens()), .hash = hash };
+    }
+
+    pub fn explain(err: anyerror) ?[]const u8 {
+        return switch (err) {
+            error.BadImage => "could not be decoded; send PNG, JPEG or WebP",
+            error.TooLarge => "exceeds the maximum decoded pixel limit",
+            error.ImageTooSmall => "the visual-token budget is too small for this image",
+            else => null,
+        };
     }
 
     pub const placeholder = "<\u{ff5c}deepseek_image\u{ff5c}>";
 
-    fn prepareFn(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8, problem: *[]const u8) lanes.stream.LaneVision.PrepareError!lanes.stream.LaneVision.Prepared {
-        const v: *Vision = @ptrCast(@alignCast(ctx));
-        var rgb = try v.decode(a, bytes, problem);
-        defer rgb.deinit(a);
-        var pic = picture.fromRgb(a, rgb, v.cfg) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            problem.* = "image input: the image could not be prepared";
-            return error.BadImage;
-        };
-        defer pic.deinit(a);
-        const g = pic.grid;
-        const payload = try a.alignedAlloc(u8, .@"16", header_bytes + pic.patches.len * 2);
-        @memset(payload[0..header_bytes], 0);
-        for ([_]usize{ g.best_h, g.best_w, g.n_vit_h, g.n_vit_w, g.n_llm_h, g.n_llm_w }, 0..) |x, i| std.mem.writeInt(u32, payload[i * 4 ..][0..4], @intCast(x), .little);
-        @memcpy(payload[header_bytes..], std.mem.sliceAsBytes(pic.patches));
-        return .{ .tokens = @intCast(g.spanTokens()), .payload = payload };
-    }
-
     /// The image's RGB as the lane's Pillow decodes it: picture.zig's PNG, else Pillow's own (the refusal in the lane's
     /// words on BadImage).
-    fn decode(v: *Vision, a: std.mem.Allocator, bytes: []const u8, problem: *[]const u8) lanes.stream.LaneVision.PrepareError!picture.Rgb {
+    fn decode(v: *Vision, a: std.mem.Allocator, bytes: []const u8, problem: *[]const u8) error{ BadImage, TooLarge, OutOfMemory }!picture.Rgb {
         if (picture.decodePng(a, bytes)) |rgb| return rgb else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TooLarge => {
                 problem.* = try std.fmt.allocPrint(a, "Image size ({d} pixels) exceeds limit of {d} pixels, could be decompression bomb DOS attack.", .{ picture.pixels(bytes) orelse 0, picture.max_pixels });
-                return error.BadImage;
+                return error.TooLarge;
             },
             else => {}, // not a PNG this decoder reads: Pillow's
         }

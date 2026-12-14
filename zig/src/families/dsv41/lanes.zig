@@ -590,9 +590,9 @@ pub const Lanes = struct {
             .plain_guard = drafting and if (std.c.getenv("TF_DS_PLAIN_GUARD")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else (self.m.world == 1),
             .plain_streams = if (drafting and self.m.world == 1) blk: {
                 if (std.c.getenv("TF_DS_PLAIN_STREAMS")) |v| {
-                    break :blk std.fmt.parseInt(u32, std.mem.span(v), 10) catch 12;
+                    break :blk std.fmt.parseInt(u32, std.mem.span(v), 10) catch 8;
                 }
-                break :blk 12;
+                break :blk 8;
             } else 0,
         };
     }
@@ -777,7 +777,20 @@ pub const Lanes = struct {
         defer spans.deinit(gpa);
         var rows: std.ArrayList(u8) = .empty;
         defer rows.deinit(gpa);
-        if (s.images.len > 0) return error.NoVision;
+        if (s.images.len > 0) {
+            const vis = self.vision orelse return error.NoVision;
+            for (s.images) |im| {
+                const at: usize = im.at;
+                const count: usize = im.tokens;
+                if (at + count > len) return error.BadImagePayload;
+                for (seq.items[at..][0..count]) |*q| q.* = -1;
+                if (kept != null and at + count <= kept.?.at) continue;
+                const row_base = rows.items.len / (m.cfg.hidden * 2);
+                const got = try vis.rows(std.mem.sliceAsBytes(im.pixels), gpa, &rows);
+                if (got != count) return error.BadImagePayload;
+                try spans.append(gpa, .{ .at = at, .len = count, .row = row_base });
+            }
+        }
         if (try self.begin(.fill_begin)) {
             try self.wire.int(gpa, u32, @intCast(slot));
             try self.wire.int(gpa, u64, base);
@@ -974,6 +987,8 @@ pub const Lanes = struct {
         var asked: [max_streams]*Lane = undefined;
         var n: usize = 0;
         var steps: usize = 0;
+        const live = @max(1, self.streams.count());
+        const depth_cap: usize = if (self.fix_k) |fk| fk else if (draft.parallelDepthCap(live)) |cap| cap else if (self.m.world == 1 and live >= 4) 2 else block;
         for (requests) |r| {
             if (r.lanes != null or r.early) return error.TreesNotBuilt;
             const l = self.streams.getPtr(r.stream) orelse return error.UnknownStream;
@@ -994,12 +1009,20 @@ pub const Lanes = struct {
             slots[n] = @intCast(l.slot);
             depths[n] = @min(r.depth, block);
             asked[n] = l;
-            steps = @max(steps, depths[n]);
+            steps = @max(steps, @min(depths[n], depth_cap));
             n += 1;
         }
         // every depth 0 (a plain batch at saturation): no pass runs and no wire frame is sent, so the round
         // pays no draft ms at all and the followers (which act only on .pass frames) stay in step
         if (n == 0) return;
+        if (steps == 0) {
+            for (asked[0..n], depths[0..n]) |l, k| {
+                @memset(l.held[0..k], 0);
+                @memset(l.confs[0..k], -100.0);
+                l.nheld = k;
+            }
+            return;
+        }
         // a pass runs block rows a stream through the decode window's linears (prompt.grouped: 128 rows at most), so
         // more streams than 128 / block (25 at the 5-row block) draft in passes of that many, each its own wire message
         const per = @max(1, pass_rows / block);
@@ -1025,9 +1048,14 @@ pub const Lanes = struct {
             }
             const d = &m.dr.?;
             for (asked[g0..g1], depths[g0..g1], 0..) |l, k, i| {
-                for (0..k) |j| {
+                const run_k = @min(k, depth_cap);
+                for (0..run_k) |j| {
                     l.held[j] = @intCast(d.drafts[i][j]);
                     l.confs[j] = d.confs[i][j];
+                }
+                for (run_k..k) |j| {
+                    l.held[j] = 0;
+                    l.confs[j] = -100.0;
                 }
                 l.nheld = k;
             }
@@ -1056,6 +1084,13 @@ pub const Lanes = struct {
             const kmax = @min(out.len, draft.depth(live, drafts, self.m.eng.round_rows));
             const k = draft.chooseKWith(l.confs[0..out.len], kmax, live, drafts, self.m.eng.round_rows, self.m.round_ms, self.m.draft_ms);
             for (out[k..]) |*o| o.* = 0.0;
+        } else if (draft.parallelDepthCap(live)) |cap| {
+            const kmax = @min(out.len, cap);
+            for (out[kmax..]) |*o| o.* = 0.0;
+        } else if (self.m.world == 1 and live >= 4) {
+            // Default TP=1 EVICT-style C4 expert-union cap (K=2 at C4: +36.6% vs default K); override with TF_DS_PARALLEL_DEPTH.
+            const kmax = @min(out.len, @as(usize, 2));
+            for (out[kmax..]) |*o| o.* = 0.0;
         }
         return true;
     }
